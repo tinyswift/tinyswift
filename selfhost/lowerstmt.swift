@@ -165,6 +165,9 @@ extension Lower {
         if let t = annotated {
             want = try c.resolveValue(t)
         }
+        if want == nil, isBuilt(name), !branches.isEmpty {
+            want = try c.builtType(name, branches[0])
+        }
         guard let e = value else {
             if want == nil {
                 want = try c.branchType(branches[0])
@@ -221,7 +224,7 @@ extension Lower {
     // ---- assignments -----------------------------------------------------
 
     func assignment(_ written: Expr, _ o: String, _ value: Expr) throws {
-        let written = c.withPlainPath(written)
+        let written = c.withDynamicMember(c.withPlainPath(written))
         let target = o == "=" ? c.withForced(written) : c.forced(written)
         if case .optional(let inner) = target.kind {
             try chainedAssignment(inner, o, value)
@@ -423,6 +426,9 @@ extension Lower {
         case .enumCase(let type, let name, _, let subs):
             if let e = c.staticPattern(type, name, v.ty), subs.isEmpty {
                 return try pattern(Pattern(kind: .expr(e.placed(p.at, end: p.end)), at: p.at, end: p.end), v, &bound)
+            }
+            if case .existential = v.ty, !type.isEmpty {
+                return try pattern(p.casting(type), v, &bound)
             }
             if optionalInner(v.ty) != nil {
                 if let sub = optionalSub(p) {

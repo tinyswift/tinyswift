@@ -173,11 +173,27 @@ pub(super) fn conforms_already(name: &str, p: &str) -> bool {
     match p {
         "Equatable" | "Hashable" | "Sendable" => true,
         "CustomStringConvertible" => name != "Optional",
-        "Codable" | "Encodable" | "Decodable" => name != "Character",
         "Comparable" => name != "Bool" && parameters(name).is_empty(),
         "Sequence" => matches!(name, "String" | "Array" | "Dictionary"),
+        "Collection" | "BidirectionalCollection" | "RangeReplaceableCollection" => matches!(name, "String" | "Array"),
+        "RandomAccessCollection" | "MutableCollection" => name == "Array",
         _ => false,
     }
+}
+
+/// When the built-in type called `name`, which can conform to `p`, does.
+pub(super) fn own_condition(name: &str, p: &str, span: Span) -> Vec<Requirement> {
+    let about = match (name, p) {
+        (_, "Sequence" | "CustomStringConvertible") => None,
+        _ if protocols::COLLECTIONS.contains(&p) => None,
+        ("Dictionary", _) => Some("Value"),
+        _ => parameters(name).first().copied(),
+    };
+    let requirement = |n: &str| {
+        let kind = RequirementKind::Conforms(vec![(p.to_string(), span)]);
+        Requirement { name: n.to_string(), span, member: None, kind }
+    };
+    about.map(requirement).into_iter().collect()
 }
 
 /// The built-in types whose values can become an `Any`.
@@ -301,7 +317,8 @@ impl Checker {
 
     /// Whether `id` stands for a built-in type with a property `name`.
     pub(super) fn is_builtin_property(&self, id: StructId, name: &str) -> bool {
-        self.struct_info(id).builtin.is_some_and(|t| has_property(t, name, self.foundation))
+        let builtin = self.struct_info(id).builtin;
+        builtin.is_some_and(|t| has_property(t, name, self.foundation) || self.library_getter(t, name).is_some())
     }
 
     /// Whether `id` stands for a built-in type with a method `name`.
@@ -369,7 +386,8 @@ impl Checker {
     fn extension_member(&self, key: &MethodKey, at: Span) -> Option<&FuncSig> {
         let info = self.struct_info(key.0);
         let name = info.type_args.as_ref().map_or(&info.name, |(n, _)| n);
-        if stdlib::is_library(at) || self.forwarded.contains(&(name.clone(), key.1.clone(), key.2.clone())) {
+        let coding = key.1 == "encode";
+        if stdlib::is_library(at) && !coding || self.forwarded.contains(&(name.clone(), key.1.clone(), key.2.clone())) {
             return None;
         }
         self.methods.get(key)
@@ -413,7 +431,7 @@ impl Checker {
             |c: &Checker, id| c.methods.keys().any(|k| named(id, k)) || c.generic_methods.keys().any(|k| named(id, k));
         let declares = |i: &Item| matches!(i, Item::Struct(s) if s.methods.iter().any(|m| m.name == *name));
         let mut types = self.extended_builtins.iter().filter_map(|n| self.struct_ids.get(n));
-        if stdlib::is_library(*name_span)
+        if library_means_builtin(args, *name_span)
             || !(types.any(|&id| named(self, id)) || self.extended_generics.values().any(declares))
             || self.type_name_expr(recv).is_some()
             || matches!(&recv.kind, ExprKind::Name(n) if n == "super")
@@ -445,7 +463,8 @@ impl Checker {
                     let all = self.method_overloads.get(&key).cloned().unwrap_or_else(|| vec![sig]);
                     all.iter().any(|s| self.check_args(&mut trial.clone(), s).is_ok())
                 }
-                None => self.generic_methods.get(&key).is_some_and(|(f, _)| {
+                None => self.generic_candidates(&key).iter().any(|c| {
+                    let f = &c.decl;
                     let closure = |a: &Arg| matches!(a.value.kind, ExprKind::Closure(_));
                     !f.params.iter().zip(&trial).any(|(p, a)| closure(a) && p.ty.is_data())
                 }),
@@ -531,7 +550,7 @@ impl Checker {
             f.kind == FuncKind::Init
                 && fill_defaults(&param_labels(f), &defaults, &param_passing(f), &mut args.to_vec())
         };
-        if stdlib::is_library(at) || !s.methods.iter().any(fits) || self.lookup(name).is_some() {
+        if library_means_builtin(args, at) || !s.methods.iter().any(fits) || self.lookup(name).is_some() {
             return Ok(None);
         }
         // `Array(xs)` is a built-in initializer.
@@ -550,7 +569,7 @@ impl Checker {
     /// Whether `T(...)` of the extended built-in type `id` means an
     /// extension's initializer.
     pub(super) fn is_extension_init(&mut self, id: StructId, args: &[Arg], at: Span) -> bool {
-        if stdlib::is_library(at) {
+        if library_means_builtin(args, at) {
             return false;
         }
         let mut args = args.to_vec();
@@ -561,6 +580,13 @@ impl Checker {
         // `Int(x)` is a built-in initializer, too.
         labels != [None] || self.check_args(&mut args, &sig).is_ok()
     }
+}
+
+/// Whether a member of a built-in type that is called at `at` with `args` is
+/// a built-in one, as it is in the library, but for `T(from: decoder)` and
+/// `x.encode(to: encoder)`.
+fn library_means_builtin(args: &[Arg], at: Span) -> bool {
+    stdlib::is_library(at) && !matches!(args, [Arg { label: Some(l), .. }] if l == "from" || l == "to")
 }
 
 /// A member that is `value`.

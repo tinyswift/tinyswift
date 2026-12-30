@@ -152,6 +152,14 @@ extension Checker {
         for n in structOrder where isLibraryType(n) && conformsTo(n, "Error") {
             noteErased(.named(n), anyError)
         }
+        // What codes, and its containers.
+        if addsCoding {
+            for p in codingProtocols {
+                for n in structOrder where isLibraryType(n) && conformsTo(n, p) {
+                    noteErased(.named(n), .existential([p]))
+                }
+            }
+        }
         var changed = true
         while changed {
             changed = false

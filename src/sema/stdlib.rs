@@ -12,6 +12,9 @@ const MEMBERS: &str = concat!(include_str!("members.swift"), "\n", include_str!(
 /// Raw values, literals and option sets.
 const LITERALS: &str = include_str!("literals.swift");
 
+/// `Collection` and what refines it.
+const COLLECTIONS: &str = include_str!("collections.swift");
+
 const PRELUDE: &str = r#"struct __NoValue: Error {}
 enum CommandLine {
     static var arguments: [String] {
@@ -1484,6 +1487,15 @@ extension Range: Hashable where Bound: Hashable {
     }
 }
 extension Range: Sequence where Bound: __Integer {
+    var startIndex: Bound {
+        return lowerBound
+    }
+    var endIndex: Bound {
+        return upperBound
+    }
+    var indices: Range<Bound> {
+        return self
+    }
     init(_ other: ClosedRange<Bound>) {
         self.init(uncheckedBounds: (other.lowerBound, other.upperBound + 1))
     }
@@ -1526,17 +1538,8 @@ extension Range: RangeExpression where Bound == Int {
     func __range() -> Range<Int> {
         return self
     }
-    var indices: Range<Int> {
-        return __range()
-    }
     func randomElement() -> Int? {
         return isEmpty ? nil : __tsRandomInt(lowerBound, upperBound, false)
-    }
-    var startIndex: Int {
-        return lowerBound
-    }
-    var endIndex: Int {
-        return upperBound
     }
 }
 // One-sided ranges as values: `1...`, `..<1` and `...1`.
@@ -1634,6 +1637,15 @@ extension ClosedRange: Hashable where Bound: Hashable {
     }
 }
 extension ClosedRange: Sequence where Bound: __Integer {
+    var startIndex: Bound {
+        return lowerBound
+    }
+    var endIndex: Bound {
+        return upperBound + 1
+    }
+    var indices: Range<Bound> {
+        return __tsRange(lowerBound, upperBound + 1)
+    }
     init(_ other: Range<Bound>) {
         precondition(!other.isEmpty, "Cannot form ClosedRange from an empty Range")
         self.init(uncheckedBounds: (other.lowerBound, other.upperBound - 1))
@@ -1676,9 +1688,6 @@ extension ClosedRange: Sequence where Bound: __Integer {
 extension ClosedRange: RangeExpression where Bound == Int {
     func __range() -> Range<Int> {
         return __tsRange(lowerBound, upperBound + 1)
-    }
-    var indices: Range<Int> {
-        return __range()
     }
     func randomElement() -> Int? {
         return __tsRandomInt(lowerBound, upperBound, true)
@@ -2564,385 +2573,62 @@ func __tsTwoDigits(_ n: Int) -> String {
 }
 "#;
 
-/// `Codable` and the JSON writer and parser its synthesized members use
-/// (see `json.rs`).
-const JSON: &str = r#"protocol Encodable {
-}
-protocol Decodable {
-}
-protocol Codable: Encodable, Decodable {
-}
-final class __JSONWriter {
-    var out = ""
-    let pretty: Bool
-    let sortedKeys: Bool
-    let escapeSlashes: Bool
-    var first: [Bool] = []
-    init(pretty: Bool, sortedKeys: Bool, escapeSlashes: Bool) {
-        self.pretty = pretty
-        self.sortedKeys = sortedKeys
-        self.escapeSlashes = escapeSlashes
-    }
-    func newline() {
-        out += "\n"
-        for _ in 0..<first.count {
-            out += "  "
-        }
-    }
-    func separate() {
-        if first[first.count - 1] {
-            first[first.count - 1] = false
-        } else {
-            out += ","
-        }
-        if pretty {
-            newline()
-        }
-    }
-    func begin(_ open: String) {
-        out += open
-        first.append(true)
-    }
-    func end(_ close: String) {
-        let empty = first.removeLast()
-        if pretty && !empty {
-            newline()
-        }
-        out += close
-    }
-    func beginObject() {
-        begin("{")
-    }
-    func endObject() {
-        end("}")
-    }
-    func beginArray() {
-        begin("[")
-    }
-    func endArray() {
-        end("]")
-    }
-    func element() {
-        separate()
-    }
-    func key(_ k: String) {
-        separate()
-        string(k)
-        out += pretty ? " : " : ":"
-    }
-    func keys(_ ks: [String]) -> [String] {
-        return sortedKeys ? ks.sorted() : ks
-    }
-    func int(_ v: Int) {
-        out += "\(v)"
-    }
-    func double(_ v: Double) {
-        if abs(v) < 1e15 && Double(Int(v)) == v {
-            out += "\(Int(v))"
-        } else {
-            out += "\(v)"
-        }
-    }
-    func bool(_ v: Bool) {
-        out += v ? "true" : "false"
-    }
-    func null() {
-        out += "null"
-    }
-    func string(_ s: String) {
-        out += "\""
-        for c in s {
-            if c == "\"" {
-                out += "\\\""
-            } else if c == "\\" {
-                out += "\\\\"
-            } else if c == "/" && escapeSlashes {
-                out += "\\/"
-            } else if c == "\n" {
-                out += "\\n"
-            } else if c == "\r" {
-                out += "\\r"
-            } else if c == "\t" {
-                out += "\\t"
-            } else {
-                out.append(c)
-            }
-        }
-        out += "\""
-    }
-}
-final class __JSONParser {
-    let chars: [Character]
-    var i = 0
-    var failed = false
-    var message = ""
-    var first: [Bool] = []
-    init(_ s: String) {
-        chars = Array(s)
-    }
-    func fail(_ m: String) {
-        if !failed {
-            failed = true
-            message = m
-        }
-    }
-    func skipSpace() {
-        while i < chars.count && (chars[i] == " " || chars[i] == "\n" || chars[i] == "\t" || chars[i] == "\r") {
-            i += 1
-        }
-    }
-    func eat(_ c: Character) -> Bool {
-        skipSpace()
-        if i < chars.count && chars[i] == c {
-            i += 1
-            return true
-        }
-        return false
-    }
-    func word(_ w: String) -> Bool {
-        skipSpace()
-        let ws = Array(w)
-        if i + ws.count > chars.count {
-            return false
-        }
-        for k in 0..<ws.count {
-            if chars[i + k] != ws[k] {
-                return false
-            }
-        }
-        i += ws.count
-        return true
-    }
-    func isNull() -> Bool {
-        return word("null")
-    }
-    func readString() -> String? {
-        if failed {
-            return nil
-        }
-        if !eat("\"") {
-            fail("Expected to decode String but found something else.")
-            return nil
-        }
-        var s = ""
-        while i < chars.count {
-            let c = chars[i]
-            i += 1
-            if c == "\"" {
-                return s
-            }
-            if c == "\\" {
-                if i >= chars.count {
-                    break
-                }
-                let e = chars[i]
-                i += 1
-                if e == "n" {
-                    s += "\n"
-                } else if e == "t" {
-                    s += "\t"
-                } else if e == "r" {
-                    s += "\r"
-                } else if e == "b" || e == "f" || e == "u" {
-                    fail("Unsupported escape sequence in string.")
-                    return nil
-                } else {
-                    s.append(e)
-                }
-            } else {
-                s.append(c)
-            }
-        }
-        fail("Unterminated string.")
-        return nil
-    }
-    func numberText() -> String {
-        skipSpace()
-        var t = ""
-        while i < chars.count {
-            let c = chars[i]
-            if c == "-" || c == "+" || c == "." || c == "e" || c == "E" || (c >= "0" && c <= "9") {
-                t.append(c)
-                i += 1
-            } else {
-                break
-            }
-        }
-        return t
-    }
-    func readInt() -> Int? {
-        if failed {
-            return nil
-        }
-        guard let n = Int(numberText()) else {
-            fail("Expected to decode Int but found something else.")
-            return nil
-        }
-        return n
-    }
-    func readDouble() -> Double? {
-        if failed {
-            return nil
-        }
-        guard let d = Double(numberText()) else {
-            fail("Expected to decode Double but found something else.")
-            return nil
-        }
-        return d
-    }
-    func readBool() -> Bool? {
-        if failed {
-            return nil
-        }
-        if word("true") {
-            return true
-        }
-        if word("false") {
-            return false
-        }
-        fail("Expected to decode Bool but found something else.")
-        return nil
-    }
-    func beginObject() -> Bool {
-        if failed {
-            return false
-        }
-        if !eat("{") {
-            fail("Expected to decode a keyed container but found something else.")
-            return false
-        }
-        first.append(true)
-        return true
-    }
-    func nextKey() -> String? {
-        if failed {
-            return nil
-        }
-        if eat("}") {
-            first.removeLast()
-            return nil
-        }
-        if first[first.count - 1] {
-            first[first.count - 1] = false
-        } else if !eat(",") {
-            fail("Expected ',' or '}' in an object.")
-            return nil
-        }
-        guard let k = readString() else {
-            return nil
-        }
-        if !eat(":") {
-            fail("Expected ':' after a key.")
-            return nil
-        }
-        return k
-    }
-    func beginArray() -> Bool {
-        if failed {
-            return false
-        }
-        if !eat("[") {
-            fail("Expected to decode an unkeyed container but found something else.")
-            return false
-        }
-        first.append(true)
-        return true
-    }
-    func nextElement() -> Bool {
-        if failed {
-            return false
-        }
-        if eat("]") {
-            first.removeLast()
-            return false
-        }
-        if first[first.count - 1] {
-            first[first.count - 1] = false
-        } else if !eat(",") {
-            fail("Expected ',' or ']' in an array.")
-            return false
-        }
-        return true
-    }
-    func skipValue() {
-        skipSpace()
-        if failed || i >= chars.count {
-            fail("Unexpected end of data.")
-            return
-        }
-        let c = chars[i]
-        if c == "\"" {
-            _ = readString()
-        } else if c == "{" {
-            _ = beginObject()
-            while nextKey() != nil {
-                skipValue()
-            }
-        } else if c == "[" {
-            _ = beginArray()
-            while nextElement() {
-                skipValue()
-            }
-        } else if word("true") || word("false") || word("null") {
-        } else if numberText().isEmpty {
-            fail("Unexpected character in JSON.")
-        }
-    }
-    func finish() -> Bool {
-        skipSpace()
-        if !failed && i != chars.count {
-            fail("Unexpected text after the JSON value.")
-        }
-        return !failed
-    }
-}
-"#;
+/// `Codable`, its containers and the JSON behind them, for programs that name
+/// one of `codable::NAMES`.
+const JSON: &str = include_str!("codable.swift");
 
-/// Foundation's JSON coders.
-const FOUNDATION_JSON: &str = r#"struct Data: Equatable {
+/// Foundation's `Data`.
+const FOUNDATION_DATA: &str = r#"struct Data: Equatable {
     let _string: String
+    var count: Int { _string.utf8.count }
+    var isEmpty: Bool { _string.isEmpty }
 }
-struct __JSONError: Error {
-    let message: String
-}
-final class JSONEncoder {
-    struct OutputFormatting: Equatable {
-        let rawValue: Int
-        static let prettyPrinted = JSONEncoder.OutputFormatting(rawValue: 1)
-        static let sortedKeys = JSONEncoder.OutputFormatting(rawValue: 2)
-        static let withoutEscapingSlashes = JSONEncoder.OutputFormatting(rawValue: 8)
-        static func __fromArrayLiteral(_ elements: [JSONEncoder.OutputFormatting]) -> JSONEncoder.OutputFormatting {
-            var raw = 0
-            for e in elements {
-                raw = raw | e.rawValue
-            }
-            return JSONEncoder.OutputFormatting(rawValue: raw)
-        }
+extension Data {
+    init() {
+        self.init(_string: "")
     }
-    var outputFormatting = JSONEncoder.OutputFormatting(rawValue: 0)
-    init() {}
-}
-final class JSONDecoder {
-    init() {}
-}
-func __tsJSONEncodeTop<T>(_ e: JSONEncoder, _ v: T, _ body: (T, __JSONWriter) -> Void) throws -> Data {
-    let f = e.outputFormatting.rawValue
-    let w = __JSONWriter(pretty: f & 1 != 0, sortedKeys: f & 2 != 0, escapeSlashes: f & 8 == 0)
-    body(v, w)
-    return Data(_string: w.out)
-}
-func __tsJSONDecodeTop<T>(_ d: JSONDecoder, _ data: Data, _ body: (__JSONParser) -> T?) throws -> T {
-    let p = __JSONParser(data._string)
-    guard let v = body(p), p.finish() else {
-        throw __JSONError(message: p.message)
-    }
-    return v
 }
 func __tsStringFromData(_ d: Data) -> String? {
     return d._string
 }
+func __tsDataOfString(_ s: String) -> Data? {
+    return Data(_string: s)
+}
 func __tsStringDecoding(_ d: Data) -> String {
     return d._string
+}
+"#;
+
+/// Foundation's JSON coders.
+const FOUNDATION_JSON: &str = r#"class JSONEncoder {
+    struct OutputFormatting: OptionSet {
+        let rawValue: Int
+        static let prettyPrinted = JSONEncoder.OutputFormatting(rawValue: 1)
+        static let sortedKeys = JSONEncoder.OutputFormatting(rawValue: 2)
+        static let withoutEscapingSlashes = JSONEncoder.OutputFormatting(rawValue: 8)
+    }
+    enum KeyEncodingStrategy {
+        case useDefaultKeys, convertToSnakeCase
+    }
+    var outputFormatting = JSONEncoder.OutputFormatting(rawValue: 0)
+    var keyEncodingStrategy = JSONEncoder.KeyEncodingStrategy.useDefaultKeys
+    init() {}
+    func encode<T: Encodable>(_ value: T) throws -> Data {
+        let top = __JSONNode(nil, nil, snakeCase: keyEncodingStrategy == .convertToSnakeCase)
+        try value.encode(to: top)
+        return Data(_string: try __jsonText(top, value, outputFormatting.rawValue))
+    }
+}
+class JSONDecoder {
+    enum KeyDecodingStrategy {
+        case useDefaultKeys, convertFromSnakeCase
+    }
+    var keyDecodingStrategy = JSONDecoder.KeyDecodingStrategy.useDefaultKeys
+    init() {}
+    func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        let value = try __jsonParse(data._string)
+        return try T(from: __JSONReader(value, nil, nil, camelCase: keyDecodingStrategy == .convertFromSnakeCase))
+    }
 }
 "#;
 
@@ -3017,9 +2703,16 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     let own = declared_names(&program.items);
     let mut sources = vec![PRELUDE, MEMBERS, LITERALS];
     if foundation {
-        sources.extend([FOUNDATION, FORMAT, JSON, FOUNDATION_JSON]);
-    } else if program.codable {
+        sources.extend([FOUNDATION, FORMAT, FOUNDATION_DATA]);
+    }
+    if uses_codable(program) {
         sources.push(JSON);
+        if foundation {
+            sources.push(FOUNDATION_JSON);
+        }
+    }
+    if uses_collections(program) {
+        sources.push(COLLECTIONS);
     }
     if volatile {
         sources.push(VOLATILE);
@@ -3032,14 +2725,56 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     }
 }
 
+/// Whether `program` uses the library's `Codable`, and nothing of its own with
+/// such a name.
+pub(super) fn uses_codable(program: &Program) -> bool {
+    let own = declared_names(&program.items);
+    program.codable && !super::codable::NAMES.iter().any(|n| own.contains(*n))
+}
+
+/// Parses source text that the compiler wrote, with positions like the
+/// library's.
+pub(super) fn parse_generated(program: &mut Program, src: &str) -> Program {
+    let mut tokens = crate::lexer::lex(src).expect("generated code lexes");
+    for t in &mut tokens {
+        t.span.start += LIBRARY_BASE + program.library_len;
+        t.span.end += LIBRARY_BASE + program.library_len;
+    }
+    program.library_len += src.len() + 1;
+    crate::parser::parse(tokens).expect("generated code parses")
+}
+
+/// Whether `program` uses the library's `Collection`, and not one of its own.
+fn uses_collections(program: &Program) -> bool {
+    let own = |i: &Item| matches!(i, Item::Protocol(p) if p.name == "Collection" || p.name == "Sequence");
+    program.collections && !program.items.iter().any(own)
+}
+
+/// `Collection` and what refines it, if `program` uses them and does not
+/// declare such protocols itself.
+pub(super) fn collection_protocols(program: &Program) -> Vec<Item> {
+    let own = |i: &Item| matches!(i, Item::Protocol(p) if super::COLLECTIONS.contains(&p.name.as_str()));
+    if !uses_collections(program) || program.items.iter().any(own) {
+        return Vec::new();
+    }
+    let mut tokens = crate::lexer::lex(COLLECTIONS).expect("the standard library lexes");
+    for t in &mut tokens {
+        t.span.start += LIBRARY_BASE;
+        t.span.end += LIBRARY_BASE;
+    }
+    let items = crate::parser::parse(tokens).expect("the standard library parses").items;
+    items.into_iter().filter(|i| matches!(i, Item::Protocol(_))).collect()
+}
+
 /// Appends the declarations of library source `src` that the program does
 /// not declare itself (`own`), with positions past the program's.
 pub(super) fn add_library(program: &mut Program, own: &std::collections::HashSet<String>, src: &str) {
     let mut tokens = crate::lexer::lex(src).expect("the standard library lexes");
     for t in &mut tokens {
-        t.span.start += LIBRARY_BASE;
-        t.span.end += LIBRARY_BASE;
+        t.span.start += LIBRARY_BASE + program.library_len;
+        t.span.end += LIBRARY_BASE + program.library_len;
     }
+    program.library_len += src.len() + 1;
     let lib = crate::parser::parse(tokens).expect("the standard library parses");
     // Protocols the program declares, and those that refine them.
     let mut replaced = std::collections::HashSet::new();
@@ -3051,7 +2786,10 @@ pub(super) fn add_library(program: &mut Program, own: &std::collections::HashSet
             }
             !gone
         }
-        Item::Extension(e) => !replaced.contains(&e.target),
+        Item::Extension(e) => {
+            let gone = |p: &(String, crate::diag::Span)| replaced.contains(&p.0);
+            !replaced.contains(&e.target) && (e.conforms.is_empty() || !e.conforms.iter().all(gone))
+        }
         _ => item_name(i).is_none_or(|n| !own.contains(n.split('.').next().unwrap_or(n))),
     }));
 }
@@ -3123,9 +2861,11 @@ pub(super) fn sources() -> String {
         ("prelude", PRELUDE),
         ("members", MEMBERS),
         ("literals", LITERALS),
+        ("collections", COLLECTIONS),
         ("foundation", FOUNDATION),
         ("format", FORMAT),
         ("json", JSON),
+        ("foundationData", FOUNDATION_DATA),
         ("foundationJSON", FOUNDATION_JSON),
         ("volatile", VOLATILE),
         ("synchronization", SYNCHRONIZATION),
@@ -3152,6 +2892,7 @@ pub(super) fn library_names() -> &'static std::collections::HashMap<String, bool
             FOUNDATION,
             FORMAT,
             JSON,
+            FOUNDATION_DATA,
             FOUNDATION_JSON,
             VOLATILE,
             SYNCHRONIZATION,
@@ -3254,6 +2995,10 @@ pub(super) fn foundation_call(e: &mut Expr) -> Result<()> {
         {
             let r = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, *span));
             ("__tsWriteString", *span, Some(r))
+        }
+        Callee::Method(recv, n, span) if n == "data" && labels == [Some("using")] => {
+            let r = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, *span));
+            ("__tsDataOfString", *span, Some(r))
         }
         _ => return Ok(()),
     };

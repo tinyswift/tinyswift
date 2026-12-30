@@ -144,6 +144,19 @@ func within(_ r: AssocReq, _ a: String) -> AssocReq? {
     }
 }
 
+// `r`, which is about a sequence, with `Element` for `Iterator.Element`.
+func withoutIterator(_ r: AssocReq) -> AssocReq {
+    func plain(_ path: String) -> String {
+        return path == "Iterator.Element" || path.hasPrefix("Iterator.Element.") ? String(path.dropFirst(9)) : path
+    }
+    switch r {
+    case .conforms(let path, let at, let ps):
+        return .conforms(plain(path), at, ps)
+    case .same(let path, let at, let t):
+        return .same(plain(path), at, t)
+    }
+}
+
 // `Item` for `Self.Item`.
 func withoutSelf(_ path: String) -> String {
     return path.hasPrefix("Self.") ? String(path.dropFirst(5)) : path
@@ -281,6 +294,10 @@ struct StandInMaker {
             }
         }
         var out = s.requirements
+        if all.contains("Sequence") && !names.contains(where: { $0.0 == "Iterator" }) {
+            // `S.Iterator.Element` is `S.Element`.
+            out = out.map { withoutIterator($0) }
+        }
         for p in all {
             for r in protocols[p]?.wheres ?? [] {
                 let path = withoutSelf(r.subject)
@@ -295,11 +312,15 @@ struct StandInMaker {
             }
         }
         for r in out {
-            guard case .same(let m, _, let t) = r else {
+            guard case .same(let m, let at, let t) = r else {
                 continue
             }
             if m.isEmpty {
                 return nil
+            }
+            // (What the library says of `Collection.SubSequence`.)
+            if at == noPlace && m.contains(".") {
+                continue
             }
             // `A == B` where `B` is the same as something, too.
             if let to = ownMember(t, name) {
@@ -421,13 +442,14 @@ struct StandInMaker {
             for k in 0..<f.params.count {
                 out.params[k].type = replacedNames(f.params[k].type, equal)
             }
+            out.ret = f.ret.map { replacedNames($0, equal) }
             return out
         }
         for p in all {
             guard let d = protocols[p] else {
                 continue
             }
-            for f in d.funcs where !methods.contains(where: { sameMember(plain($0), plain(f)) }) {
+            for f in d.funcs where !methods.contains(where: { sameMember(plain($0), plain(f)) && sameResult(plain($0), plain(f)) }) {
                 var m = f
                 m.isMutating = f.isMutating && !isClass
                 m.body = trapBody(f.nameAt)
@@ -750,7 +772,7 @@ struct StandInMaker {
                 }
                 own.append(r)
             }
-            let me = GenericParam(name: "Self", constraints: [p.name], assocReqs: [], at: p.nameAt)
+            let me = GenericParam(name: "Self", constraints: [p.name], assocReqs: [], at: extensions[0].nameAt)
             if own.contains(where: { $0.name != "Self" }) {
                 continue
             }
@@ -765,10 +787,25 @@ struct StandInMaker {
 
 // Adds stand-ins to `file`, and says how to use them; `nil` if it has
 // nothing generic.
-func addStandIns(_ file: inout File) -> StandInUses? {
+func addStandIns(_ file: inout File, _ library: [Item]) -> StandInUses? {
+    // `Collection` and what refines it, if the program uses them and does
+    // not declare such protocols itself.
+    var protocols: [Item] = []
+    if file.collections {
+        for item in library {
+            if case .protocolDecl = item {
+                protocols.append(item)
+            }
+        }
+        for item in file.items {
+            if case .protocolDecl(let p) = item, collectionProtocols.contains(p.name) || p.name == "Sequence" {
+                protocols = []
+            }
+        }
+    }
     var maker = StandInMaker()
     var extensions: [String: [TypeDecl]] = [:]
-    for item in file.items {
+    for item in file.items + protocols {
         switch item {
         case .protocolDecl(let p):
             maker.protocols[p.name] = p
@@ -793,7 +830,7 @@ func addStandIns(_ file: inout File) -> StandInUses? {
             maker.classes[d.name] = c
         }
     }
-    for item in file.items {
+    for item in file.items + protocols {
         switch item {
         case .function(let f) where !f.generics.isEmpty:
             if let types = maker.parameters(f.generics, [], [], signatureTypes(f)) {
@@ -847,7 +884,7 @@ extension Checker {
         var needed: [NeededCopy] = []
         try checkCopying(source, nil, &needed)
         var file = source
-        if let uses = addStandIns(&file) {
+        if let uses = addStandIns(&file, library.parts["collections"] ?? []) {
             var second = Checker(library: library)
             do {
                 try second.checkCopying(file, uses, &needed)

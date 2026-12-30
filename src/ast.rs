@@ -404,6 +404,7 @@ impl fmt::Display for Type {
                 return match self.existential_protos().unwrap() {
                     ps if ps.is_empty() => write!(f, "Any"),
                     ps if ps == ["AnyObject"] => write!(f, "AnyObject"),
+                    ps if ps == ["__AnyMetatype"] => write!(f, "Any.Type"),
                     ps => write!(f, "any {}", ps.join(" & ")),
                 };
             }
@@ -1483,6 +1484,10 @@ pub struct Program {
     pub inline_arrays: Vec<u64>,
     /// Whether it names `Codable`, `Encodable` or `Decodable`.
     pub codable: bool,
+    /// Whether it names `Collection` or a protocol that refines it.
+    pub collections: bool,
+    /// How long the library's sources in it are, which follow each other.
+    pub library_len: usize,
     /// The types declared (or extended) `@unchecked Sendable`.
     pub unchecked_sendable: Vec<(String, Span)>,
     /// The classes declared `final`.

@@ -1,5 +1,7 @@
 //! Recursive-descent parser producing the AST.
 
+mod builders;
+
 use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{StrPart, Tok, Token};
@@ -26,8 +28,10 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let (mut tokens, operators) = operators::resolve(tokens)?;
     let local_types = crate::local_types::rename(&mut tokens)?;
     let wrappers = wrappers::find(&mut tokens)?;
+    let builders = builders::find(&mut tokens)?;
     let any = find_any(&tokens);
-    let codable = tokens.iter().any(|t| ["Codable", "Encodable", "Decodable"].contains(&word_of(t)));
+    let codable = tokens.iter().any(|t| crate::sema::CODABLE.contains(&word_of(t)));
+    let collections = tokens.iter().any(|t| crate::sema::COLLECTIONS.contains(&word_of(t)));
     let (mut access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
@@ -48,6 +52,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         at_top: false,
         observed_globals: TypeBody::default(),
         wrappers: std::rc::Rc::new(wrappers),
+        builders: std::rc::Rc::new(builders),
+        built: 0,
         wrapped: Vec::new(),
         same_access: Vec::new(),
         loop_depth: 0,
@@ -104,6 +110,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     program.local_types = local_types;
     program.any = any;
     program.codable = codable;
+    program.collections = collections;
     Ok(program)
 }
 
@@ -530,7 +537,8 @@ fn main_actor_marks(tokens: &[Token]) -> (Vec<usize>, bool) {
 pub const LIBRARY_MODULES: [&str; 3] = ["Foundation", "_Volatile", "Synchronization"];
 
 /// Attributes the parser drops.
-const NO_OP_ATTRIBUTES: [&str; 18] = [
+const NO_OP_ATTRIBUTES: [&str; 19] = [
+    "@dynamicMemberLookup",
     "@MainActor",
     "@Sendable",
     "@preconcurrency",
@@ -754,7 +762,7 @@ fn primary_types(tokens: &[Token]) -> HashMap<String, Vec<String>> {
         _ => None,
     };
     let mut out = HashMap::new();
-    for p in ["Sequence", "IteratorProtocol"] {
+    for p in ["Sequence", "IteratorProtocol"].iter().chain(&crate::sema::COLLECTIONS) {
         out.insert(p.to_string(), vec!["Element".to_string()]);
     }
     for i in 0..tokens.len() {
@@ -870,6 +878,10 @@ struct Parser {
     /// The property wrappers of the program, by name, and where the
     /// wrapped variables and those that hold their wrappers are.
     wrappers: std::rc::Rc<HashMap<String, Wrapper>>,
+    /// The result builders and what they are for, and how many variables
+    /// were made for them.
+    builders: std::rc::Rc<builders::Builders>,
+    built: usize,
     wrapped: Vec<(usize, usize)>,
     /// Variables with the access level of another one: where the names of
     /// both start.
@@ -1425,6 +1437,8 @@ impl Parser {
             unsafe_decls: Vec::new(),
             inline_arrays,
             codable: false,
+            collections: false,
+            library_len: 0,
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
             final_classes: std::mem::take(&mut self.final_classes),
             nonisolated: std::mem::take(&mut self.nonisolated),
@@ -1938,7 +1952,13 @@ impl Parser {
             {
                 self.bump();
                 let span = t.span.to(self.bump().span);
-                t = TypeRef { kind: TypeRefKind::Generic("__Metatype".into(), vec![t]), span };
+                let kind = match &t.kind {
+                    TypeRefKind::Name(n) if n == "Any" => {
+                        TypeRefKind::Existential(vec![("__AnyMetatype".into(), span)])
+                    }
+                    _ => TypeRefKind::Generic("__Metatype".into(), vec![t]),
+                };
+                t = TypeRef { kind, span };
                 continue;
             }
             let levels = match self.peek() {
@@ -3202,7 +3222,8 @@ impl Parser {
     fn func_body_block(&mut self) -> Result<Block> {
         let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels), self.in_defer);
         (self.loop_depth, self.switch_depth, self.in_defer) = (0, 0, false);
-        let body = self.block();
+        let open = self.span();
+        let body = self.block().and_then(|b| self.built_body(open, b));
         (self.loop_depth, self.switch_depth, self.labels, self.in_defer) = saved;
         body
     }
@@ -4583,10 +4604,19 @@ impl Parser {
                 if let PatternKind::Cast(sub, t, _) = p.kind {
                     ty = Some(t);
                     p = *sub;
+                } else if let PatternKind::EnumCase { type_name: Some(t), .. } = &p.kind {
+                    // `catch let E.case(x)`
+                    ty = Some(TypeRef { kind: TypeRefKind::Name(t.clone()), span: p.span });
                 }
                 pattern = Some(p);
             } else {
                 let p = self.pattern(None)?;
+                if let PatternKind::Cast(sub, t, _) = p.kind {
+                    let guard = if self.eat(&Tok::Where) { Some(self.expr()?) } else { None };
+                    let body = self.block()?;
+                    let span = start.to(self.prev_span());
+                    return Ok(CatchClause { ty: Some(t), pattern: Some(*sub), guard, body, span, cast: None });
+                }
                 let PatternKind::EnumCase { type_name: Some(t), .. } = &p.kind else {
                     return Err(Diagnostic::error(
                         p.span,
@@ -4615,6 +4645,23 @@ impl Parser {
     fn ends_with(&mut self, stmts: &[Stmt], end: Span) {
         if let [_, .., last] = stmts {
             self.block_ends.insert(last.span.start, end);
+        }
+    }
+
+    /// Whether a line starts with an expression, which belongs to a `return`
+    /// on the line before.
+    fn at_value(&self) -> bool {
+        match self.peek() {
+            Tok::Ident(n) if self.quoted(0) => !n.is_empty(),
+            Tok::Ident(n) => {
+                let word = n.as_str();
+                let starts = ["defer", "do", "throw", "fallthrough", "class", "actor", "protocol", "extension"];
+                let starts = starts.contains(&word) || ["typealias", "import", "static", "async"].contains(&word);
+                !starts && !word.starts_with(['#', '@']) && *self.peek_at(1) != Tok::Colon
+            }
+            Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::True | Tok::False | Tok::Nil | Tok::SelfKw => true,
+            Tok::LParen | Tok::LBracket | Tok::Dot | Tok::Minus | Tok::Bang | Tok::Tilde => true,
+            _ => false,
         }
     }
 
@@ -5084,7 +5131,7 @@ impl Parser {
                     return Err(Diagnostic::error(kw, "'return' cannot transfer control out of a defer statement"));
                 }
                 let t = self.tok();
-                let ends = t.newline_before || matches!(t.tok, Tok::RBrace | Tok::Semi | Tok::Eof);
+                let ends = matches!(t.tok, Tok::RBrace | Tok::Semi | Tok::Eof) || t.newline_before && !self.at_value();
                 let ends = ends || self.eat_unit();
                 let value = if self.at_branches() {
                     // On the next line, too.
@@ -6009,7 +6056,7 @@ impl Parser {
         let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels), self.in_defer);
         (self.loop_depth, self.switch_depth, self.in_defer) = (0, 0, false);
         let outer_params = std::mem::take(&mut self.used_params);
-        let body = self.trailing(true, Self::block_rest);
+        let body = self.trailing(true, Self::block_rest).and_then(|b| self.built_body(start, b));
         let used_params = std::mem::replace(&mut self.used_params, outer_params);
         (self.loop_depth, self.switch_depth, self.labels, self.in_defer) = saved;
         let body = body?;
@@ -6227,6 +6274,8 @@ impl Parser {
                                 at_top: false,
                                 observed_globals: TypeBody::default(),
                                 wrappers: self.wrappers.clone(),
+                                builders: self.builders.clone(),
+                                built: 0,
                                 wrapped: Vec::new(),
                                 same_access: Vec::new(),
                                 operators: self.operators.clone(),
@@ -6300,6 +6349,17 @@ impl Parser {
                         ExprKind::Call { callee: Callee::Type(ty), args, target: CallTarget::Unresolved },
                         t.span.to(end),
                     ));
+                }
+                // `[T?].self`
+                self.pos = save - 1;
+                let named = (save..).map(|i| &self.toks[i].tok).find(|t| !matches!(t, Tok::LBracket | Tok::LParen));
+                if matches!(named, Some(Tok::Ident(n)) if n.starts_with(char::is_uppercase))
+                    && let Ok(ty) = self.type_ref()
+                    && *self.peek() == Tok::Dot
+                    && *self.peek_at(1) == Tok::SelfKw
+                {
+                    let span = ty.span;
+                    return Ok(Expr::new(ExprKind::TypeExpr(ty), span));
                 }
                 self.pos = save;
                 if *self.peek() == Tok::Colon && *self.peek_at(1) == Tok::RBracket {

@@ -165,7 +165,10 @@ impl Checker {
             }
         }
         let mut seen = HashSet::new();
-        reqs.retain(|r| seen.insert((r.kind == FuncKind::Getter, r.name.clone(), r.labels.clone())));
+        reqs.retain(|r| {
+            let types = (r.kind != FuncKind::Getter).then(|| (r.params.clone(), r.ret));
+            seen.insert((r.name.clone(), r.labels.clone(), types))
+        });
         Ok(reqs)
     }
 
@@ -310,7 +313,7 @@ impl Checker {
                 if let Some(s) = self.methods.get(&(c, member_key(FuncKind::Getter, &r.name), vec![])) {
                     return Some(Witness::Method(s.symbol.clone()));
                 }
-            } else if let Some(s) = self.method_with_params(&(c, r.name.clone(), r.labels.clone()), &r.params) {
+            } else if let Some(s) = self.method_with_params(&(c, r.name.clone(), r.labels.clone()), &r.params, r.ret) {
                 return Some(Witness::Method(s.symbol.clone()));
             }
             cur = self.struct_info(c).superclass;
@@ -320,23 +323,51 @@ impl Checker {
 
     /// `x.name(args)` or `x.name` on an `any P` value: a witness table call.
     /// `None` for what `opened_member` calls.
-    pub(super) fn existential_member(
-        &mut self,
-        t: Type,
-        name: &str,
-        kind: FuncKind,
-        labels: &[Option<String>],
-    ) -> Result<Option<(usize, Req)>> {
+    pub(super) fn existential_member(&mut self, t: Type, name: &str) -> Result<Option<(usize, Req)>> {
         let reqs = self.existential_reqs(t)?;
-        let found = reqs
-            .iter()
-            .position(|r| r.kind == kind && r.name == name && (kind == FuncKind::Getter || r.labels == labels));
+        let found = reqs.iter().position(|r| r.kind == FuncKind::Getter && r.name == name);
         let Some(slot) = found else { return Ok(None) };
         let r = reqs[slot].clone();
         if r.implicit {
             self.implicit_requirement(t, slot);
         }
         Ok(Some((slot, r)))
+    }
+
+    /// The methods `name` of an `any P`, each with its place in the witness
+    /// tables as its symbol.
+    pub(super) fn existential_methods(
+        &mut self,
+        t: Type,
+        name: &str,
+        labels: &[Option<String>],
+    ) -> Result<Vec<FuncSig>> {
+        let reqs = self.existential_reqs(t)?.into_iter().enumerate();
+        let found = reqs.filter(|(_, r)| r.kind == FuncKind::Normal && r.name == name && r.labels == labels);
+        Ok(found
+            .map(|(slot, r)| FuncSig {
+                name: r.name,
+                labels: r.labels,
+                ret: r.ret,
+                owner: None,
+                kind: FuncKind::Normal,
+                decl: Span::default(),
+                symbol: slot.to_string(),
+                defaults: vec![None; r.params.len()],
+                inouts: vec![false; r.params.len()],
+                escaping: vec![true; r.params.len()],
+                captures: Vec::new(),
+                passing: vec![Passing::Value; r.params.len()],
+                rethrows: false,
+                owned: vec![false; r.params.len()],
+                consuming_self: false,
+                throws: r.throws,
+                extern_c: None,
+                delegates: false,
+                is_async: false,
+                params: r.params,
+            })
+            .collect())
     }
 
     /// The error for a member that an `any P` does not have.

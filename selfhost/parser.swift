@@ -522,6 +522,12 @@ struct Stmt {
     }
 }
 
+// `Collection` and the library's protocols that refine it.
+let collectionProtocols = [
+    "Collection", "BidirectionalCollection", "RandomAccessCollection", "MutableCollection",
+    "RangeReplaceableCollection",
+]
+
 struct FuncDecl {
     // "normal", "static", "init", "getter", "staticGetter", "setter" or
     // "deinit".
@@ -557,6 +563,8 @@ struct FuncDecl {
     // type to have this member: from `extension Box where T: P` or from the
     // member's own `where`.
     var requires: [TypeRequirement] = []
+    // The protocol whose extension gives it.
+    var given = ""
 }
 
 // `T: P & Q`, `T == Int`, `T.Item: P` or `T.Item == Int` in the `where` of
@@ -754,6 +762,12 @@ struct CDecl {
     let at: Int
 }
 
+// The names that a program with `Codable` types uses.
+let codableNames = [
+    "Codable", "Encodable", "Decodable", "CodingKey", "Encoder", "Decoder", "EncodingError", "DecodingError",
+    "JSONEncoder", "JSONDecoder", "CodingKeys",
+]
+
 // A whole file.
 struct File {
     var items: [Item]
@@ -777,8 +791,10 @@ struct File {
     var mains: [Int] = []
     // The counts of the `InlineArray` types it names.
     var inlineArrays: [Int] = []
-    // Whether it names `Codable`, `Encodable` or `Decodable`.
+    // Whether it names one of `codableNames`.
     var codable = false
+    // Whether it names `Collection` or a protocol that refines it.
+    var collections = false
     // The dependencies it imports.
     var moduleImports: [String] = []
     var moduleImportsAt: [Int] = []
@@ -1005,7 +1021,9 @@ func replacedNames(_ t: TypeRef, _ map: Chosen) -> TypeRef {
     switch t.kind {
     case .name(let n):
         let (first, rest) = memberPath(n)
-        guard let to = chosen(map, first) else {
+        // (A stand-in is replaced already; two `some P` have the same name
+        // in there.)
+        guard let to = chosen(map, first), !isMarked(rest) else {
             return t
         }
         if rest.isEmpty {
@@ -1217,7 +1235,8 @@ func parseTokens(
         file.unsafeFunctions = unsafeFunctions(tokens)
         file.localTypes = table.localTypes
         file.any = table.any
-        file.codable = tokens.contains { ["Codable", "Encodable", "Decodable"].contains(identText($0)) }
+        file.codable = tokens.contains { codableNames.contains(identText($0)) }
+        file.collections = tokens.contains { collectionProtocols.contains(identText($0)) }
         return file
     } catch let e as ParseError {
         throw e.placed(parser.token())
@@ -1226,7 +1245,7 @@ func parseTokens(
 
 // Attributes the parser drops, as in the Rust parser.
 let noOpAttributes = [
-    "@MainActor", "@Sendable", "@preconcurrency", "@discardableResult", "@inlinable", "@usableFromInline", "@frozen",
+    "@dynamicMemberLookup", "@MainActor", "@Sendable", "@preconcurrency", "@discardableResult", "@inlinable", "@usableFromInline", "@frozen",
     "@inline", "@safe", "@unsafe", "@rethrows", "@_alwaysEmitIntoClient",
     "@_inheritActorContext", "@_implicitSelfCapture", "@_assemblyVision", "@_fixed_layout", "@_transparent",
     "@_marker", "@_disfavoredOverload", "@_spi",
@@ -1746,6 +1765,11 @@ struct Pattern {
     // Where it ends.
     var end = noPlace
 
+    // It, of a value that may be of the type called `type`.
+    func casting(_ type: String) -> Pattern {
+        return Pattern(kind: .cast(self, TypeRef.name(type).placed(at, end: end)), at: at, end: end)
+    }
+
     // From `place` to `end`, unless it has a position already.
     func placed(_ place: Int, end: Int) -> Pattern {
         var x = self
@@ -1882,6 +1906,10 @@ indirect enum Callee {
 struct Arg {
     let label: String
     let value: Expr
+}
+
+func unlabeled(_ e: Expr) -> Arg {
+    return Arg(label: "", value: e)
 }
 
 struct ParseError: Error {
@@ -2146,6 +2174,8 @@ struct Parser {
     // The counts of the `InlineArray` types read.
     var inlineArrays: [Int] = []
     var operators = OperatorTable()
+    // How many variables were made for result builders.
+    var builtCount = 0
     // The precedence group of the operator to the left of the operand here.
     var leftGroup: Int? = nil
 
@@ -3126,6 +3156,15 @@ struct Parser {
             try expect(")", "to end argument list")
             return .call(.type(ty), args)
         }
+        // `[T?].self`
+        pos = save - 1
+        var named = save
+        while isPunctAt(named - pos, "[") || isPunctAt(named - pos, "(") {
+            named += 1
+        }
+        if identAt(named - pos).first?.isUppercase == true, let ty = try? typeRef(), isPunct("."), isPunctAt(1, "self") {
+            return .typeExpr(ty)
+        }
         pos = save
         if isPunct(":") && isPunctAt(1, "]") {
             _ = bump()
@@ -3652,7 +3691,11 @@ struct Parser {
             if !inExpr && isPunct(".") && identAt(1) == "Type" && !quoted(1) {
                 _ = bump()
                 _ = bump()
-                t = TypeRef.generic("__Metatype", [t]).placed(start, end: lastEnd())
+                if case .name("Any") = t.kind {
+                    t = TypeRef(kind: .existential(["__AnyMetatype"])).placed(start, end: lastEnd())
+                } else {
+                    t = TypeRef.generic("__Metatype", [t]).placed(start, end: lastEnd())
+                }
                 continue
             }
             if !isPunct("?") && !isPunct("??") {
@@ -5801,6 +5844,7 @@ struct Parser {
 
     // After `{`: `{ params in body }` or `{ body }`.
     mutating func closureExpr() throws -> Expr {
+        let open = lastPlace()
         let marked = pos > 0 && toks[pos - 1].mainActor
         var names: [String] = []
         var values: [Expr] = []
@@ -5880,7 +5924,7 @@ struct Parser {
         }
         let outerParams = usedParams
         usedParams = 0
-        let body = try blockRest()
+        let body = try builtBody(open, try blockRest())
         var c = Closure(params: params, implicitParams: implicitParams, ret: ret, body: body)
         c.usedParams = usedParams
         // (`{ [x] in $0 + x }` is written with `in` too.)
@@ -5993,7 +6037,9 @@ struct Parser {
 
     // A function's body, where the jumps around it mean nothing.
     mutating func functionBody() throws -> [Stmt] {
-        return try blockIn(JumpContext())
+        let open = here()
+        let body = try blockIn(JumpContext())
+        return try builtBody(open, body)
     }
 
     mutating func loopBody() throws -> [Stmt] {
@@ -6278,6 +6324,25 @@ struct Parser {
         }
     }
 
+    // Whether a line starts with an expression, which belongs to a `return`
+    // on the line before.
+    func atValue() -> Bool {
+        switch token().tok {
+        case .int, .float, .str:
+            return true
+        case .punct(let p):
+            return ["true", "false", "nil", "self", "(", "[", ".", "-", "!", "~"].contains(p)
+        case .ident(let n):
+            let starts = [
+                "defer", "do", "throw", "fallthrough", "class", "actor", "protocol", "extension", "typealias", "import",
+                "static", "async",
+            ]
+            return quoted(0) || (!starts.contains(n) && !n.hasPrefix("#") && !n.hasPrefix("@") && !isPunctAt(1, ":"))
+        default:
+            return false
+        }
+    }
+
     // At an `if` or `switch`, where an expression goes.
     func atBranches() -> Bool {
         return isPunct("if") || isPunct("switch")
@@ -6552,7 +6617,7 @@ struct Parser {
             if atBranches() {
                 // On the next line, too.
                 return try branches { Stmt.returnStmt($0) }
-            } else if token().newlineBefore || isPunct("}") || isPunct(";") || atEnd() || eatUnit() {
+            } else if isPunct("}") || isPunct(";") || atEnd() || (token().newlineBefore && !atValue()) || eatUnit() {
                 s = .returnStmt(nil)
             } else {
                 s = .returnStmt(try expr())
@@ -7071,11 +7136,17 @@ struct Parser {
                 if case .cast(let sub, let t) = p.kind {
                     ty = t
                     p = sub
+                } else if case .enumCase(let typeName, _, _, _) = p.kind, !typeName.isEmpty {
+                    // `catch let E.case(x)`
+                    ty = TypeRef.name(typeName).placed(p.at, end: p.end)
                 }
                 pat = p
             } else {
-                let p = try pattern("")
+                var p = try pattern("")
                 switch p.kind {
+                case .cast(let sub, let t):
+                    ty = t
+                    p = sub
                 case .enumCase(let typeName, _, _, _) where !typeName.isEmpty:
                     ty = TypeRef.name(typeName).placed(p.at, end: p.end)
                 default:

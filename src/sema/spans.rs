@@ -276,7 +276,7 @@ impl Checker {
         expect_args(name, args, want, nspan)?;
         let of = args.pop().expect("checked arguments").value;
         let tr = match &of.kind {
-            ExprKind::Member(base, m, _) if m == "self" => json::type_ref_of(base),
+            ExprKind::Member(base, m, _) if m == "self" => type_refs::type_ref_of(base),
             _ => None,
         };
         let Some(tr) = tr else {

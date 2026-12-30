@@ -86,7 +86,7 @@ extension Checker {
                         continue
                     }
                     for g in parent.body.methods where g.name == name && name != "subscript" {
-                        if g.kind != "init" && g.kind != "deinit" && !found.contains(where: { takesPlace(g, $0.1) }) {
+                        if g.kind != "init" && g.kind != "deinit" && !found.contains(where: { takesPlace(g, $0.1) && !distinct(g, $0.1) }) {
                             found.append((facts.origins["\(p) \(g.nameAt)"] ?? p, g))
                         }
                     }
@@ -152,7 +152,7 @@ extension Checker {
                 let m = try mentions(f)
                 let wanted = m.names || m.makes || facts.overridesStatic && isStaticKind(f.kind)
                 if !wanted
-                    || own.contains(where: { takesPlace($0, f) })
+                    || own.contains(where: { takesPlace($0, f) && !distinct($0, f) })
                 {
                     continue
                 }

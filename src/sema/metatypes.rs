@@ -55,7 +55,7 @@ impl Checker {
             }
             ExprKind::Paren(x) => return self.named_type(x),
             ExprKind::BindOptional(x) => TypeRefKind::Optional(Box::new(self.named_type(x)?), false),
-            _ => return json::type_ref_of(e),
+            _ => return type_refs::type_ref_of(e),
         };
         Some(TypeRef { kind, span: e.span })
     }
@@ -129,6 +129,10 @@ impl Checker {
             {
                 let mut value = args.pop().unwrap().value;
                 let t = self.expr(&mut value, None)?;
+                if t.existential_protos().is_some() {
+                    let message = format!("the type of '{t}' as a value is not supported yet");
+                    return Err(Diagnostic::error(span, message));
+                }
                 self.check_exact("type(of:)", t, span)?;
                 let meta = self.generic_type(METATYPE, vec![t], span)?;
                 let mut value = Expr::new(ExprKind::Checked(Box::new(value)), span);

@@ -468,7 +468,10 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+        // `.default`, `x.in`: any keyword is a name after a dot, but for two.
+        let member = start > 0 && self.src[start - 1] == b'.' && (start == 1 || self.src[start - 2] != b'.');
         match &self.text[start..self.pos] {
+            s if member && !matches!(s, "init" | "self" | "_") => Tok::Ident(s.to_string()),
             "func" => Tok::Func,
             "let" => Tok::Let,
             "var" => Tok::Var,

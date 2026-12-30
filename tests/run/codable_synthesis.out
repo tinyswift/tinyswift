@@ -1,0 +1,16 @@
+[{"a":{"_0":1}},{"a":{"_0":2,"x":"q"}},{"b":{}},{"default":{"_0":2}}]
+[{"a":{"_0":1}},{"a":{"_0":2,"x":"q"}},{"b":{}},{"default":{"_0":2}}]
+{"id":7,"o":[2],"v":1.5}
+G<Double>(v: 1.5, id: 7, o: Optional([2.0]))
+{"id":7,"v":"s"}
+G<String>(v: "s", id: 7, o: nil)
+{"a":1,"b":"z"}
+1 z
+{"ex":1,"z":2.5}
+K(x: 1, y: 2, z: 2.5)
+5
+Opt(rawValue: 5)
+{"a":1,"b":{"x":[true]}}
+Pair<Int, Dictionary<String, Array<Bool>>>(a: 1, b: ["x": [true]])
+{"a":2}
+CodingKeys(stringValue: "ex", intValue: nil) ex

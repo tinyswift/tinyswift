@@ -58,6 +58,8 @@ struct OperatorTable {
     var any = noPlace
     // The property wrappers, by name.
     var wrappers: [String: Wrapper] = [:]
+    // The result builders and what they are for.
+    var builders = BuilderTable()
     // The associated types that protocols name in their headers, which are
     // looked for in all files, too: what `P<Int>` is about.
     var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"]]
@@ -67,6 +69,9 @@ struct OperatorTable {
     var severalAliases = false
 
     init() {
+        for p in collectionProtocols {
+            primary[p] = ["Element"]
+        }
         let standard = [
             ("Assignment", "right"), ("Ternary", "right"), ("LogicalDisjunction", "left"),
             ("LogicalConjunction", "left"), ("Comparison", "none"), ("NilCoalescing", "right"), ("Casting", "none"),
@@ -271,7 +276,8 @@ struct OperatorTable {
             found = true
         }
         let to = min(limit, next)
-        let level = from == 0 ? min(limit, 4294967295) - 1 : from + (max(to, from) - from) / 2
+        // A group without relations leaves room for groups above it.
+        let level = from == 0 ? min(limit, 2147483647) - 1 : from + (max(to, from) - from) / 2
         groups.append(PrecedenceGroup(name: d.name, assoc: d.assoc, level: level, above: above))
     }
 
@@ -647,6 +653,7 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
         }
     }
     table.wrappers = try findWrappers(&out)
+    table.builders = try findBuilders(&out)
     return (out, table)
 }
 

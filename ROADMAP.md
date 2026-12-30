@@ -31,8 +31,7 @@ the toolchain.
 
 ### Non-goals (for now)
 
-* Objective-C interop, `@objc`, dynamic `Any` casting, result builders,
-  macros, reflection (`Mirror`).
+* Objective-C interop, `@objc`, macros, reflection (`Mirror`).
 * Source compatibility with Apple frameworks (Foundation, SwiftUI).
 * Full ABI compatibility with `swiftc`-compiled libraries.
 
@@ -1032,11 +1031,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     components). Implicit members now name static members of any type
     (`.zero`, `.seconds(1)`), and operators can take operands of different
     types.
-  * ✅ JSON: synthesized `Codable` for structs and raw-value enums, also
-    through a protocol that inherits from it
-    (generated Swift code per type, `src/sema/json.rs`), Foundation's
-    `JSONEncoder` (`.sortedKeys`, `.prettyPrinted`,
-    `.withoutEscapingSlashes`) and `JSONDecoder`, `Data`, `T.self`.
+  * ✅ JSON: `Codable` as in Swift, synthesized for structs, enums and
+    classes (generated Swift code per type, `src/sema/codable.rs`) or
+    written by hand with `CodingKey` and containers
+    (`src/sema/codable.swift`), Foundation's `JSONEncoder` (`.sortedKeys`,
+    `.prettyPrinted`, `.withoutEscapingSlashes`, snake case keys) and
+    `JSONDecoder`, `Data`, `T.self`.
 * ✅ Embedded examples (`examples/embedded`): Swift's `_Volatile` module
   (`VolatileMappedRegister<UIntN>` load/store, volatile C accesses),
   complete Cortex-M3 firmware that runs under QEMU in CI (`print` goes to

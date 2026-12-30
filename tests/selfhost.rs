@@ -815,12 +815,13 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 47] = [
+const CHECKER: [&str; 50] = [
     "lexer.swift",
     "localtypes.swift",
     "fallthrough.swift",
     "observers.swift",
     "wrappers.swift",
+    "builders.swift",
     "anyvalues.swift",
     "opening.swift",
     "genericmembers.swift",
@@ -835,6 +836,7 @@ const CHECKER: [&str; 47] = [
     "callable.swift",
     "genericbases.swift",
     "keypaths.swift",
+    "dynamicmembers.swift",
     "witnesses.swift",
     "methodvalues.swift",
     "subscripts.swift",
@@ -843,6 +845,7 @@ const CHECKER: [&str; 47] = [
     "tokenrules.swift",
     "operators.swift",
     "operatorcalls.swift",
+    "overloads.swift",
     "parser.swift",
     "modules.swift",
     "accesslevels.swift",
@@ -861,7 +864,7 @@ const CHECKER: [&str; 47] = [
     "escaping.swift",
     "library.swift",
     "exports.swift",
-    "json.swift",
+    "codable.swift",
     "checkdump/main.swift",
 ];
 
@@ -2104,6 +2107,7 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
             "fallthrough.swift",
             "observers.swift",
             "wrappers.swift",
+            "builders.swift",
             "operators.swift",
             "parser.swift",
             "parsedump/main.swift",

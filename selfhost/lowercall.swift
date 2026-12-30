@@ -137,6 +137,7 @@ extension Lower {
         if !c.implicitNames.isEmpty {
             e = c.withForced(e)
         }
+        e = c.withDynamicMember(e)
         if c.functionSubscripts, let call = c.subscriptCall(e), let p = try functionPlace(e, call) {
             return p
         }
@@ -792,11 +793,12 @@ extension Lower {
             if case .named(let s) = t, c.structs[n] != nil || c.genericStructs[n] != nil || n == "Self" {
                 return try memberwise(s, record?.args ?? args)
             }
-            if c.structs[n] != nil && c.builtinSelf(n) == nil {
+            let made = n == "Self" ? c.selfType ?? c.staticCtx ?? n : n
+            if c.structs[made] != nil && c.builtinSelf(made) == nil {
                 return try fromRaw(t, args)
             }
             // `Self(...)` in an extension of a built-in type.
-            return try builtin(n == "Self" ? c.selfType ?? c.staticCtx ?? n : n, args, t, expected)
+            return try builtin(made, args, t, expected)
         case .method(let recv, let m):
             if case .name("Bool") = recv.kind, m == "random", !c.isVariable("Bool") {
                 return try library("__tsRandomBool", [])
@@ -1573,11 +1575,6 @@ extension Lower {
                 drop(x)
             }
             return Val(id: r[0], ty: t, owned: true)
-        case .named("JSONEncoder"):
-            let x = args[0].value
-            return try lower(codingCall(recv, display(try typeOf(x, nil)), x, true), nil)
-        case .named("JSONDecoder"):
-            return try lower(codingCall(recv, display(t), args[1].value, false), nil)
         case .named(let n):
             if m == "withLock", c.isInstance(rt, "Mutex"), case .closure(let x) = args[0].value.kind {
                 return try withLock(recv, n, x, t)

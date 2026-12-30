@@ -1,8 +1,7 @@
-5 min Duration(minutes: 5)
-true minute
-Duration(minutes: 7)
-Duration(minutes: 5)
-won by 2
-lost
-true
-true
+Swift.Range<Swift.Int>
+Swift.Array<Swift.ClosedRange<Swift.Double>>
+Swift.Set<Swift.String>
+Swift.Dictionary<Swift.String, Swift.Optional<Swift.Set<Swift.Int>>>
+Mine<Swift.Range<Swift.Int>> false
+Data false
+[Set([])] [Range(0..<3)]

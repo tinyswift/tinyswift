@@ -148,6 +148,10 @@ extension Checker {
                     return e
                 }
                 let t = try expr(args[0].value, nil)
+                if case .existential = t {
+                    throw CheckError(
+                        message: "the type of '\(display(t))' as a value is not supported yet", at: e.at, end: e.end)
+                }
                 try checkExact("type(of:)", t, e)
                 (typeAt, typeEnd) = (e.at, e.end)
                 return metatypeCall(try genericType(metatypeName, [t]), args).placed(like: e)
@@ -159,7 +163,7 @@ extension Checker {
                 let base = try typeBase(recv, e) ?? recv
                 // `Int.init(x)` is `Int(x)`.
                 if m == "init", case .name(let n) = base.kind, !isVariable(n),
-                    numericNamed(n) || ["Int", "Double", "Bool", "String", "Character"].contains(n)
+                    numericByName(n) != nil || ["Bool", "String", "Character"].contains(n)
                 {
                     return Expr(kind: .call(.name(n), args)).placed(like: e)
                 }

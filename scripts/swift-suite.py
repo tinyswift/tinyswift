@@ -182,7 +182,9 @@ class Chunk:
         m = re.match(r"extension\s+(?:Swift\.)?(\w+)", body)
         if m:
             self.extends = m[1]
-            self.conforms = ":" in body.split("{")[0].split("where")[0]
+            inherits = body.split("{")[0].split("where")[0].partition(":")
+            self.conforms = bool(inherits[1])
+            self.adopts = set(re.findall(r"\w+", inherits[2]))
             self.members = {x[1].strip("`") for x in DECLARES.findall(code)}
         elif re.match(r"(prefix |postfix |infix )?operator\b", body):
             self.names.update(re.findall(r"operator\s+(\S+)", body))
@@ -267,7 +269,8 @@ def needed(roots, pool, everything=False):
                     wanted = e.extends in present and (
                         everything or e.conforms or e.members & uses)
                 else:
-                    wanted = bool(e.members & uses)
+                    # A built-in type: what it conforms to matters, too.
+                    wanted = bool(e.members & uses) or e.extends in uses and bool(e.adopts & present)
                 if wanted:
                     chosen.add(id(e))
                     todo.append(e)

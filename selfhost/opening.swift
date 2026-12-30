@@ -330,7 +330,9 @@ extension Checker {
     // is nil) for what has no entry of its own among the requirements: the
     // function to call with `p` and the arguments. Nil if there is no such
     // member.
-    mutating func openedMember(_ any: [String], _ name: String, _ given: [String]?) throws -> Sig? {
+    mutating func openedMember(
+        _ any: [String], _ name: String, _ given: [String]?, _ args: [Arg] = [], _ expected: Ty? = nil
+    ) throws -> Sig? {
         let me = Ty.existential(any)
         let place = access.place
         let errorAt = place.nameAt
@@ -353,23 +355,33 @@ extension Checker {
         }
         let isSubscript = name == "subscript"
         let kind = isSubscript ? "getter" : "normal"
-        let all = protocolMembers(any, name)
-        guard let f = all.first(where: { $0.kind == kind && $0.requires.isEmpty && paramLabels($0) == labels }) else {
+        let all = protocolMembers(any, name).filter {
+            $0.kind == kind && $0.requires.isEmpty && paramLabels($0) == labels
+        }
+        if all.isEmpty {
             return nil
         }
+        let f = all.count == 1 ? all[0] : try meantMember(all, any, args, expected)
+        // A generic one is another function for each types it is called with.
+        var instance: Sig? = nil
         if !f.generics.isEmpty {
-            throw CheckError(
-                message: "calling generic member '\(name)' of an 'any' value is not supported yet", at: namePlace)
+            if f.params.contains(where: { isOfSelf($0.type, any) }) || (f.ret.map { isOfSelf($0, any) } ?? false) {
+                throw unusable(any, name)
+            }
+            instance = try instantiate(standAlone(f), args, expected)
         }
         var doing = Doing(params: [me], inouts: [f.isMutating && !holdsObjects(me)], ret: .void, body: "")
-        for p in f.params {
+        for k in 0..<f.params.count {
+            let p = f.params[k]
             if isOfSelf(p.type, any) || p.variadic {
                 throw unusable(any, name)
             }
-            doing.params.append(try resolveValue(p.type))
+            doing.params.append(try instance?.params[k] ?? resolveValue(p.type))
             doing.inouts.append(p.isInout)
         }
-        if let r = f.ret {
+        if let s = instance {
+            doing.ret = s.ret
+        } else if let r = f.ret {
             guard let t = covariant(r, any) else {
                 throw unusable(any, name)
             }
@@ -385,8 +397,70 @@ extension Checker {
         doing.body = isSubscript ? "__c[\(args)]" : "__c.__callee(\(args))"
         doing.callee = name
         doing.standsFor = "\(name)(\(labelsText(labels)))"
-        let key = "\(name)(\(labelsText(labels)))\(doing.inouts[0] ? " mutating" : "")"
+        let types = doing.params.dropFirst().map { display($0) }.joined(separator: ", ")
+        let changing = doing.inouts[0] ? " mutating" : ""
+        let key = "\(name)(\(labelsText(labels)))\(changing)(\(types)) -> \(display(doing.ret))"
         return try opened(key, doing, errorAt, place.nameEnd)
+    }
+
+    // The generic requirement `f` as a function that isn't in a type, to find
+    // out what types a call of it is for.
+    func standAlone(_ f: FuncDecl) -> FuncDecl {
+        var alone = f
+        alone.isMutating = false
+        alone.kind = "normal"
+        alone.body = trapBody(f.at)
+        return alone
+    }
+
+    // Which of the members `all` of an `any P`, which have the same labels,
+    // a call means.
+    mutating func meantMember(_ all: [FuncDecl], _ any: [String], _ args: [Arg], _ expected: Ty?) throws -> FuncDecl {
+        var sigs: [Sig] = []
+        for (i, f) in all.enumerated() where f.generics.isEmpty {
+            if f.params.contains(where: { isOfSelf($0.type, any) }) || (f.ret.map { isOfSelf($0, any) } ?? false) {
+                continue
+            }
+            var sig = try signature(f, nil)
+            sig.symbol = String(i)
+            // (An extension may give what is required.)
+            if !sigs.contains(where: { sameTypes($0.params, sig.params) && same($0.ret, sig.ret) }) {
+                sigs.append(sig)
+            }
+        }
+        var failed: CheckError? = nil
+        if !sigs.isEmpty {
+            do {
+                let s = sigs.count == 1 ? sigs[0] : try overload(sigs, sigs[0], args, "", expected)
+                if try sigs.count > 1 || accepts([s], args) {
+                    return all[Int(s.symbol)!]
+                }
+                try checkArgs(args, s)
+            } catch let e as CheckError {
+                failed = e
+            }
+        }
+        for f in all where !f.generics.isEmpty {
+            do {
+                let s = try instantiate(standAlone(f), args, expected)
+                if try accepts([s], args) {
+                    return f
+                }
+            } catch is CheckError {
+                continue
+            }
+        }
+        if let failed {
+            throw failed
+        }
+        return all[0]
+    }
+
+    // Whether an `any P` has a method `name` beyond those in its table.
+    func hasOpened(_ any: [String], _ name: String, _ labels: [String]) -> Bool {
+        return protocolMembers(any, name).contains {
+            $0.kind == "normal" && paramLabels($0) == labels && ($0.isMutating || !$0.generics.isEmpty)
+        }
     }
 
     // The call of `sig`, a function that `opened` made for `p.name`, with `p`

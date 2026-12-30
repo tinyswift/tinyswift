@@ -37,12 +37,19 @@ fn match_refs<'a>(req: &TypeRef, have: &'a TypeRef, member: &str) -> Option<&'a 
     }
 }
 
+/// Whether two members of a name can be the same. (`c[i]` is another
+/// subscript than `c[i..<j]`.)
+pub(super) fn alike(a: &FuncDecl, b: &FuncDecl) -> bool {
+    let is_range = |p: &Param| matches!(&p.ty.kind, TypeRefKind::Generic(n, _) if n == "Range");
+    !is_named(&a.name, "subscript") || a.params.iter().map(is_range).eq(b.params.iter().map(is_range))
+}
+
 impl Checker {
     /// `base.Member`: an associated type or nested alias of a resolved type.
     /// (`member` can be one of another, as in `Iterator.Element`; the empty
     /// name is `base` itself.)
     pub(super) fn member_type(&mut self, base: Type, member: &str, span: Span) -> Result<Type> {
-        if member.is_empty() {
+        if member.is_empty() || base == Type::Unknown {
             return Ok(base);
         }
         if let Some((first, rest)) = member.split_once('.') {
@@ -53,6 +60,31 @@ impl Checker {
             && let Some(e) = builtin_element(base)
         {
             return Ok(e);
+        }
+        if member == "Iterator"
+            && let Some(e) = builtin_element(base)
+        {
+            return self.generic_type("__SliceIterator", vec![e], span);
+        }
+        let named = |n: &str| TypeRefKind::Name(n.into());
+        let known = |kind| TypeRef { kind, span };
+        if let Some(e) = base.array_elem() {
+            match member {
+                "Index" => return Ok(Type::Int),
+                "SubSequence" => return self.generic_type("ArraySlice", vec![e], span),
+                "Indices" => return self.generic_type("Range", vec![Type::Int], span),
+                _ => {}
+            }
+        }
+        if base == Type::String {
+            match member {
+                "Index" => return self.resolve_type(&known(named("__StringIndex"))),
+                "SubSequence" => return Ok(base),
+                "Indices" => {
+                    return self.resolve_type(&known(TypeRefKind::Array(Box::new(known(named("__StringIndex"))))));
+                }
+                _ => {}
+            }
         }
         self.instantiate_extended(base)?;
         let owner = self.member_owner(base);
@@ -156,6 +188,30 @@ impl Checker {
         }
         let plain = |t: &TypeRef| standins::replaced(t, &aliases);
         let mut found: Option<TypeRef> = None;
+        // What Swift's own protocols say: the types of `next()` and
+        // `makeIterator()`.
+        let returned = |name: &str| {
+            let mut all = decls.methods.iter().filter(|m| m.name == name && m.params.is_empty());
+            all.find_map(|m| m.ret.clone())
+        };
+        let mut made_iterator = false;
+        let iterates = protos.iter().any(|p| p == "IteratorProtocol");
+        if iterates && member == "Element" {
+            found = returned("next").and_then(|t| match t.kind {
+                TypeRefKind::Optional(t, _) => Some(*t),
+                _ => None,
+            });
+        }
+        if found.is_none() && protos.iter().any(|p| p == "Sequence") {
+            let made = returned("makeIterator");
+            made_iterator = made.is_some();
+            if member == "Iterator" {
+                if made.is_none() && iterates {
+                    return Ok(Some(self.nominal_type(id)));
+                }
+                found = made;
+            }
+        }
         for p in &protos {
             let Some(pd) = self.protocols.get(p) else { continue };
             if !pd.assoc.iter().any(|a| a.name == member) {
@@ -163,12 +219,12 @@ impl Checker {
             }
             for f in &pd.funcs {
                 let labels = param_labels(f);
-                let generic = self.generic_methods.iter().filter(|(k, _)| k.0 == id).map(|(_, m)| &m.0);
+                let generic = self.all_generic_methods().filter(|(k, _)| k.0 == id).map(|(_, m)| &m.0);
                 let Some(m) = decls
                     .methods
                     .iter()
                     .chain(generic)
-                    .find(|m| m.name == f.name && m.kind == f.kind && param_labels(m) == labels)
+                    .find(|m| m.name == f.name && m.kind == f.kind && param_labels(m) == labels && alike(f, m))
                 else {
                     continue;
                 };
@@ -199,6 +255,16 @@ impl Checker {
                 break;
             }
         }
+        if found.is_none()
+            && member == "Element"
+            && made_iterator
+            && let Some(t) = self.assoc_binding(id, "Iterator")?
+        {
+            if self.member_owner(t).is_none() {
+                return Ok(None);
+            }
+            return self.member_type(t, "Element", Span::default()).map(Some);
+        }
         let Some(tr) = found.or_else(|| self.stated(&protos, member)) else { return Ok(None) };
         let params = self.type_decls[&id].params.clone();
         let saved = std::mem::replace(&mut self.type_params, params);
@@ -224,7 +290,8 @@ impl Checker {
                 return Some(t.clone());
             }
             match &t.kind {
-                TypeRefKind::Name(n) if is_member(n) => {
+                // (`SubSequence.SubSequence == SubSequence` says nothing.)
+                TypeRefKind::Name(n) if is_member(n) && !r.path().split('.').any(|n| n == member) => {
                     Some(TypeRef { kind: TypeRefKind::Name(r.path()), span: r.span })
                 }
                 _ => None,

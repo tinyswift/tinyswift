@@ -104,6 +104,12 @@ impl Checker {
         for p in self.protocol_closure([p.to_string()]) {
             out.extend(self.protocols.get(&p).into_iter().flat_map(|d| d.assoc.iter().map(|a| a.name.clone())));
             out.extend(self.protocol_aliases.get(&p).into_iter().flatten().map(|a| a.0.clone()));
+            let known: &[&str] = match p.as_str() {
+                "Sequence" => &["Element", "Iterator"],
+                "IteratorProtocol" => &["Element"],
+                _ => &[],
+            };
+            out.extend(known.iter().map(|n| n.to_string()));
         }
         out
     }
@@ -216,9 +222,16 @@ impl Checker {
         facts.conforms.extend(
             self.protocol_closure([p.to_string()]).into_iter().filter(|q| q != p).map(|q| (path.to_string(), q)),
         );
-        let Some(d) = self.protocols.get(p) else { return };
-        let map = self.members_of(p, path);
         let is_path = |n: &str| n == root(path);
+        let Some(d) = self.protocols.get(p) else {
+            if p == "Sequence" {
+                let element = TypeRef { kind: TypeRefKind::Name(format!("{path}.Element")), span: Span::default() };
+                facts.conforms.push((format!("{path}.Iterator"), "IteratorProtocol".into()));
+                facts.same(&format!("{path}.Iterator.Element"), &element, &is_path);
+            }
+            return;
+        };
+        let map = self.members_of(p, path);
         let inside = |r: &str| match r.strip_prefix("Self") {
             Some(rest) => format!("{path}{rest}"),
             None => format!("{path}.{r}"),

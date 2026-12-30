@@ -1,5 +1,6 @@
 # Pieces of Swift's tests that tinyswift gets wrong, and why (scripts/swift-suite.py).
 # Fixing one means deleting its line here.
+test/AssociatedTypeInference/associated_type_inference.swift:38  # accepts: the first of two types that an associated type could be
 test/AssociatedTypeInference/associated_type_inference.swift:722  # accepts: ?
 test/AssociatedTypeInference/typed_throws_getter.swift:48  # accepts: a requirement's error type is not compared
 test/Availability/availability_literals_inferred.swift:12  # accepts: 'S' is unavailable
@@ -18,12 +19,14 @@ test/Constraints/diag_ambiguities.swift:80  # accepts: binary operator '/' canno
 test/Constraints/diag_ambiguities.swift:95  # accepts: cannot convert value of type 'T' to expected argument type 'Int'
 test/Constraints/dictionary_literal.swift:107  # accepts: the element types of a literal in a generic function that nothing calls
 test/Constraints/function.swift:179  # accepts: passing non-escaping parameter 'fn' to a function value that takes an '@escaping' closure (it is kept alive)
+test/Constraints/members.swift:359  # accepts: a call of the global function 'max' where a method called so is meant
 test/Constraints/moveonly_tuples.swift:13  # accepts: tuple with noncopyable element type 'Butt' is not supported
 test/Constraints/moveonly_tuples.swift:18  # accepts: type '(Int, Butt, T)' containing noncopyable element is not supported
 test/Constraints/ranking_ambiguities.swift:19  # accepts: ambiguous use of 'init'
 test/Constraints/ranking_ambiguities.swift:30  # accepts: ambiguous use of 'init'
 test/Constraints/ranking_ambiguities.swift:41  # accepts: ambiguous use of 'init'
 test/Constraints/ranking_ambiguities.swift:53  # accepts: ambiguous use of 'init'
+test/Constraints/result_builder_diags.swift:355  # accepts: explicit 'self' in an escaping closure is not asked for
 test/Constraints/tuple-arguments-unsupported.swift:22  # accepts: closure tuple parameter does not support destructuring with implicit parameters (outside of a call's arguments)
 test/Constraints/tuple-arguments-unsupported.swift:24  # accepts: closure tuple parameter does not support destructuring with implicit parameters (outside of a call's arguments)
 test/Generics/concrete_same_type_versus_anyobject.swift:22  # accepts: no type for 'U' can satisfy both 'U : AnyObject' and 'U == S' in an extension
@@ -37,8 +40,11 @@ test/Generics/non_confluent.swift:10  # accepts: cannot build rewrite system for
 test/Generics/non_confluent.swift:3  # accepts: cannot build rewrite system for protocol; rule length limit exceeded
 test/Generics/non_confluent.swift:38  # accepts: cannot build rewrite system for generic signature; rule length limit exceeded
 test/Generics/protocol_extension_where_clause.swift:12  # accepts: 'A' was defined in extension of protocol 'P' and cannot be referenced from a associated type inheritance clause
+test/Generics/rdar123013710.swift:11  # accepts: a protocol whose requirements refer to themselves through an extension
 test/Generics/rdar90402519.swift:25  # accepts: cannot build rewrite system for protocol; concrete nesting limit exceeded
+test/Generics/requirement_inference.swift:301  # accepts: type 'Self.B' does not conform to protocol 'P20' in a protocol's where clause
 test/Generics/requirement_machine_diagnostics.swift:90  # accepts: duplicate inheritance from 'AnyObject'
+test/Interpreter/archetype_casts.swift  # `self` in a protocol extension's method, given to a generic function, has the type of the class that conforms, not of its subclass
 test/Interpreter/moveonly_address_maximize.swift  # a value consumed on one path only is destroyed at the end of the scope on the others, in Swift where the paths join
 test/NameLookup/name_lookup_min_max_conditional_conformance.swift:28  # accepts: use of 'max' refers to instance method rather than global function 'max' in module 'Swift'
 test/NameLookup/name_lookup_min_max_conditional_conformance.swift:46  # accepts: use of 'foo' refers to instance method rather than global function 'foo'
@@ -91,6 +97,7 @@ test/attr/attr_inheritActorContext.swift:18  # accepts: @_inheritActorContext on
 test/attr/attr_inlinable_typealias.swift:14  # accepts: type alias 'PrivateAlias' is private and cannot be referenced from an '@inlinable' function
 test/attr/attr_marker_protocol.swift:18  # accepts: `@_marker` is ignored
 test/attr/attr_marker_protocol.swift:4  # accepts: `@_marker` is ignored
+test/attr/attr_marker_protocol.swift:47  # accepts: a cast to a marker protocol
 test/attr/attr_marker_protocol.swift:69  # accepts: `@_marker` is ignored
 test/attr/attr_marker_protocol.swift:8  # accepts: `@_marker` is ignored
 test/attr/attr_noescape.swift:288  # accepts: '@escaping' may only be used in function parameter position
@@ -119,7 +126,6 @@ test/decl/protocol/conforms/self.swift:68  # accepts: type 'SillyClass' does not
 test/decl/protocol/effectful_properties.swift:229  # accepts: of two requirements, the one that does not throw is used
 test/decl/protocol/effectful_properties.swift:238  # accepts: of two requirements, the one that does not throw is used
 test/decl/protocol/req/recursion.swift:7  # accepts: cannot build rewrite system for generic signature; concrete nesting limit exceeded
-test/decl/protocol/special/coding/struct_codable_invalid_codingkeys.swift:13  # accepts: type 'InvalidCodingKeys2' does not conform to protocol 'Encodable'
 test/decl/protocol/typealias_inference.swift:15  # accepts: reference to invalid type alias 'Closure' of type 'Base<Value>'
 test/decl/subscript/static.swift:21  # accepts: `mutating` accessors of static subscripts
 test/decl/subscript/subscripting.swift:343  # accepts: value of type 'GenSubscriptFixitTest' has no property or method named 'subscript'; did you mean to use the subscript operator?
@@ -139,5 +145,6 @@ validation-test/Sema/type_checker_crashers_fixed/rdar28048391.swift:7  # accepts
 validation-test/compiler_crashers_2_fixed/0199-rdar52679284.swift:5  # accepts: internal initializer 'init(wrappedValue:)' cannot have more restrictive access than its enclosing property wrapper type
 validation-test/compiler_crashers_2_fixed/issue-55167.swift:36  # accepts: converting non-escaping value to '@convention(c) () -> Void' may allow it to escape (an ordinary closure here)
 validation-test/compiler_crashers_2_fixed/issue-55167.swift:57  # accepts: converting non-escaping value to '@convention(c) () -> Void' may allow it to escape (an ordinary closure here)
+validation-test/compiler_crashers_2_fixed/issue-55309.swift:16  # accepts: a dynamic member that is an enum's case
 validation-test/compiler_crashers_2_fixed/issue-63997.swift:11  # accepts: same-type constraint 'Self' == 'J<Self.A>' is recursive
 validation-test/compiler_crashers_fixed/28806-swift-silmodule-get-or-create-function.swift:10  # accepts: multiple definitions of symbol 'main'

@@ -1,0 +1,43 @@
+text 0
+bye first 0
+plain 0 worked
+bye first 0
+bye again
+again 0 failed
+maybe 0
+bye maybe 0
+maybe 0 worked
+1
+bye default
+defaults 0 worked
+choice 0
+bye choice 0
+choice 0 worked
+pair 0 0 pair 0 1
+bye pair 0 0
+bye pair 0 1
+pair 0 worked
+0
+bye base 0
+base 0 worked
+1
+bye base 0
+bye derived 0
+derived 0 worked
+bye first 1
+plain 1 failed
+bye first 1
+again 1 failed
+bye maybe 1
+maybe 1 worked
+bye default
+defaults 1 failed
+bye choice 1
+choice 1 failed
+bye pair 1 0
+pair 1 failed
+bye base 1
+base 1 failed
+bye base 1
+bye derived 1
+derived 1 failed

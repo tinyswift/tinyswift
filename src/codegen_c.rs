@@ -815,7 +815,13 @@ pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String
     match t {
         Type::Struct(id) | Type::Enum(id) | Type::Class(id) => {
             let info = &checked.structs[id.0 as usize];
-            let module = checked.module_of(&info.name).unwrap_or(module);
+            let first = &info.name[..info.name.find(['.', '<']).unwrap_or(info.name.len())];
+            let of_library = crate::sema::library_names().get(first) == Some(&false);
+            let module = match first {
+                "JSONEncoder" | "JSONDecoder" | "Data" if of_library => "Foundation",
+                _ if of_library => "Swift",
+                _ => checked.module_of(&info.name).unwrap_or(module),
+            };
             match &info.type_args {
                 Some((base, args)) => {
                     let args: Vec<String> = args.iter().map(|a| q(*a)).collect();
@@ -2846,6 +2852,13 @@ impl<'a> Gen<'a> {
         } else if let Some(t) = self.throws_ret {
             let fidx = self.scope_index(|k| matches!(k, ScopeKind::Function));
             self.cleanup_error(fidx);
+            // An initializer that fails lets go of the properties it has set.
+            if self.in_init
+                && self.init_ret == "self_storage"
+                && let Some(r) = self.release_s(t, "self_storage")
+            {
+                self.line(&r);
+            }
             if t == Type::Void {
                 self.line("return;");
             } else {

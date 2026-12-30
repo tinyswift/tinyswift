@@ -2562,6 +2562,13 @@ impl<'a> FnBuilder<'a> {
                 let obj = vals[tys.len()];
                 self.release(&[obj]);
                 vals[tys.len()] = self.zeros(&[Type::Object])[0];
+            } else if self.is_init {
+                // Any other lets go of the properties it has set.
+                let set = self.read_var("self");
+                self.release(&set);
+                let kinds: Vec<Type> = set.iter().map(|v| self.types[v.0 as usize]).collect();
+                let zeros = self.zeros(&kinds);
+                vals[tys.len()..tys.len() + set.len()].copy_from_slice(&zeros);
             }
             self.terminate(Terminator::Return(vals));
         } else {

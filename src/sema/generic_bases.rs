@@ -79,9 +79,11 @@ impl Checker {
     }
 
     /// Whether what `e` means may depend on what is expected of it: `.a` and
-    /// `Result.failure(.a)`.
+    /// `Result.failure(.a)`, and `f()` for functions that differ in their
+    /// results.
     pub(super) fn wants_context(&self, e: &Expr) -> bool {
         let base = match &e.kind {
+            ExprKind::Call { callee: Callee::Name(n, _), args, .. } => return self.differ_in_results(n, args),
             ExprKind::Paren(x) => return self.wants_context(x),
             ExprKind::Member(base, ..) | ExprKind::Call { callee: Callee::Method(base, ..), .. } => base,
             _ => return is_implicit_member(e),

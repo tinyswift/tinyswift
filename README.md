@@ -10,9 +10,9 @@ Every tinyswift program is also a valid Swift program. See
 > **Status:** early: 0.1.1 is the latest release. It has structs, enums,
 > classes with ARC, generics, protocols, closures, typed throws,
 > `async`/`await` and actors on all CPU cores, noncopyable types and spans.
-> It lacks much that Swift programs use, such as `AnyHashable`,
-> result builders and large parts of the standard library, so most existing
-> Swift code needs changes. What is missing is an error at compile time.
+> It lacks much that Swift programs use, such as `AnyHashable`, macros
+> and large parts of the standard library, so most existing Swift code
+> needs changes. What is missing is an error at compile time.
 > [How tinyswift is checked against Swift](docs/validation.md) has the
 > results and the full list.
 
@@ -734,10 +734,10 @@ if elapsed > .milliseconds(100) {
 
 ### JSON
 
-Structs and raw-value enums conform to `Codable` (or `Encodable`,
+Structs, enums and classes conform to `Codable` (or `Encodable`,
 `Decodable`) as in Swift, and Foundation's `JSONEncoder` and `JSONDecoder`
-read and write them, along with arrays, optionals and `[String: T]`
-dictionaries of them:
+read and write them, along with arrays, optionals, sets and dictionaries of
+them:
 
 ```swift
 import Foundation
@@ -756,9 +756,10 @@ let points = try JSONDecoder().decode([Point].self, from: data)
 ```
 
 The conformances are synthesized at compile time (no reflection), so
-encoding is plain generated code on every backend. Not yet: custom
-`CodingKeys`, hand-written `encode(to:)`/`init(from:)`, classes and
-generic types.
+encoding is plain generated code on every backend. A `CodingKeys` enum
+renames or leaves out properties, and `encode(to:)` and `init(from:)` can be
+written by hand with keyed, unkeyed and single value containers. Not yet:
+`userInfo`, strategies for dates and data, and other formats than JSON.
 
 These are the first parts of the standard library, written in Swift
 (`src/sema/stdlib.rs`); a program's own declaration of the same name takes

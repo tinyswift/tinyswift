@@ -2152,3 +2152,162 @@ func f() {
     print(c, a, b)
 }
 f()
+
+// a result builder that builds no block: 2:23 result builder must provide at least one static 'buildBlock' method, or both 'buildPartialBlock(first:)' and 'buildPartialBlock(accumulated:next:)'
+@resultBuilder struct B { static func buildOptional(_ x: Int?) -> Int { 0 } }
+
+// an optional part for a builder that takes none: 4:5 closure containing control flow statement cannot be used with result builder 'B'
+@resultBuilder struct B { static func buildBlock(_ x: Int...) -> Int { x.count } }
+@B func f(_ on: Bool) -> Int {
+    if on { 1 }
+}
+print(f(true))
+
+// a guard among the parts of a builder: 4:5 closure containing control flow statement cannot be used with result builder 'B'
+@resultBuilder struct B { static func buildBlock(_ x: Int...) -> Int { x.count } }
+@B func f(_ on: Bool) -> Int {
+    guard on else { fatalError() }
+    1
+}
+print(f(true))
+
+// a function among the parts of a builder: 5:5 closure containing a declaration cannot be used with result builder 'B'
+@resultBuilder struct B { static func buildBlock(_ x: Int...) -> Int { x.count } }
+func f(@B _ make: () -> Int) -> Int { make() }
+print(f {
+    func g() -> Int { 2 }
+    g()
+})
+
+// a part of another type than the builder takes: 4:5 cannot convert value of type 'String' to specified type 'Int'
+@resultBuilder struct B { static func buildBlock(_ x: Int...) -> Int { x.count } }
+@B func f() -> Int {
+    "a"
+}
+print(f())
+
+// a result builder with arguments: 3:1 result builder attributes cannot have arguments
+@resultBuilder struct B { static func buildBlock(_ x: Int...) -> Int { x.count } }
+@B(1) func f() -> Int { 1 }
+
+// a member that no string or path finds: 7:11 value of type 'Box' has no member 'z'
+struct Point { var x = 1 }
+@dynamicMemberLookup struct Box {
+    var p = Point()
+    subscript(dynamicMember path: KeyPath<Point, Int>) -> Int { p[keyPath: path] }
+}; let box = Box()
+print(box.z)
+
+// a member of a sequence's extension for other elements: 3:13 referencing instance method 'sum()' on 'Sequence' requires the types 'String' and 'Int' be equivalent
+extension Sequence where Element == Int { func sum() -> Int { return 0 } }
+print(["a"].sum())
+
+// a member of Comparable's extension on a type that is not one: 4:11 value of type 'A' has no member 'up'
+extension Comparable { func up() -> Int { return 1 } }
+struct A {}
+print(A().up())
+
+// a member of Equatable's extension on an array of others: 4:13 referencing instance method 'eq(_:)' on 'Equatable' requires that 'A' conform to 'Equatable'
+extension Equatable { func eq(_ o: Self) -> Bool { return self == o } }
+struct A {}
+print([A()].eq([]))
+
+// an extension of a built-in protocol with a conformance: 2:23 extension of protocol cannot have an inheritance clause
+extension Comparable: Named {}
+protocol Named {}
+
+// a collection that cannot go to the next index: 2:8 type 'S' does not conform to protocol 'Collection'
+struct S: Collection {
+    var startIndex: Int { return 0 }
+    var endIndex: Int { return 1 }
+    subscript(i: Int) -> Int { return i }
+}
+
+// a collection that cannot go back: 9:7 global function 'f' requires that 'S' conform to 'BidirectionalCollection'
+func f<C: BidirectionalCollection>(_ c: C) -> Int { return c.count }
+struct S: Collection {
+    var startIndex: Int { return 0 }
+    var endIndex: Int { return 1 }
+    subscript(i: Int) -> Int { return i }
+    func index(after i: Int) -> Int { return i + 1 }
+}
+print(f(S()))
+
+// a string where one that can be changed in place is needed: 3:7 global function 'f' requires that 'String' conform to 'MutableCollection'
+func f<C: MutableCollection>(_ c: C) -> Int { return c.count }
+print(f("abc"))
+
+// an element of a collection that cannot be set: 9:1 cannot assign through subscript: subscript is get-only
+struct S: Collection {
+    var startIndex: Int { return 0 }
+    var endIndex: Int { return 1 }
+    subscript(i: Int) -> Int { return i }
+    func index(after i: Int) -> Int { return i + 1 }
+}
+var s = S()
+s[0] = 1
+
+// a number as the index of any collection: 2:53 no exact matches in call to 'subscript'
+func f<C: Collection>(_ c: C) -> C.Element { return c[0] }
+
+// a collection's extension that changes it without saying so: 2:66 cannot use mutating member on immutable value: 'self' is immutable
+extension RangeReplaceableCollection { func grow(_ x: Element) { append(x) } }
+
+// an extension of Sendable: 2:11 cannot extend protocol 'Sendable'
+extension Sendable {}
+
+// an override of an overload with other types: 6:28 method does not override any method from its superclass
+class A {
+    func f(_ x: Int) {}
+    func f(_ x: String) {}
+}
+class B: A { override func f(_ x: Double) {} }
+
+// encoding a value that cannot be: 5:13 instance method 'encode' requires that 'Plain' conform to 'Encodable'
+import Foundation
+
+struct Plain { let x: Int }
+let d = try JSONEncoder().encode(Plain(x: 1))
+
+// a property that cannot be coded: 3:8 type 'S' does not conform to protocol 'Encodable'
+struct P {}
+struct S: Encodable { var a: Int; var p: P }
+
+// a coding key for no property: 2:8 type 'S' does not conform to protocol 'Encodable'
+struct S: Codable {
+    var a: Int
+    enum CodingKeys: String, CodingKey { case a, b }
+}
+
+// a property without a key or a value: 2:8 type 'S' does not conform to protocol 'Decodable'
+struct S: Decodable {
+    var a: Int
+    var b: Int
+    enum CodingKeys: String, CodingKey { case a }
+}
+
+// a class whose own initializers miss a property when decoding: ok
+class A: Codable { var a = 1 }
+class B: A { var b = 2 }
+
+// an empty enum cannot be Encodable: 2:6 cannot automatically synthesize 'Encodable' conformance for empty enum 'E'
+enum E: Encodable {}
+
+// an enum whose coding keys are no enum: 2:6 type 'E' does not conform to protocol 'Decodable'
+enum E: Decodable {
+    case a
+    struct CodingKeys: CodingKey {
+        var stringValue: String
+        var intValue: Int?
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+}
+
+// a superclass with a private initializer when decoding: 3:7 type 'B' does not conform to protocol 'Decodable'
+class A { private init() {} }
+class B: A, Decodable {}
+
+// a superclass with a failable initializer when decoding: 3:7 type 'B' does not conform to protocol 'Decodable'
+class A { init?() {} }
+class B: A, Decodable {}

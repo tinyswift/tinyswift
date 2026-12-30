@@ -9,6 +9,40 @@ use super::*;
 use crate::parser::SUBSCRIPT_SETTER;
 
 impl Checker {
+    /// `x[i..<j]` on a type `t` of the program or the library: its subscript
+    /// takes a range. A `Collection` has none for other ranges, such as
+    /// `x[i...]`, but functions in `collections.swift`.
+    pub(super) fn type_slice(&mut self, e: &mut Expr, t: Type) -> Result<()> {
+        let ExprKind::Subscript(base, index) = &mut e.kind else { unreachable!() };
+        let at = index.span;
+        let ExprKind::Call { args, .. } = &mut index.kind else { unreachable!() };
+        let mut args = std::mem::take(args);
+        let labels: Vec<String> = args.iter_mut().map(|a| a.label.take().unwrap_or_default()).collect();
+        let of_collection = self.conforms_to(t, "Collection") && self.is_library_protocol("Collection");
+        let (range, slice) = match labels.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            [_, "upTo"] => ("__tsRange", ""),
+            [_, "through"] => ("__tsClosedRange", "__tsPartThrough"),
+            ["from"] => ("PartialRangeFrom", "__tsPartFrom"),
+            ["upTo"] => ("PartialRangeUpTo", "__tsPartUpTo"),
+            ["through"] => ("PartialRangeThrough", "__tsPartUpThrough"),
+            _ => ("", "__tsPart"),
+        };
+        let call = |f: &str, args| {
+            let callee = Callee::Name(f.into(), at);
+            Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, at)
+        };
+        if of_collection && !slice.is_empty() {
+            let base = std::mem::replace(&mut **base, Expr::new(ExprKind::Nil, at));
+            args.insert(0, Arg { label: None, value: base });
+            e.kind = call(slice, args).kind;
+        } else if range.is_empty() {
+            return Err(Diagnostic::error(e.span, format!("value of type '{t}' has no subscripts")));
+        } else {
+            **index = call(range, args);
+        }
+        Ok(())
+    }
+
     /// Whether the type `id` has a subscript that is a function.
     pub(super) fn has_function_subscript(&self, id: StructId, name: &str, is_static: bool) -> bool {
         let key = member_key(if is_static { FuncKind::Static } else { FuncKind::Normal }, name);

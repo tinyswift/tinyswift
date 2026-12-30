@@ -108,6 +108,10 @@ impl Access {
         };
         for item in &program.items {
             let (name, span) = match item {
+                // (Its place is that of what it stands in for.)
+                Item::Struct(StructDecl { name, .. }) | Item::TypeAlias { name, .. } if standins::is_stand_in(name) => {
+                    continue;
+                }
                 Item::Struct(s) => {
                     fields(&s.name, &s.fields, &s.statics);
                     (&s.name, s.name_span)
@@ -397,7 +401,7 @@ pub(super) fn declarations(program: &Program, cx: &Checker) -> Result<()> {
         match item {
             Item::Struct(s) => {
                 let at = s.name_span;
-                if a.module(at.start).is_none() {
+                if a.module(at.start).is_none() || standins::is_stand_in(&s.name) {
                     continue;
                 }
                 let what = if s.is_actor {

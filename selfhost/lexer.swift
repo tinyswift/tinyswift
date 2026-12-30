@@ -510,6 +510,11 @@ struct Lexer {
                 pos += 1
             }
             let word = text(start, pos)
+            // `.default`, `x.in`: any keyword is a name after a dot, but for two.
+            let isMember = start > 0 && src[start - 1] == "." && (start == 1 || src[start - 2] != ".")
+            if isMember && word != "init" && word != "self" && word != "_" {
+                return .ident(word)
+            }
             return Syntax.keywords.contains(word) ? .punct(word) : .ident(word)
         }
         // `$0`, `@escaping` and `#expect`.
