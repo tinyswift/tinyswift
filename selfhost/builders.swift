@@ -197,7 +197,10 @@ func findBuilders(_ files: inout [[Token]]) throws -> BuilderTable {
                 b.file == f && b.open > mark && !b.isExtension
                     && !tokens[(mark + 1)..<b.open].contains { isPunctToken($0, "func") || isPunctToken($0, "var") }
             }
-            guard let body = found, !body.isProtocol else {
+            // (In broken code the mark can stand after the name.)
+            guard let body = found, !body.isProtocol,
+                tokens[(mark + 1)..<body.open].contains(where: { identText($0) == body.name })
+            else {
                 throw ParseError(
                     message: "'@resultBuilder' attribute cannot be applied to this declaration", at: tokens[mark].at,
                     end: tokens[mark].end)

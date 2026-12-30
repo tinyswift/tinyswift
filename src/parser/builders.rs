@@ -202,7 +202,9 @@ pub fn find(tokens: &mut Vec<Token>) -> Result<Builders> {
                 && !b.extension
                 && !tokens[mark + 1..b.open].iter().any(|t| matches!(t.tok, Tok::Func | Tok::Var))
         });
-        let Some(body) = at.filter(|b| !b.protocol) else {
+        // (In broken code the mark can stand after the name.)
+        let named = |b: &&Body| tokens[mark + 1..b.open].iter().any(|t| word(Some(t)) == b.name);
+        let Some(body) = at.filter(|b| !b.protocol).filter(named) else {
             let message = "'@resultBuilder' attribute cannot be applied to this declaration";
             return Err(Diagnostic::error(tokens[mark].span, message));
         };
