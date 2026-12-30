@@ -296,6 +296,6 @@ fn self_in(t: &TypeRef, parameter: bool) -> Option<Span> {
         TypeRefKind::Tuple(all) => all.iter().find_map(|(_, x)| one(x)),
         TypeRefKind::Generic(_, all) => all.iter().find_map(one),
         TypeRefKind::Func(ps, r, ..) => ps.iter().find_map(one).or_else(|| if parameter { None } else { one(r) }),
-        TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => None,
+        TypeRefKind::Opaque(..) | TypeRefKind::Existential(..) => None,
     }
 }

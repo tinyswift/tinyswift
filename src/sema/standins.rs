@@ -119,8 +119,10 @@ pub(crate) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
         TypeRefKind::Name(n) if is_stand_in(n) => t.kind.clone(),
         TypeRefKind::Name(n) => {
             let (first, rest) = n.split_once('.').map_or((n.as_str(), None), |(a, b)| (a, Some(b)));
-            match map.iter().find(|(p, _)| p == first) {
-                Some((_, to)) if rest.is_none() => to.kind.clone(),
+            // (`Self.Item` can be in there itself.)
+            let whole = map.iter().find(|(p, _)| p == n);
+            match whole.or_else(|| map.iter().find(|(p, _)| p == first)) {
+                Some((_, to)) if whole.is_some() || rest.is_none() => to.kind.clone(),
                 Some((_, TypeRef { kind: TypeRefKind::Name(to), .. })) => {
                     TypeRefKind::Name(format!("{to}.{}", rest.unwrap()))
                 }
@@ -136,7 +138,14 @@ pub(crate) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
             TypeRefKind::Func(ps.iter().map(go).collect(), Box::new(go(r)), *throws, *is_async)
         }
         TypeRefKind::Generic(n, args) => TypeRefKind::Generic(n.clone(), args.iter().map(go).collect()),
-        TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => t.kind.clone(),
+        TypeRefKind::Existential(ps, same) => {
+            let same = same.iter().map(|r| match r {
+                AssocReq::Same(a, at, t) => AssocReq::Same(a.clone(), *at, go(t)),
+                r => r.clone(),
+            });
+            TypeRefKind::Existential(ps.clone(), same.collect())
+        }
+        TypeRefKind::Opaque(..) => t.kind.clone(),
     };
     TypeRef { kind, span: t.span }
 }
@@ -636,7 +645,7 @@ impl<'a> Maker<'a> {
             }
         };
         let inner: Vec<&TypeRef> = match &t.kind {
-            TypeRefKind::Name(_) | TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => return,
+            TypeRefKind::Name(_) | TypeRefKind::Opaque(..) | TypeRefKind::Existential(..) => return,
             TypeRefKind::Optional(a, _) | TypeRefKind::Array(a) | TypeRefKind::Member(a, _) => vec![a],
             TypeRefKind::Dict(k, v) => {
                 need(k, "Hashable");

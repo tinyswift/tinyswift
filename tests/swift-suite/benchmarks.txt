@@ -21,12 +21,15 @@ CharacterLiteralsLarge
 CharacterLiteralsSmall
 Chars
 ClassArrayGetter
+CodableTest
 DeadArray
 DictTest
 DictTest2
 DictTest3
 DictTest4
 DictTest4Legacy
+DictionaryBridge
+DictionaryBridgeToObjC
 DictionaryLiteralTest
 DictionaryOfAnyHashableStrings
 DictionarySubscriptDefault
@@ -43,9 +46,11 @@ MirrorTest
 MonteCarloE
 MonteCarloPi
 NIOChannelPipeline
+NSDictionaryCastToSwift
 NaiveRangeReplaceableCollectionConformance
 NopDeinit
 ObjectAllocation
+ObjectiveCNoBridgingStubs
 ObserverClosure
 ObserverForwarderStruct
 ObserverPartiallyAppliedMethod
@@ -74,4 +79,5 @@ StringRepeating
 StringSwitch
 SuperChars
 TwoSum
+TypeFlood
 XorLoop

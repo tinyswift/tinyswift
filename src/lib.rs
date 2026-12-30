@@ -37,6 +37,7 @@ pub mod unicode;
 pub mod unsafety;
 pub mod wasm;
 mod wrappers;
+mod yields;
 #[rustfmt::skip]
 mod entry;
 mod unicode_tables;

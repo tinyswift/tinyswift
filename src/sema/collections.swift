@@ -32,6 +32,16 @@ protocol RangeReplaceableCollection: Collection {
     mutating func replaceSubrange<C: Collection>(_ subrange: Range<Index>, with newElements: C)
     where C.Element == Element
 }
+protocol StringProtocol: BidirectionalCollection, Comparable, Hashable, CustomStringConvertible,
+    ExpressibleByStringInterpolation
+where Element == Character, Index == String.Index, SubSequence == Substring {
+    var utf8: [UInt8] { get }
+    var unicodeScalars: [Unicode.Scalar] { get }
+    func uppercased() -> String
+    func lowercased() -> String
+    func hasPrefix(_ prefix: String) -> Bool
+    func hasSuffix(_ suffix: String) -> Bool
+}
 struct IndexingIterator<Elements: Collection>: IteratorProtocol {
     let __elements: Elements
     var __position: Elements.Index
@@ -439,6 +449,36 @@ extension ArraySlice: RandomAccessCollection {
     typealias SubSequence = ArraySlice<Element>
 }
 extension ArraySlice: MutableCollection {}
+extension Substring: StringProtocol, RangeReplaceableCollection {
+    typealias SubSequence = Substring
+    typealias Indices = [String.Index]
+    var utf8: [UInt8] {
+        return description.utf8
+    }
+    var unicodeScalars: [Unicode.Scalar] {
+        return description.unicodeScalars
+    }
+    func uppercased() -> String {
+        return description.uppercased()
+    }
+    func lowercased() -> String {
+        return description.lowercased()
+    }
+    func hasPrefix(_ prefix: String) -> Bool {
+        return description.hasPrefix(prefix)
+    }
+    func hasSuffix(_ suffix: String) -> Bool {
+        return description.hasSuffix(suffix)
+    }
+    mutating func replaceSubrange<C: Collection>(_ subrange: Range<String.Index>, with newElements: C)
+    where C.Element == Character {
+        var text = ""
+        for c in newElements {
+            text.append(c)
+        }
+        replaceSubrange(subrange, with: text)
+    }
+}
 // The elements in the order that a loop has, and which of them.
 struct __SetIndex<Element: Hashable>: Comparable {
     let __items: [Element]

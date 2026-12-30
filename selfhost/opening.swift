@@ -239,7 +239,12 @@ extension Checker {
     // Whether the type `t` in a member of the protocols of `any` has `Self`
     // or an associated type in it.
     func isOfSelf(_ t: TypeRef, _ any: [String]) -> Bool {
+        let t = replacedNames(t, writtenBounds(any))
         if mentionsSelf(t) {
+            return true
+        }
+        if case .opaque = t.kind {
+            // Another type for each `Self`.
             return true
         }
         for p in protocolClosure(any) {
@@ -271,14 +276,19 @@ extension Checker {
                 return .optional(q)
             }
             return nil
+        case .opaque(let protos):
+            return try? constrainedType(protos, [], t.primary)
         default:
             break
         }
-        return isOfSelf(t, any) ? nil : try? resolve(t)
+        return isOfSelf(t, any) ? nil : try? resolve(replacedNames(t, writtenBounds(any)))
     }
 
     // The `any Q` that the associated type `name` of `any` is known to be.
-    func assocBound(_ name: String, _ any: [String]) -> Ty? {
+    mutating func assocBound(_ name: String, _ any: [String]) -> Ty? {
+        for (n, t) in bounds(any) where n == name {
+            return t
+        }
         var found = false
         var all: [String] = []
         for p in protocolClosure(any) {
@@ -301,14 +311,18 @@ extension Checker {
         for p in ps {
             out += (protoMembers[p] ?? []).filter { isNamed($0.name, name) }
         }
-        return out
+        let bounds = writtenBounds(any)
+        return bounds.isEmpty ? out : out.map { withBounds($0, bounds) }
     }
 
     // The property `name` that the protocols of `any` require.
     func requiredProperty(_ any: [String], _ name: String) -> PropReq? {
         var first: PropReq? = nil
+        let bounds = writtenBounds(any)
         for p in protocolClosure(any) {
-            for r in protocols[p]?.props ?? [] where r.name == name && !r.isStatic {
+            for given in protocols[p]?.props ?? [] where given.name == name && !given.isStatic {
+                var r = given
+                r.type = replacedNames(r.type, bounds)
                 if r.settable {
                     return r
                 }
@@ -534,7 +548,9 @@ extension Checker {
         resolveSelf = owner ?? resolveSelf
         defer { (typeParams, genericsOK, resolveSelf) = saved }
         var ret = Ty.void
-        if let r = g.ret {
+        // (`[S.Element]` of an `any Collection<Int>` is an `[Int]`.)
+        let known = writtenBounds(any).map { (open + "." + $0.0, $0.1) }
+        if let r = g.ret.map({ replacedNames($0, known) }) {
             var found = false
             switch r.kind {
             case .name(let n):

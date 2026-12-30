@@ -8,7 +8,7 @@ let libraryProtocols = [
     "AnyObject", "AsyncSequence", "BidirectionalCollection", "Codable", "Collection", "Copyable",
     "CustomDebugStringConvertible", "Decodable", "Encodable", "Escapable", "Identifiable",
     "LosslessStringConvertible", "MutableCollection", "OptionSet", "RandomAccessCollection",
-    "RangeReplaceableCollection", "RawRepresentable", "SendableMetatype", "SetAlgebra", "StringProtocol",
+    "RangeReplaceableCollection", "RawRepresentable", "SendableMetatype", "SetAlgebra",
 ]
 
 extension Checker {

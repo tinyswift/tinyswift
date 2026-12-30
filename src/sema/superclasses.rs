@@ -87,7 +87,8 @@ pub(super) fn uses_generics(t: &TypeRef) -> bool {
         TypeRefKind::Dict(k, v) => uses_generics(k) || uses_generics(v),
         TypeRefKind::Tuple(all) => all.iter().any(|(_, t)| uses_generics(t)),
         TypeRefKind::Func(ps, r, ..) => ps.iter().any(uses_generics) || uses_generics(r),
-        TypeRefKind::Name(_) | TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => false,
+        TypeRefKind::Existential(_, same) => constraints::same_types(same).any(uses_generics),
+        TypeRefKind::Name(_) | TypeRefKind::Opaque(..) => false,
     }
 }
 
@@ -291,7 +292,7 @@ impl Checker {
             let ps = ps.into_iter().map(|p| *go(p)).collect();
             TypeRefKind::Func(ps, go(r), t.func_throws(), t.func_is_async())
         } else if let Some(ps) = t.existential_protos() {
-            TypeRefKind::Existential(ps.into_iter().map(|p| (p, span)).collect())
+            TypeRefKind::Existential(ps.into_iter().map(|p| (p, span)).collect(), Vec::new())
         } else if let Some((p, mutable)) = t.pointer_info() {
             let name = if mutable { "UnsafeMutablePointer" } else { "UnsafePointer" };
             TypeRefKind::Generic(name.to_string(), vec![*go(p)])

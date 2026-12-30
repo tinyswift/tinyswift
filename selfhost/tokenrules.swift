@@ -22,6 +22,38 @@ let ruledModifiers = [
     "private", "fileprivate", "internal", "package", "nonmutating", "open",
 ]
 
+// `tokens` without the `try` and `await` in front of an `if` or `switch`:
+// they mean nothing there.
+func unmarkBranches(_ tokens: [Token]) -> [Token] {
+    var kept: [Token] = []
+    var marks: [Token] = []
+    for t in tokens {
+        if case .ident(let n) = t.tok, n == "try" || n == "await" {
+            if marks.isEmpty, let last = kept.last, isPunctToken(last, ".") {
+                kept.append(t)
+            } else {
+                marks.append(t)
+            }
+            continue
+        }
+        if let first = marks.first {
+            let before = marks
+            marks.removeAll()
+            if isPunctToken(t, "if") || isPunctToken(t, "switch") {
+                var moved = Token(
+                    tok: t.tok, newlineBefore: t.newlineBefore || first.newlineBefore,
+                    spaceBefore: t.spaceBefore || first.spaceBefore, at: t.at, end: t.end)
+                moved.mainActor = t.mainActor
+                kept.append(moved)
+                continue
+            }
+            kept += before
+        }
+        kept.append(t)
+    }
+    return kept + marks
+}
+
 struct TokenRules {
     let tokens: [Token]
 

@@ -1,0 +1,25 @@
+k2=v2 key=value;k2 false true
+Substring Array<Substring> String
+5 false k 2 2=v2 k2= k2 v2
+K2=V2 true false true true
+k.2.=.v.2 k=v 2v=2k
+5 5 ["0k", "12", "2=", "3v", "42"]
+k2 =v2 true
+k 2 = v 2 
+["let", "x", "=", "10"] 4 true let_x_=_10
+11 1.5 nil
+6 7
+x 8
+["a", "b", "", "c"] ["a", "b c"]
+key!?k2=v2 key=value;k2=v2
+<ey!?k2 < 2 ey!?k
+true true
+true true true false true true
+3 3 2
+["a", "a", "b", "c"] b
+<k2=v2> bc k2=v2
+two
+ABC! AB! xyz 5
+"k2=v2" ["k2=v2"]
+4 🇮🇳🇫🇷z 🇮🇳 🇫🇷 2
+🇫🇷z true 🇫🇷 2

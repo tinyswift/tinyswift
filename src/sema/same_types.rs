@@ -47,7 +47,8 @@ fn names(t: &TypeRef, out: &mut Vec<String>) {
         TypeRefKind::Tuple(ts) => ts.iter().for_each(|(_, t)| names(t, out)),
         TypeRefKind::Func(ps, r, ..) => ps.iter().chain([&**r]).for_each(|t| names(t, out)),
         TypeRefKind::Generic(_, args) => args.iter().for_each(|t| names(t, out)),
-        TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => {}
+        TypeRefKind::Existential(_, same) => constraints::same_types(same).for_each(|t| names(t, out)),
+        TypeRefKind::Opaque(..) => {}
     }
 }
 

@@ -281,6 +281,9 @@ extension Checker {
         if erased.hasSetter, let call = try setOpened(target, op, value) {
             return call
         }
+        if let call = textAssignment(target, op, value) {
+            return call
+        }
         if op == "=" || !hasOperator(op) {
             return nil
         }

@@ -112,6 +112,11 @@ pub(super) fn with_arguments(name: &str, types: &[Type]) -> Type {
     }
 }
 
+/// Whether the built-in type `t` has a member `name` by itself.
+pub(super) fn has_member(t: Type, name: &str, foundation: bool) -> bool {
+    has_property(t, name, foundation) || has_method(t, name, foundation)
+}
+
 /// Whether the built-in type `t` has a property `name` by itself.
 fn has_property(t: Type, name: &str, foundation: bool) -> bool {
     match t {
@@ -177,6 +182,7 @@ pub(super) fn conforms_already(name: &str, p: &str) -> bool {
         "Sequence" => matches!(name, "String" | "Array" | "Dictionary"),
         "Collection" | "BidirectionalCollection" | "RangeReplaceableCollection" => matches!(name, "String" | "Array"),
         "RandomAccessCollection" | "MutableCollection" => name == "Array",
+        "StringProtocol" => name == "String",
         _ => false,
     }
 }

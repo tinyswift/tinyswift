@@ -189,7 +189,7 @@ impl Checker {
 
     /// Those of `sigs` whose results are what is `expected`, if there are
     /// any: of just that type rather than of one that can be converted.
-    pub(super) fn giving(&self, sigs: &mut Vec<(usize, FuncSig)>, expected: Option<Type>) {
+    pub(super) fn giving(&mut self, sigs: &mut Vec<(usize, FuncSig)>, expected: Option<Type>) {
         let Some(want) = expected.filter(|t| !has_unknown(*t)) else { return };
         if sigs.iter().any(|(_, s)| self.convertible(s.ret, want)) {
             sigs.retain(|(_, s)| self.convertible(s.ret, want));
@@ -260,7 +260,7 @@ impl Checker {
         span: Span,
     ) -> bool {
         let natural = self.natural_types(args);
-        let gives = |cx: &Self, s: &FuncSig| expected.is_none_or(|t| has_unknown(t) || cx.convertible(s.ret, t));
+        let gives = |cx: &mut Self, s: &FuncSig| expected.is_none_or(|t| has_unknown(t) || cx.convertible(s.ret, t));
         let (own, own_gives) = (self.fitting(&natural, sig), gives(self, sig));
         if own == args.len() && own_gives {
             return false;
@@ -371,14 +371,14 @@ impl Checker {
                     (false, false) => m == n || self.class_within(std::slice::from_ref(m), n),
                 }
             }
-            (TypeRefKind::Name(m), TypeRefKind::Existential(ps)) => {
+            (TypeRefKind::Name(m), TypeRefKind::Existential(ps, _)) => {
                 let Some(g) = a.decl.generics.iter().find(|g| g.name == *m) else {
                     return !self.protocols.contains_key(m);
                 };
                 let known = self.protocol_closure(g.constraints.iter().map(|c| c.0.clone()));
                 ps.iter().all(|(p, _)| known.contains(p))
             }
-            (TypeRefKind::Existential(_), TypeRefKind::Existential(_)) => text(p) == text(q),
+            (TypeRefKind::Existential(..), TypeRefKind::Existential(..)) => text(p) == text(q),
             (TypeRefKind::Optional(x, _), TypeRefKind::Optional(y, _)) => all(&[&**x], &[&**y]),
             // (`U?` is more specialized than `T`.)
             (_, TypeRefKind::Optional(y, _)) => {

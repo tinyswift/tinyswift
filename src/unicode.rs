@@ -207,6 +207,16 @@ static int64_t ts_str_count(ts_str s) {
     return n;
 }
 
+/* Where the next character c of s starts, from byte i on, or the end. */
+static int64_t ts_find_char(ts_str s, int64_t i, ts_str c) {
+    while (i < s->len) {
+        int64_t j = ts_grapheme_end(s->data, s->len, i);
+        if (j - i == c->len && memcmp(s->data + i, c->data, (size_t)c->len) == 0) return i;
+        i = j;
+    }
+    return s->len;
+}
+
 /* The start of the scalar that has byte i, or i at the end. */
 static int64_t ts_scalar_start(ts_str s, int64_t i) {
     if (i >= s->len) return i;

@@ -28,12 +28,13 @@ pub(super) const EXTENDED_PROTOCOLS: [&str; 6] =
     ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol"];
 
 /// `Collection` and the library's protocols that refine it.
-pub(crate) const COLLECTIONS: [&str; 5] = [
+pub(crate) const COLLECTIONS: [&str; 6] = [
     "Collection",
     "BidirectionalCollection",
     "RandomAccessCollection",
     "MutableCollection",
     "RangeReplaceableCollection",
+    "StringProtocol",
 ];
 
 /// What enums with raw values conform to.
@@ -1074,7 +1075,7 @@ impl Checker {
                     "Sequence" => builtin_element(t).is_some(),
                     _ if COLLECTIONS.contains(&p) => {
                         self.is_library_protocol(p)
-                            && (t.array_elem().is_some()
+                            && (t.array_elem().is_some() && p != "StringProtocol"
                                 || t == Type::String && builtin_extensions::conforms_already("String", p))
                     }
                     "Comparable" => t.is_numeric() || matches!(t, Type::String | Type::Character),

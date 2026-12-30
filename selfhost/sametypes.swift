@@ -31,7 +31,9 @@ func typeNames(_ t: TypeRef) -> [String] {
         return ps.flatMap { typeNames($0) } + typeNames(r)
     case .generic(_, let args):
         return args.flatMap { typeNames($0) }
-    case .opaque, .existential:
+    case .existential:
+        return sameTypes(in: t).flatMap { typeNames($0) }
+    case .opaque:
         return []
     }
 }
@@ -108,7 +110,7 @@ struct TypeFacts {
 func canonicalPath(_ same: [String: String], _ path: String) -> String {
     var out = ""
     for part in path.split(separator: ".") {
-        out = out.isEmpty ? part : "\(out).\(part)"
+        out = out.isEmpty ? String(part) : "\(out).\(part)"
         while let to = same[out] {
             out = to
         }
@@ -377,10 +379,10 @@ extension Checker {
         var base = ""
         for part in path.split(separator: ".") {
             if base.isEmpty {
-                if !roots.contains(part) {
+                if !roots.contains(String(part)) {
                     return
                 }
-                base = part
+                base = String(part)
                 continue
             }
             let c = canonicalPath(same, base)
@@ -390,13 +392,13 @@ extension Checker {
             {
                 return
             }
-            var library = ["Type", "Magnitude", "Stride"].contains(part)
+            var library = ["Type", "Magnitude", "Stride"].contains(String(part))
             if part == "Element" {
                 library = protos.contains("Sequence") || protos.contains("IteratorProtocol")
             } else if part == "Iterator" {
                 library = protos.contains("Sequence")
             }
-            if !library && !protos.contains(where: { associatedNames($0).contains(part) }) {
+            if !library && !protos.contains(where: { associatedNames($0).contains(String(part)) }) {
                 throw CheckError(message: "'\(part)' is not a member type of type '\(base)'", at: at)
             }
             base = "\(base).\(part)"

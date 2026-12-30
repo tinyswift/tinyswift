@@ -88,7 +88,6 @@ fn in_library(p: &str) -> bool {
         "RawRepresentable",
         "SendableMetatype",
         "SetAlgebra",
-        "StringProtocol",
     ];
     known.contains(&p) || p.starts_with("ExpressibleBy")
 }

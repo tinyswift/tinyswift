@@ -134,6 +134,7 @@ pub(super) fn tables(m: &Module) -> Vec<(u32, Vec<u8>)> {
             "rt:_tsCharCount",
             "rt:_tsLastGrapheme",
             "rt:_tsNextPiece",
+            "rt:_tsFindCharacter",
             "rt:_tsGraphemeStart",
             "rt:_tsCharacterAt",
         ],

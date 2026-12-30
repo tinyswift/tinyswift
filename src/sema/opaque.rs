@@ -1,0 +1,233 @@
+//! `-> some P`: the type behind it comes from what the function returns.
+//! For a generic function or a member of a generic type that is another one
+//! for each instance.
+
+use super::*;
+
+/// A function whose result type is still to infer from its body.
+#[derive(Clone)]
+pub(super) struct Work {
+    f: FuncDecl,
+    owner: Option<(StructId, bool)>,
+    /// What the type parameters around it stand for.
+    params: HashMap<String, Type>,
+    /// Whether the type's other bodies are checked already, or about to be.
+    pub(super) waiting: bool,
+}
+
+impl Work {
+    pub(super) fn new(f: &FuncDecl, owner: Option<(StructId, bool)>) -> Work {
+        Work { f: f.clone(), owner, params: HashMap::new(), waiting: false }
+    }
+}
+
+/// True if `f` returns `some P`.
+pub(super) fn is_opaque(f: &FuncDecl) -> bool {
+    matches!(&f.ret, Some(TypeRef { kind: TypeRefKind::Opaque(..), .. }))
+}
+
+impl Checker {
+    /// The key of a function in `opaque`: its symbol, its type, and what the
+    /// type parameters stand for.
+    fn opaque_key(&self, symbol: &str, owner: Option<(StructId, bool)>) -> String {
+        let mut params: Vec<_> = self.type_params.iter().map(|(n, t)| format!("|{n}={t}")).collect();
+        params.sort();
+        let owner = owner.map(|(id, _)| format!("{id:?}")).unwrap_or_default();
+        format!("{symbol}|{owner}{}", params.concat())
+    }
+
+    /// The type behind the opaque result of `f`, `Unknown` before the body's
+    /// return statements are known.
+    pub(super) fn opaque_result(
+        &mut self,
+        f: &FuncDecl,
+        owner: Option<(StructId, bool)>,
+        symbol: &str,
+    ) -> Result<Type> {
+        let key = self.opaque_key(symbol, owner);
+        if let Some(t) = self.opaque.get(&key) {
+            return Ok(*t);
+        }
+        // (With placeholders only the shape of the signature matters.)
+        if self.type_params.is_empty() || !self.placeholders.is_empty() || self.opaque_open.contains(&key) {
+            return Ok(Type::Unknown);
+        }
+        // (A member of a new instance: see `note_opaque`.)
+        if self.filling || !self.ready {
+            return Ok(Type::Unknown);
+        }
+        self.infer_result(&Work { f: f.clone(), owner, params: self.type_params.clone(), waiting: false })?
+    }
+
+    /// Notes which of `methods`, those of the new instance `id`, have an
+    /// opaque result.
+    pub(super) fn note_opaque(&mut self, id: StructId, methods: &[FuncDecl]) {
+        for m in methods.iter().filter(|m| is_opaque(m)) {
+            let params = self.member_params(m, &self.type_params);
+            let work = Work { f: m.clone(), owner: Some((id, m.mutating)), params, waiting: false };
+            self.opaque_members.insert(m.symbol.clone(), work);
+        }
+    }
+
+    /// The type of the checked expression `e`, which is not known if it is
+    /// the first use of a member of an instance with an opaque result.
+    pub(super) fn settle_opaque(&mut self, e: &mut Expr) -> Result<Type> {
+        let ExprKind::Call { target: CallTarget::Func(symbol) | CallTarget::Method { symbol, .. }, .. } = &e.kind
+        else {
+            return Ok(Type::Unknown);
+        };
+        let symbol = symbol.clone();
+        let Some(work) = self.opaque_members.get(&symbol).cloned() else { return Ok(Type::Unknown) };
+        let t = self.infer_result(&work)??;
+        self.set_result(&symbol, t);
+        if let Some(Work { f, owner, params, waiting: true }) = self.opaque_members.remove(&symbol) {
+            self.pending.push((f, params, owner));
+        }
+        e.ty = t;
+        Ok(t)
+    }
+
+    /// What the type parameters around the member `m` stand for: `params`,
+    /// without the names that only its type's own members know.
+    pub(super) fn member_params(&self, m: &FuncDecl, params: &HashMap<String, Type>) -> HashMap<String, Type> {
+        let mut params = params.clone();
+        if self.default_of.contains_key(&m.name_span.start) {
+            // `Pair(self, self)` in a protocol's extension makes another.
+            params.retain(|n, t| match *t {
+                Type::Struct(id) | Type::Class(id) | Type::Enum(id) => {
+                    let args = &self.struct_info(id).type_args;
+                    !args.as_ref().is_some_and(|(name, _)| name == n || name.rsplit('.').next() == Some(n))
+                }
+                _ => true,
+            });
+        }
+        params
+    }
+
+    /// Gives the function `symbol` its result type.
+    fn set_result(&mut self, symbol: &str, t: Type) {
+        let known = self.funcs.values_mut().chain(self.methods.values_mut()).chain(self.all_sigs.values_mut());
+        for sig in known.chain(self.method_overloads.values_mut().flatten()) {
+            if sig.symbol == symbol {
+                sig.ret = t;
+            }
+        }
+    }
+
+    /// Infers the underlying types of pending `some P` results by checking
+    /// copies of their bodies, repeating while that makes progress (one
+    /// opaque function may return another's result). With `last`, a body
+    /// that still fails reports its error.
+    pub(super) fn infer_opaque(&mut self, last: bool) -> Result<()> {
+        loop {
+            let mut progress = false;
+            let mut first_err = None;
+            for work in std::mem::take(&mut self.opaque_pending) {
+                match self.infer_result(&work)? {
+                    Ok(t) => {
+                        let params = std::mem::replace(&mut self.type_params, work.params.clone());
+                        let symbol = self.signature(&work.f, work.owner)?.symbol;
+                        self.type_params = params;
+                        self.set_result(&symbol, t);
+                        progress = true;
+                    }
+                    Err(d) => {
+                        first_err.get_or_insert(d);
+                        self.opaque_pending.push(work);
+                    }
+                }
+            }
+            if !progress || self.opaque_pending.is_empty() {
+                return match first_err {
+                    Some(e) if last => Err(e),
+                    _ => Ok(()),
+                };
+            }
+        }
+    }
+
+    /// The type that the body of `work` returns, noted in `opaque`. The
+    /// inner error may go away once more is known.
+    fn infer_result(&mut self, work: &Work) -> Result<Result<Type>> {
+        let Work { f, owner, params, .. } = work;
+        let mut body = f.clone();
+        let outer = self.scopes.split_off(1);
+        let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
+        let saved_params = std::mem::replace(&mut self.type_params, params.clone());
+        let closures = std::mem::take(&mut self.closures);
+        let filling = std::mem::replace(&mut self.filling, false);
+        let open = self.opaque_open.len();
+        let saved_ret = self.infer_ret.replace(None);
+        // (`signature` finds it open.)
+        self.opaque_open.push(String::new());
+        let mut r = self.open_body(&mut body, *owner);
+        if let Err(d) = &mut r
+            && d.message == MISMATCHED_RESULTS
+        {
+            d.span = f.name_span;
+        }
+        let found = std::mem::replace(&mut self.infer_ret, saved_ret).flatten();
+        let key = std::mem::take(&mut self.opaque_open[open]);
+        self.opaque_open.truncate(open);
+        self.scopes.truncate(1);
+        self.scopes.extend(outer);
+        (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
+        self.closures = closures;
+        self.filling = filling;
+        let span = f.ret.as_ref().map(|r| r.span).unwrap_or(f.name_span);
+        let r = match (r, found) {
+            (Ok(()), Some((t, tspan))) if t != Type::Unknown => self.check_opaque(f, t, tspan).map(|()| {
+                self.opaque.insert(key, t);
+                Ok(t)
+            }),
+            (Ok(()), None) => Err(Diagnostic::error(
+                span,
+                "function declares an opaque return type, but has no return statements in its body from which to infer an underlying type",
+            )),
+            (r, _) => Ok(Err(r
+                .err()
+                .unwrap_or_else(|| Diagnostic::error(span, "cannot infer the underlying type of this opaque result")))),
+        };
+        self.type_params = saved_params;
+        r
+    }
+
+    /// Checks the body, whose own result is not known while that happens.
+    fn open_body(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>) -> Result<()> {
+        let mut plain = f.clone();
+        plain.ret = None;
+        let symbol = self.signature(&plain, owner)?.symbol;
+        let key = self.opaque_key(&symbol, owner);
+        *self.opaque_open.last_mut().unwrap() = key;
+        self.func_body(f, owner)
+    }
+
+    /// Checks that `t`, what `f` returns, is what its `some P` says.
+    fn check_opaque(&mut self, f: &FuncDecl, t: Type, span: Span) -> Result<()> {
+        let Some(TypeRef { kind: TypeRefKind::Opaque(protos, same), .. }) = &f.ret else { unreachable!() };
+        for (p, _) in protos {
+            if !self.conforms_to(t, p) {
+                return Err(Diagnostic::error(span, format!("return type '{t}' does not conform to protocol '{p}'"))
+                    .with_note("the function's result type is opaque ('some')"));
+            }
+        }
+        for r in same {
+            if let AssocReq::Inherits(_, at, class) = r {
+                let class = self.superclass_constraint("some", class)?;
+                if !self.ancestors(t).any(|c| c == class) {
+                    let name = &f.name;
+                    let message = format!("return type of '{name}' requires that '{t}' inherit from '{class}'");
+                    return Err(Diagnostic::error(*at, message));
+                }
+            }
+            let AssocReq::Same(m, at, tr) = r else { continue };
+            let (have, want) = (self.member_type(t, m, *at)?, self.resolve_type(tr)?);
+            if have != want {
+                let name = &f.name;
+                let message = format!("return type of '{name}' requires the types '{have}' and '{want}' be equivalent");
+                return Err(Diagnostic::error(*at, message));
+            }
+        }
+        Ok(())
+    }
+}

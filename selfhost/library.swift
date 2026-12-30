@@ -43,7 +43,7 @@ func parseLibrary(_ text: String) throws -> Library {
     var lines: [String] = []
     for line in text.split(separator: "\n") + ["// === end ==="] {
         if !line.hasPrefix("// === ") {
-            lines.append(line)
+            lines.append(String(line))
             continue
         }
         let source = lines.joined(separator: "\n")
@@ -60,7 +60,7 @@ func parseLibrary(_ text: String) throws -> Library {
         } else if !name.isEmpty {
             library.parts[name] = try parseItems(source)
         }
-        name = line.split(separator: " ")[2]
+        name = String(line.split(separator: " ")[2])
         lines = []
     }
     return library
@@ -417,7 +417,7 @@ extension Checker {
                 break
             }
             let name = itemName(item)
-            if let first = name.split(separator: ".").first, own[first] != nil {
+            if let first = name.split(separator: ".").first, own[String(first)] != nil {
                 continue
             }
             if case .function(let f) = item {
@@ -1011,6 +1011,9 @@ extension Checker {
         let key = labels.joined(separator: ",")
         // An array of strings makes a string.
         let ofStrings = name == "joined" && same(rt, .array(.string))
+        if let t = try substringMethod(rt, recv, name, args, labels, expected) {
+            return t
+        }
         if !ofStrings, let f = libraryFunctionOn(rt, name, args) {
             let first = f.changes ? Expr.inOut(recv) : checked(rt, recv)
             return try redirect(.name(f.name), [unlabeled(first)] + f.args, expected)
@@ -1055,7 +1058,7 @@ extension Checker {
             if key.isEmpty && args.count == 1 && (name == "prefix" || name == "suffix") {
                 f = name == "prefix" ? "__tsStrPrefix" : "__tsStrSuffix"
             }
-            if name == "split" && args.count > 1 && labels[0] == "separator" {
+            if name == "split" && !args.isEmpty && labels[0] == "separator" {
                 f = "__tsStrSplit"
             } else if name == "split", let last = args.last {
                 if last.label == "whereSeparator" {
@@ -1499,8 +1502,8 @@ extension Checker {
         }
     }
 
-    // `s[i..<j]`, `s[i...]`, ... with `String.Index` bounds: a string (a
-    // copy). Nil for integer bounds.
+    // `s[i..<j]`, `s[i...]`, ... with `String.Index` bounds: a
+    // `Substring`. Nil for integer bounds.
     mutating func stringSlice(_ bounds: [Arg]) throws -> Ty {
         for b in bounds where plainExpr(b.value) {
             if let t = try? expr(b.value, nil), isInteger(t) {
@@ -1513,7 +1516,8 @@ extension Checker {
         for b in bounds {
             try exprOf(b.value, .named("__StringIndex"))
         }
-        return .string
+        try useLibrary("__tsStrSliceAll")
+        return .named("Substring")
     }
 }
 

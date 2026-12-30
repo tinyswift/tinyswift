@@ -82,8 +82,22 @@ pub(super) fn text(t: &TypeRef) -> String {
         }
         TypeRefKind::Func(ps, r, throws, is_async) => format!("({}) {throws} {is_async} -> {}", list(ps), text(r)),
         TypeRefKind::Opaque(ps, _) => format!("some {}", names(ps)),
-        TypeRefKind::Existential(ps) => format!("any {}", names(ps)),
+        TypeRefKind::Existential(ps, same) => {
+            let known = same.iter().filter_map(|r| match r {
+                AssocReq::Same(a, _, t) => Some(format!("<{a} == {}>", text(t))),
+                _ => None,
+            });
+            format!("any {}{}", names(ps), known.collect::<String>())
+        }
     }
+}
+
+/// The types that associated types are said to be.
+pub(super) fn same_types(all: &[AssocReq]) -> impl Iterator<Item = &TypeRef> {
+    all.iter().filter_map(|r| match r {
+        AssocReq::Same(_, _, t) => Some(t),
+        _ => None,
+    })
 }
 
 fn texts(all: &[Requirement]) -> HashSet<String> {

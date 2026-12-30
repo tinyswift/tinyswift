@@ -3,7 +3,8 @@
 // block names it; the parser then moves its declaration to the top level.
 // (As with other marks, messages and output leave it out.) What such a type
 // may not use is noted here: the variables around it, and the parameters of
-// a generic function.
+// a generic function. A generic function in another one that is not generic
+// is moved the same way.
 
 // Separates a renamed declaration's name from its module, or from what
 // else tells it apart.
@@ -11,6 +12,11 @@ let renameMark: Character = "\u{E000}"
 
 func isMarked(_ text: String) -> Bool {
     return text.contains(renameMark)
+}
+
+// Whether a declaration was renamed here (and not by its module).
+func isLocalName(_ text: String) -> Bool {
+    return text.contains("\(renameMark)0t")
 }
 
 func isNameCharacter(_ c: Character) -> Bool {
@@ -81,6 +87,8 @@ struct Heading {
     var text: String
     var isGeneric = false
     var names: [OuterName] = []
+    // Of a generic function in a block.
+    var local = -1
 }
 
 extension Token {
@@ -285,7 +293,7 @@ struct LocalTypeFinder {
                 let isGeneric = (members && ofGeneric) || function?.isGeneric == true
                 braces.append(OpenBrace(
                     open: i, members: members, function: function?.text ?? "", isGeneric: isGeneric, names: names,
-                    local: members ? local : -1))
+                    local: members ? local : function?.local ?? -1))
                 members = false
                 function = nil
                 names = []
@@ -306,8 +314,20 @@ struct LocalTypeFinder {
                 if isFunc {
                     name = word(i + 1).isEmpty ? "operator" : word(i + 1)
                 }
-                let h = heading(name, isFunc ? i + 2 : i + 1)
-                if let b = braces.last, !b.members {
+                var h = heading(name, isFunc ? i + 2 : i + 1)
+                if let b = braces.last, !b.members, h.isGeneric, !braces.contains(where: { $0.isGeneric }) {
+                    let place = tokens[i + 1].at
+                    // (Two of one name are overloads.)
+                    var real = "\(name)\(renameMark)0t\(place)"
+                    for f in found where f.from == b.open && f.name == name {
+                        real = f.real
+                    }
+                    found.append(FoundType(name: name, real: real, from: b.open, to: tokens.count))
+                    h.local = locals.count
+                    let method = braces.contains(where: { $0.members })
+                    locals.append(LocalType(
+                        kind: "func", at: place, end: place, names: method ? [OuterName(name: "self", isFunc: false)] : []))
+                } else if let b = braces.last, !b.members {
                     braces[braces.count - 1].names.append(OuterName(name: name, isFunc: true))
                 }
                 function = h

@@ -37,6 +37,7 @@ func _tsScalarStart(_ s: String, _ i: Int) -> Int { fatalError() }
 func _tsGraphemeStart(_ s: String, _ end: Int) -> Int { fatalError() }
 func _tsCharacterAt(_ s: String, _ i: Int) -> Character { fatalError() }
 func _tsNextPiece(_ s: String, _ start: Int, _ separator: Character) -> (Int, Int) { fatalError() }
+func _tsFindCharacter(_ s: String, _ start: Int, _ c: Character) -> Int { fatalError() }
 func _tsHashCombine(_ h: Int, _ x: Int) -> Int { fatalError() }
 func _tsCharAscii(_ c: String) -> Int { fatalError() }
 func _tsArgCount() -> Int { fatalError() }
@@ -150,20 +151,6 @@ func __strDecoding(_ bytes: [UInt8]) -> String {
     }
     if !bytes.isEmpty {
         __irRepairUTF8(&out)
-    }
-    return out
-}
-
-func __strSplit(_ s: String, _ separator: Character) -> [String] {
-    var out: [String] = []
-    let n = _tsStrCount(s)
-    var i = 0
-    while i <= n {
-        let (end, next) = _tsNextPiece(s, i, separator)
-        if end > i {
-            out.append(_tsSubstring(s, i, end))
-        }
-        i = next
     }
     return out
 }

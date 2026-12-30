@@ -274,7 +274,7 @@ fn type_sexpr(t: &TypeRef) -> String {
         TypeRefKind::Generic(n, args) => format!("(generic {n}{})", list(args)),
         TypeRefKind::Member(t, m) => format!("(member {} {m})", type_sexpr(t)),
         TypeRefKind::Opaque(ps, _) => format!("(some {})", names(ps)),
-        TypeRefKind::Existential(ps) => format!("(any {})", names(ps)),
+        TypeRefKind::Existential(ps, _) => format!("(any {})", names(ps)),
     }
 }
 
@@ -817,20 +817,23 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 56] = [
+const CHECKER: [&str; 60] = [
     "lexer.swift",
     "localtypes.swift",
     "fallthrough.swift",
     "observers.swift",
+    "yields.swift",
     "wrappers.swift",
     "builders.swift",
     "unavailable.swift",
     "packs.swift",
     "anyvalues.swift",
+    "opaque.swift",
     "opening.swift",
     "genericmembers.swift",
     "metatypes.swift",
     "memorylayout.swift",
+    "substring.swift",
     "superclasses.swift",
     "unbound.swift",
     "staticchoice.swift",
@@ -863,6 +866,7 @@ const CHECKER: [&str; 56] = [
     "initializers.swift",
     "constraints.swift",
     "sametypes.swift",
+    "knowntypes.swift",
     "redeclared.swift",
     "standins.swift",
     "implicitunwrap.swift",
@@ -2114,6 +2118,7 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
             "localtypes.swift",
             "fallthrough.swift",
             "observers.swift",
+            "yields.swift",
             "wrappers.swift",
             "builders.swift",
             "unavailable.swift",

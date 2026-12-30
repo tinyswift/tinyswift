@@ -590,30 +590,31 @@ func __String_insert(_ s: inout String, contentsOf new: String, at i: __StringIn
 }
 func __String_remove(_ s: inout String, at i: __StringIndex) -> Character {
     let c = __tsStrCharAt(s, i)
-    s = __tsStrPrefixUpTo(s, upTo: i) + __tsStrSuffixFrom(s, from: __tsStrIndexAfter(s, after: i))
+    let at = __tsStrOffset(s, i)
+    s = _tsSubstring(s, 0, at) + _tsSubstring(s, _tsGraphemeEnd(s, at), _tsStrCount(s))
     return c
 }
 func __String_removeFirst(_ s: inout String) -> Character {
     guard let c = s.first else {
         fatalError("Can't remove first element from an empty collection")
     }
-    s = __tsStrDropFirst(s)
+    s = __tsStrDropFirst(s).description
     return c
 }
 func __String_removeLast(_ s: inout String) -> Character {
     guard let c = s.last else {
         fatalError("Can't remove last element from an empty collection")
     }
-    s = __tsStrDropLast(s)
+    s = __tsStrDropLast(s).description
     return c
 }
 func __String_removeFirst(_ s: inout String, _ n: Int) {
     precondition(n <= s.count, "Can't remove more items from a collection than it contains")
-    s = __tsStrDropFirst(s, n)
+    s = __tsStrDropFirst(s, n).description
 }
 func __String_removeLast(_ s: inout String, _ n: Int) {
     precondition(n <= s.count, "Can't remove more items from a collection than it contains")
-    s = __tsStrDropLast(s, n)
+    s = __tsStrDropLast(s, n).description
 }
 func __String_popLast(_ s: inout String) -> Character? {
     return s.isEmpty ? nil : __String_removeLast(&s)
@@ -641,19 +642,11 @@ func __String_get_utf16(_ s: String) -> [UInt16] {
     }
     return out
 }
-func __tsStrEndWhile(_ s: String, _ test: (Character) throws -> Bool) rethrows -> Int {
-    let n = _tsStrCount(s)
-    var i = 0
-    while i < n, try test(_tsCharacterAt(s, i)) {
-        i = _tsGraphemeEnd(s, i)
-    }
-    return i
+func __String_prefix(_ s: String, while test: (Character) throws -> Bool) rethrows -> Substring {
+    return try Substring(s).prefix(while: test)
 }
-func __String_prefix(_ s: String, while test: (Character) throws -> Bool) rethrows -> String {
-    return _tsSubstring(s, 0, try __tsStrEndWhile(s, test))
-}
-func __String_drop(_ s: String, while test: (Character) throws -> Bool) rethrows -> String {
-    return _tsSubstring(s, try __tsStrEndWhile(s, test), _tsStrCount(s))
+func __String_drop(_ s: String, while test: (Character) throws -> Bool) rethrows -> Substring {
+    return try Substring(s).drop(while: test)
 }
 func __String_elementsEqual(_ s: String, _ other: String) -> Bool {
     return s == other

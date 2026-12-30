@@ -340,6 +340,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `Void`, and Swift's rules for what a `rethrows` function may throw.
 * ✅ `debugPrint`, `debugDescription` and `String(reflecting:)`,
   `StaticString`, `Optional(x)`, `callAsFunction`.
+* ✅ `Substring`, which shares its string's text and indices, and
+  `StringProtocol` (`src/sema/substring.swift`); `_read` and `_modify`.
+* ✅ Generic functions inside functions, unless they use variables of the
+  function around them; `@dynamicCallable`; `try if` and `await switch`.
+* ✅ Casts of any value: `x as? Int`, `case let n as Int` for an `x: T`.
 * ✅ Getters that are `async`, `throws` or `mutating`, `nonmutating set`,
   computed local variables, `async` initializers, several trailing closures.
 * ✅ `if let (a, b) = x`, `for case`, `for x: T in` and nested patterns in
@@ -379,6 +384,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   statements, which must agree on one underlying type; `some P` parameters
   as shorthand for generic parameters (`func draw(_ s: some Shape)`).
   Callers currently see the underlying type rather than an opaque one.
+  In generic functions, generic types and protocol extensions, each instance
+  has its own; members of generic types are looked at when they are used,
+  since `func framed() -> some Shape { Framed(self) }` would never end.
 * ✅ `any P` existentials (also written as a bare protocol name): a counted
   box plus a witness table per concrete type, so heterogeneous arrays,
   optionals and stored properties work; protocol requirements are called
@@ -387,8 +395,14 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   associated type requirements, mutating requirements and settable
   properties, members of protocol extensions, casts between protocols,
   `AnyObject` and `any P & AnyObject` values, `weak` ones, and passing an
-  `any P` to a generic parameter (implicit opening). Not yet:
+  `any P` to a generic parameter (implicit opening). `any Store<Int>` says
+  what associated types are, so members that mention them can be used, and
+  an `any Collection<Int>` has the methods of a sequence. Not yet:
   `type(of:)` on an `any P`, tuples and functions as `Any`.
+* ✅ Chains that start with a member of the type they give
+  (`let c: Color = .red.darker()`), local `lazy var`, closures called on the
+  spot that take their result type from the context, `dynamic`,
+  `@concurrent` and other markers that change nothing here.
 * ✅ `associatedtype` (with protocol constraints): bound by a nested
   `typealias` or inferred from the members that satisfy requirements;
   `C.Item` in generic signatures and bodies, `where C.Item == T` and

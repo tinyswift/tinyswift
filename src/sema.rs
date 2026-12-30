@@ -15,6 +15,7 @@ mod access;
 mod assoc;
 mod builtin_extensions;
 mod callable;
+mod casts;
 mod codable;
 mod concurrency;
 mod constraints;
@@ -43,6 +44,7 @@ mod method_values;
 pub(crate) mod more;
 mod moves;
 mod nested;
+mod opaque;
 mod opening;
 mod operator_calls;
 mod overloads;
@@ -55,6 +57,7 @@ mod standins;
 mod static_choice;
 pub mod stdlib;
 mod subscripts;
+mod substring;
 mod super_subscripts;
 mod superclasses;
 mod throwing;
@@ -471,6 +474,9 @@ fn last_value(b: &Block, t: Type) -> Option<Span> {
     }
 }
 
+/// The associated types of collections, which built-in types have, too.
+const COLLECTION_TYPES: [&str; 5] = ["Element", "Iterator", "Index", "SubSequence", "Indices"];
+
 /// Whether checking `e` twice is harmless: no closures, no assignments.
 fn plain_expr(e: &Expr) -> bool {
     match &e.kind {
@@ -829,6 +835,10 @@ fn check_program(
         placeholders: HashMap::new(),
         open_args: false,
         opaque_pending: Vec::new(),
+        opaque_open: Vec::new(),
+        constrained: HashMap::new(),
+        opaque_members: HashMap::new(),
+        filling: false,
         infer_ret: None,
         self_ctx: None,
         static_ctx: None,
@@ -1705,11 +1715,11 @@ fn check_program(
     // which may use globals: they are inferred as soon as they can be.
     for item in &program.items {
         match item {
-            Item::Func(f) if is_opaque(f) => cx.opaque_pending.push((f.clone(), None)),
+            Item::Func(f) if opaque::is_opaque(f) => cx.opaque_pending.push(opaque::Work::new(f, None)),
             Item::Struct(StructDecl { name, methods, .. }) | Item::Enum(EnumDecl { name, methods, .. }) => {
                 let id = cx.struct_ids[name];
-                for m in methods.iter().filter(|m| is_opaque(m)) {
-                    cx.opaque_pending.push((m.clone(), Some((id, m.mutating))));
+                for m in methods.iter().filter(|m| opaque::is_opaque(m)) {
+                    cx.opaque_pending.push(opaque::Work::new(m, Some((id, m.mutating))));
                 }
             }
             _ => {}
@@ -2370,7 +2380,8 @@ struct Checker {
     function_subscripts: bool,
     /// Whether a property's getter is a method (effects.rs).
     getter_methods: bool,
-    /// Whether a type has a method `callAsFunction` (callable.rs).
+    /// Whether a type has a method `callAsFunction` or `dynamicallyCall`
+    /// (callable.rs).
     callable_types: bool,
     /// Whether a type may have members it finds out about.
     dynamic_members: bool,
@@ -2426,7 +2437,18 @@ struct Checker {
     /// Underlying types of `some P` results, by function symbol.
     opaque: HashMap<String, Type>,
     /// Functions whose `some P` result type is not inferred yet.
-    opaque_pending: Vec<(FuncDecl, Option<(StructId, bool)>)>,
+    opaque_pending: Vec<opaque::Work>,
+    /// The ones whose bodies are being looked at.
+    opaque_open: Vec<String>,
+    /// `P<Int>` in an `any P<Int>`, which is a protocol of that name here:
+    /// `P` and what its associated types are.
+    constrained: HashMap<String, (String, Vec<(String, Type)>)>,
+    /// Those of the instances of generic types, by symbol. They are not
+    /// looked at before a program uses them: each may make another instance.
+    opaque_members: HashMap<String, opaque::Work>,
+    /// Whether the members of a new instance of a generic type are being
+    /// registered.
+    filling: bool,
     /// While inferring an opaque result type: the first return's type.
     infer_ret: Option<Option<(Type, Span)>>,
     /// Inside a method: its struct and whether it is `mutating`.
@@ -2771,7 +2793,7 @@ impl Checker {
                 }
                 return self.member_type(outer, member, t.span);
             }
-            TypeRefKind::Existential(protos) => return self.existential_type(protos),
+            TypeRefKind::Existential(protos, same) => return self.constrained_type(protos, same),
             TypeRefKind::Opaque(..) => {
                 return Err(Diagnostic::error(
                     t.span,
@@ -2782,7 +2804,9 @@ impl Checker {
         if let Some(t) = self.param(name) {
             return Ok(t);
         }
-        if let Some(t) = self.aliases.get(name) {
+        // (`S.Item` of a generic parameter `S`, also with a type `S` around.)
+        let of_param = name.split_once('.').is_some_and(|(first, _)| self.param(first).is_some());
+        if let Some(t) = self.aliases.get(name).filter(|_| !of_param) {
             return Ok(*t);
         }
         // A stand-in for an associated type has a name like `T.Item`.
@@ -2791,7 +2815,7 @@ impl Checker {
         {
             return Ok(self.nominal_type(*id));
         }
-        if let Some(full) = self.nested_type_name(name) {
+        if let Some(full) = self.nested_type_name(name).filter(|_| !of_param) {
             // The full name of a nested type (resolved directly: resolving
             // its dotted form again would look `Outer` up from inside
             // `Outer.Inner.Outer`, and so on forever).
@@ -2881,13 +2905,13 @@ impl Checker {
                         return Ok(at);
                     }
                     if let Some(id) = self.sig_owner.or(self.self_ctx.map(|c| c.0)).or(self.static_ctx)
-                        && ["Element", "Iterator", "Index"].contains(&other)
+                        && COLLECTION_TYPES.contains(&other)
                         && let Ok(at) = self.member_type(self.nominal_type(id), other, t.span)
                     {
                         return Ok(at);
                     }
                     // (No type is made for the signature of a template.)
-                    if ["Element", "Iterator", "Index"].contains(&other)
+                    if COLLECTION_TYPES.contains(&other)
                         && !self.placeholders.is_empty()
                         && let Some(id) = self.sig_owner
                         && ["Sequence", "IteratorProtocol"].iter().any(|p| self.conforms_to(self.nominal_type(id), p))
@@ -3301,13 +3325,7 @@ impl Checker {
         }
         let ret = match (&f.ret, owner) {
             (_, Some((id, _))) if f.kind == FuncKind::Init => self.nominal_type(id),
-            (Some(TypeRef { kind: TypeRefKind::Opaque(protos, _), span }), _) => {
-                if !self.type_params.is_empty() {
-                    return Err(Diagnostic::error(
-                        *span,
-                        "opaque result types in generic declarations are not supported yet",
-                    ));
-                }
+            (Some(TypeRef { kind: TypeRefKind::Opaque(protos, _), .. }), _) => {
                 for (p, pspan) in protos {
                     if !self.is_protocol_name(p) {
                         let msg = if self.struct_ids.contains_key(p) || is_builtin_type(p) {
@@ -3318,8 +3336,7 @@ impl Checker {
                         return Err(Diagnostic::error(*pspan, msg));
                     }
                 }
-                // Known once the body's return statements are inferred.
-                self.opaque.get(&symbol).copied().unwrap_or(Type::Unknown)
+                self.opaque_result(f, owner, &symbol)?
             }
             (Some(t), _) => self.resolve_type(t)?.as_result(),
             (None, _) => Type::Void,
@@ -3329,7 +3346,7 @@ impl Checker {
             (f.kind == FuncKind::Setter || f.name.starts_with(STATIC_SETTER)) && !stdlib::is_library(f.name_span);
         self.function_subscripts |= f.name == "subscript" && matches!(f.kind, FuncKind::Normal | FuncKind::Static);
         self.getter_methods |= f.name.starts_with(crate::parser::GETTER);
-        self.callable_types |= owner.is_some() && is_named(&f.name, callable::CALL_AS_FUNCTION);
+        self.callable_types |= owner.is_some() && callable::makes_callable(&f.name);
         let defaults = f.params.iter().map(|p| p.default.clone()).collect();
         if let Some(p) = f.params.iter().find(|p| p.inout && p.default.is_some()) {
             return Err(Diagnostic::error(p.span, "cannot provide default value to inout parameter"));
@@ -3789,6 +3806,7 @@ impl Checker {
             std::mem::take(methods).into_iter().partition(|m| !m.generics.is_empty());
         *methods = plain;
         for m in generic {
+            let outer = &self.member_params(&m, outer);
             let mut params = outer.clone();
             for g in &m.generics {
                 if outer.contains_key(&g.name) {
@@ -4029,7 +4047,9 @@ impl Checker {
                 };
                 self.nonescaping_arg = false;
                 self.boxed = saved_boxed;
-                unify(&p.ty, t?, &names, &mut bound, a.value.span, &self.instance_args)?;
+                let t = t?;
+                unify(&p.ty, t, &names, &mut bound, a.value.span, &self.instance_args)?;
+                self.unify_bounds(&p.ty, t, &names, &mut bound, a.value.span)?;
             }
             // `where S.Element == (K, V)` says what `K` and `V` are.
             for g in &decl.generics {
@@ -4297,6 +4317,7 @@ impl Checker {
                     } else {
                         format!("type '{t}' does not conform to protocol '{c}'")
                     };
+
                     return Err(Diagnostic::error(span, message));
                 }
             }
@@ -4404,7 +4425,9 @@ impl Checker {
         let saved = self.type_params.clone();
         // `Self` means this type, whatever type uses it first.
         let around = (self.self_ctx.take(), self.static_ctx.take());
+        let filling = std::mem::replace(&mut self.filling, true);
         let r = self.fill_instances(made, bound);
+        self.filling = filling;
         self.type_params = saved;
         (self.self_ctx, self.static_ctx) = around;
         if let Err(d) = r {
@@ -4531,6 +4554,7 @@ impl Checker {
                 let params = self.type_params.clone();
                 self.take_generic_methods(id, &mut s.methods, &params)?;
                 self.method_sigs(id, &mut s.methods, &mut declared)?;
+                self.note_opaque(id, &s.methods);
                 self.check_conformances(id, template, s.name_span)?;
                 Item::Struct(s)
             }
@@ -4555,6 +4579,7 @@ impl Checker {
                 let params = self.type_params.clone();
                 self.take_generic_methods(id, &mut e.methods, &params)?;
                 self.method_sigs(id, &mut e.methods, &mut declared)?;
+                self.note_opaque(id, &e.methods);
                 self.check_conformances(id, template, e.name_span)?;
                 Item::Enum(e)
             }
@@ -4565,102 +4590,6 @@ impl Checker {
     /// Checks field defaults of new generic instances and queues their
     /// method bodies. Runs with only globals in scope, since it may be
     /// reached from the middle of a function body.
-    /// Infers the underlying types of pending `some P` results by checking
-    /// copies of their bodies, repeating while that makes progress (one
-    /// opaque function may return another's result). With `last`, a body
-    /// that still fails reports its error.
-    fn infer_opaque(&mut self, last: bool) -> Result<()> {
-        loop {
-            let mut progress = false;
-            let mut first_err = None;
-            for (f, owner) in std::mem::take(&mut self.opaque_pending) {
-                let mut body = f.clone();
-                let outer = self.scopes.split_off(1);
-                let saved = (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth);
-                let closures = std::mem::take(&mut self.closures);
-                self.infer_ret = Some(None);
-                let mut r = self.func_body(&mut body, owner);
-                if let Err(d) = &mut r
-                    && d.message == MISMATCHED_RESULTS
-                {
-                    d.span = f.name_span;
-                }
-                let found = self.infer_ret.take().flatten();
-                self.scopes.truncate(1);
-                self.scopes.extend(outer);
-                (self.self_ctx, self.static_ctx, self.in_init, self.ret_ty, self.opt_depth) = saved;
-                self.closures = closures;
-                let span = f.ret.as_ref().map(|r| r.span).unwrap_or(f.name_span);
-                match (r, found) {
-                    (Ok(()), Some((t, tspan))) if t != Type::Unknown => {
-                        let Some(TypeRef { kind: TypeRefKind::Opaque(protos, same), .. }) = &f.ret else {
-                            unreachable!()
-                        };
-                        for (p, _) in protos {
-                            if !self.conforms_to(t, p) {
-                                return Err(Diagnostic::error(
-                                    tspan,
-                                    format!("return type '{t}' does not conform to protocol '{p}'"),
-                                )
-                                .with_note("the function's result type is opaque ('some')"));
-                            }
-                        }
-                        for r in same {
-                            if let AssocReq::Inherits(_, at, class) = r {
-                                let class = self.superclass_constraint("some", class)?;
-                                if !self.ancestors(t).any(|c| c == class) {
-                                    let name = &f.name;
-                                    let message =
-                                        format!("return type of '{name}' requires that '{t}' inherit from '{class}'");
-                                    return Err(Diagnostic::error(*at, message));
-                                }
-                            }
-                            let AssocReq::Same(m, at, tr) = r else { continue };
-                            let (have, want) = (self.member_type(t, m, *at)?, self.resolve_type(tr)?);
-                            if have != want {
-                                let name = &f.name;
-                                let message = format!(
-                                    "return type of '{name}' requires the types '{have}' and '{want}' be equivalent"
-                                );
-                                return Err(Diagnostic::error(*at, message));
-                            }
-                        }
-                        let symbol = self.signature(&f, owner)?.symbol;
-                        self.opaque.insert(symbol.clone(), t);
-                        for sig in
-                            self.funcs.values_mut().chain(self.methods.values_mut()).chain(self.all_sigs.values_mut())
-                        {
-                            if sig.symbol == symbol {
-                                sig.ret = t;
-                            }
-                        }
-                        progress = true;
-                    }
-                    (Ok(()), None) => {
-                        return Err(Diagnostic::error(
-                            span,
-                            "function declares an opaque return type, but has no return statements in its body from which to infer an underlying type",
-                        ));
-                    }
-                    (r, _) => {
-                        if first_err.is_none() {
-                            first_err = Some(r.err().unwrap_or_else(|| {
-                                Diagnostic::error(span, "cannot infer the underlying type of this opaque result")
-                            }));
-                        }
-                        self.opaque_pending.push((f, owner));
-                    }
-                }
-            }
-            if !progress || self.opaque_pending.is_empty() {
-                return match first_err {
-                    Some(e) if last => Err(e),
-                    _ => Ok(()),
-                };
-            }
-        }
-    }
-
     fn finish_instances(&mut self) -> Result<()> {
         if !self.ready || self.instance_items.iter().all(|i| i.finished) {
             return Ok(());
@@ -4692,8 +4621,13 @@ impl Checker {
                 };
                 let params = self.instance_items[i].params.clone();
                 for m in methods {
-                    let mutating = m.mutating;
-                    self.pending.push((m, params.clone(), Some((id, mutating))));
+                    let owner = Some((id, m.mutating));
+                    let params = self.member_params(&m, &params);
+                    if let Some(work) = self.opaque_members.get_mut(&m.symbol) {
+                        work.waiting = true;
+                        continue;
+                    }
+                    self.pending.push((m, params, owner));
                 }
                 self.instance_items[i].item = item;
                 r?;
@@ -4795,7 +4729,9 @@ impl Checker {
             let saved_boxed = self.boxed.clone();
             let t = self.expr(&mut probe, None);
             self.boxed = saved_boxed;
-            unify(pt, t?, &names, &mut bound, a.value.span, &self.instance_args)?;
+            let t = t?;
+            unify(pt, t, &names, &mut bound, a.value.span, &self.instance_args)?;
+            self.unify_bounds(pt, t, &names, &mut bound, a.value.span)?;
         }
         // `init<S: Sequence>(_ s: S) where S.Element == Element`
         for g in generics.iter().chain(more) {
@@ -4878,6 +4814,7 @@ impl Checker {
         // One that this module cannot use counts only if no other does.
         let hidden = |s: &FuncSig| self.hidden_member(s, self.user_span.start).is_some();
         let exact = self.methods.get(&(id, key.to_string(), labels.clone())).filter(|s| s.passes_as_written());
+        let exact = exact.filter(|s| takes_closure(s, args));
         if exact.is_some_and(|s| !hidden(s)) {
             return;
         }
@@ -4895,6 +4832,7 @@ impl Checker {
         if exact.is_some() {
             cands.retain(|s| !hidden(s));
         }
+        cands.retain(|s| takes_closure(s, args));
         cands.sort_by(|a, b| (hidden(a), &a.symbol).cmp(&(hidden(b), &b.symbol)));
         for c in cands {
             if fill_defaults(&c.labels, &c.defaults, &c.passing, args) {
@@ -4929,15 +4867,18 @@ impl Checker {
 
     /// Like `fill_member_defaults`, for global (and generic) functions.
     fn fill_func_defaults(&self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
-        if self.funcs_named(name).any(|s| s.labels == *labels && s.passes_as_written())
+        if self.funcs_named(name).any(|s| s.labels == *labels && s.passes_as_written() && takes_closure(s, args))
             || self
                 .generics_named(name)
                 .any(|f| param_labels(f) == *labels && f.params.iter().all(|p| p.passing().is_as_written()))
         {
             return;
         }
-        let mut cands: Vec<Overload> =
-            self.funcs_named(name).map(|s| (s.labels.clone(), s.defaults.clone(), s.passing.clone())).collect();
+        let mut cands: Vec<Overload> = self
+            .funcs_named(name)
+            .filter(|s| takes_closure(s, args))
+            .map(|s| (s.labels.clone(), s.defaults.clone(), s.passing.clone()))
+            .collect();
         cands.sort_by(|a, b| a.0.cmp(&b.0));
         for f in self.generics_named(name) {
             cands.push((param_labels(f), f.params.iter().map(|p| p.default.clone()).collect(), param_passing(f)));
@@ -5704,6 +5645,7 @@ impl Checker {
                     s.kind = StmtKind::Expr(call);
                     return self.stmt(s);
                 }
+                let appends_to = matches!(op, AssignOp::Compound(BinOp::Add)).then(|| target.clone());
                 self.assign_target = true;
                 let whole = self.whole_target.replace(target.span);
                 let outer = self.unset.clone();
@@ -5717,6 +5659,17 @@ impl Checker {
                 let tt = tt?;
                 if *op == AssignOp::Assign {
                     self.weak_value(target, value)?;
+                }
+                // `text += "x"` on a `Substring`.
+                if self.is_substring(tt)
+                    && let Some(text) = appends_to
+                {
+                    let value = std::mem::replace(value, Expr::new(ExprKind::Nil, s.span));
+                    let args = vec![Arg { label: Some("contentsOf".into()), value }];
+                    let callee = Callee::Method(Box::new(text), "append".into(), s.span);
+                    let call = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
+                    s.kind = StmtKind::Expr(Expr::new(call, s.span));
+                    return self.stmt(s);
                 }
                 if let ExprKind::Call { callee: Callee::Method(recv, name, at), target: CallTarget::Witness(_), .. } =
                     &target.kind
@@ -5820,6 +5773,9 @@ impl Checker {
                     self.array_of_sequence(tt, value);
                 }
                 self.expr(value, Some(tt))?;
+                if tt == Type::String && *op != AssignOp::Assign {
+                    self.substring_text(value)?;
+                }
                 if *op == AssignOp::Assign && same_place(target, value) {
                     let what = if matches!(target.kind, ExprKind::Name(_)) { "variable" } else { "property" };
                     let span = target.span.to(value.span);
@@ -6171,8 +6127,13 @@ impl Checker {
         let saved_boxed = self.boxed.clone();
         let pt = self.expr(&mut probe, None);
         self.boxed = saved_boxed;
-        if let Type::Struct(id) | Type::Class(id) | Type::Enum(id) = pt? {
+        let pt = pt?;
+        if let Type::Struct(id) | Type::Class(id) | Type::Enum(id) = pt {
             return self.sequence_loop(s, id);
+        }
+        if self.any_sequence(pt) {
+            *seq = collected(std::mem::replace(seq, Expr::new(ExprKind::Nil, seq.span)));
+            return self.for_each(s);
         }
         let StmtKind::ForEach { vars, tuple, seq, body, elem } = &mut s.kind else { unreachable!() };
         let st = self.expr(seq, None)?;
@@ -6667,7 +6628,10 @@ impl Checker {
                     *name = self.declare(name, *name_span, inner, *mutable)?;
                 }
                 Cond::Case { pattern, value } => {
-                    let t = self.value(value, None)?;
+                    let mut t = self.value(value, None)?;
+                    if casts::only_casts([&**pattern]) {
+                        self.boxed_subject(value, &mut t)?;
+                    }
                     self.pattern(pattern, t)?;
                 }
             }
@@ -6731,6 +6695,7 @@ impl Checker {
         let named = matches!(e.kind, ExprKind::Name(_) | ExprKind::Member(..) | ExprKind::ImplicitMember(..));
         let written = (self.record && named).then(|| e.clone());
         let t = self.expr_unrecorded(e, expected).map_err(|d| self.explain_unmet(d))?;
+        let t = if t == Type::Unknown { self.settle_opaque(e)? } else { t };
         if let Some(e) = written {
             self.record_type(&e, t);
         }
@@ -6751,6 +6716,9 @@ impl Checker {
     fn expr_unrecorded(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         if !stdlib::is_library(e.span) && e.span != Span::default() {
             self.user_span = e.span;
+        }
+        if let Some(t) = expected {
+            self.implicit_chain(e, t);
         }
         if self.has_nested {
             self.qualify_nested(e);
@@ -6829,7 +6797,7 @@ impl Checker {
         self.rewrite_debug(e);
         self.print_to(e);
         self.rewrite_getter(e);
-        self.rewrite_callable(e);
+        self.rewrite_callable(e)?;
         if matches!(&e.kind, ExprKind::Member(_, n, _) if n == "value") {
             self.throwing_task_value(e)?;
         }
@@ -7071,6 +7039,7 @@ impl Checker {
                     return self.expr(e, expected);
                 }
                 None => {
+                    self.check_outer("self", e.span)?;
                     return Err(Diagnostic::error(
                         e.span,
                         "cannot find 'self' in scope; 'self' is only available in methods",
@@ -7198,6 +7167,16 @@ impl Checker {
                     let span = base_again.span;
                     **base = Expr::new(ExprKind::ForceUnwrap(Box::new(base_again)), span);
                     return self.expr(e, expected);
+                }
+                if self.is_text_member(bt, field) {
+                    self.substring_text(base)?;
+                    let span = base.span;
+                    let text = std::mem::replace(&mut **base, Expr::new(ExprKind::Nil, span));
+                    **base = Expr::new(ExprKind::Checked(Box::new(text)), span);
+                    base.ty = Type::String;
+                    let t = self.expr(e, expected);
+                    strip_checked(e);
+                    return t;
                 }
                 if let Some(sig) = self.extension_getter(bt, field, *fspan)? {
                     let ExprKind::Member(base, _, nspan) = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
@@ -7641,28 +7620,8 @@ impl Checker {
                     return Ok(e.ty);
                 }
                 let vt = self.expr(value, None)?;
-                if vt.optional_inner().is_some_and(|i| matches!(i, Type::Existential(_))) {
-                    // Casts what the optional holds: `(x!) as! T`, `x? as? T`.
-                    let (span, kind, ty) = (e.span, kind, ty.clone());
-                    let ExprKind::Cast { value, .. } = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
-                        unreachable!()
-                    };
-                    let value = Expr::new(ExprKind::Checked(value), span);
-                    let cast = |value: Expr, kind| {
-                        let value = Box::new(value);
-                        Expr::new(ExprKind::Cast { value, kind, ty, target: Type::Unknown }, span)
-                    };
-                    *e = if kind == CastKind::AsForced {
-                        cast(Expr::new(ExprKind::ForceUnwrap(Box::new(value)), span), kind)
-                    } else {
-                        let held = Expr::new(ExprKind::BindOptional(Box::new(value)), span);
-                        Expr::new(ExprKind::OptionalEval(Box::new(cast(held, CastKind::AsOptional))), span)
-                    };
-                    if kind == CastKind::Is {
-                        let some = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
-                        let nil = Expr::new(ExprKind::Nil, span);
-                        *e = Expr::new(ExprKind::Binary(BinOp::Ne, Box::new(some), Box::new(nil)), span);
-                    }
+                if let Some(made) = self.other_cast(value, (kind, ty, e.span), vt, t) {
+                    *e = made;
                     return self.expr(e, expected);
                 }
                 let from_any = vt.existential_protos().is_some_and(|ps| ps.is_empty());
@@ -7911,7 +7870,7 @@ impl Checker {
                         || rbase.is_numeric()
                         || is_collection_lit(l)
                         || ((rbase == Type::Character || self.is_scalar_type(rbase)) && is_str_lit(l))
-                        || self.literal_label(l, rbase).is_some()
+                        || (op != BinOp::Add || !self.is_substring(rbase)) && self.literal_label(l, rbase).is_some()
                     {
                         Some(rt)
                     } else {
@@ -7926,7 +7885,7 @@ impl Checker {
                         || (is_literal_expr(r) && lbase.is_numeric())
                         || is_collection_lit(r)
                         || ((lbase == Type::Character || self.is_scalar_type(lbase)) && is_str_lit(r))
-                        || self.literal_label(r, lbase).is_some()
+                        || (op != BinOp::Add || !self.is_substring(lbase)) && self.literal_label(r, lbase).is_some()
                     {
                         Some(lt)
                     } else {
@@ -8003,7 +7962,12 @@ impl Checker {
                         self.instantiate_extended(t)?;
                     }
                 }
-                let mixed = if lt != rt { self.user_operator(op, lt, rt) } else { None };
+                let mut mixed = if lt != rt { self.user_operator(op, lt, rt) } else { None };
+                if lt != rt && mixed.is_none() {
+                    self.text_operands(op, l, r, expected)?;
+                    (lt, rt) = (l.ty, r.ty);
+                    mixed = if lt != rt { self.user_operator(op, lt, rt) } else { None };
+                }
                 if lt != rt && mixed.is_none() {
                     return Err(Diagnostic::error(
                         e.span,
@@ -8282,11 +8246,12 @@ impl Checker {
         }
         let ExprKind::Subscript(base, index) = &mut e.kind else { unreachable!() };
         let ExprKind::Call { callee: Callee::Name(marker, _), args, .. } = &mut index.kind else { unreachable!() };
-        // `s[i..<j]`, `s[i...]`, ... with `String.Index` bounds: a copy (a
-        // `Substring` is a `String` here).
+        // `s[i..<j]`, `s[i...]`, ... with `String.Index` bounds: a `Substring`.
         if plain == Some(Type::String) {
             if args.is_empty() {
-                *e = std::mem::replace(&mut **base, Expr::new(ExprKind::Nil, span));
+                let text = std::mem::replace(&mut **base, Expr::new(ExprKind::Nil, span));
+                let args = vec![Arg { label: None, value: text }];
+                e.kind = library_members::library_call("__tsStrSliceAll".into(), args, span);
                 return self.expr(e, None);
             }
             if args
@@ -8813,17 +8778,18 @@ impl Checker {
                     *args = vec![arg];
                     return self.call(e, expected);
                 }
+                let substring_test = name == "contains"
+                    && args.first().is_some_and(|a| a.label.is_none() && !matches!(a.value.kind, ExprKind::Closure(_)));
                 // A sequence's other methods (`map`, `filter`, `reversed`,
                 // ...) are an array's, on its elements.
                 if (SEQUENCE_METHODS.contains(&name.as_str()) || ARRAY_SEQUENCE_METHODS.contains(&name.as_str()))
                     && self.is_sequence(recv, Some(name))
+                    && !(substring_test && self.expr(&mut (**recv).clone(), None).is_ok_and(|t| self.is_substring(t)))
                 {
                     collect_sequence(recv);
                 }
                 // A string's sequence methods are its characters' (`s.map`,
                 // `s.enumerated()`, ...); `filter` gives a string back.
-                let substring_test = name == "contains"
-                    && args.first().is_some_and(|a| a.label.is_none() && !matches!(a.value.kind, ExprKind::Closure(_)));
                 if SEQUENCE_METHODS.contains(&name.as_str())
                     && !matches!(name.as_str(), "reversed" | "joined")
                     && !substring_test
@@ -8904,6 +8870,22 @@ impl Checker {
                     **recv = Expr::new(ExprKind::ForceUnwrap(Box::new(recv_again)), span);
                     return self.call(e, expected);
                 }
+                if self.is_text_member(rt, name) {
+                    self.substring_text(recv)?;
+                    let span = recv.span;
+                    let text = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+                    let mut text = Expr::new(ExprKind::Checked(Box::new(text)), span);
+                    text.ty = Type::String;
+                    // The characters' members, from an array of them.
+                    if SEQUENCE_METHODS.contains(&name.as_str()) && !substring_test && name != "reversed" {
+                        let args = vec![Arg { label: None, value: text }];
+                        text = Expr::new(library_members::library_call("Array".into(), args, span), span);
+                    }
+                    **recv = text;
+                    let t = self.call(e, expected);
+                    strip_checked(e);
+                    return t;
+                }
                 // `rawSpan.unsafeLoad(fromByteOffset: i, as: T.self)` ...
                 let load = self.raw_span_call(rt, name, *name_span, args)?;
                 let expected = load.or(expected);
@@ -8953,6 +8935,14 @@ impl Checker {
                     }
                     if all.is_empty() {
                         let Some(sig) = self.opened_member(rt, &name, Some(&labels), (args, expected), nspan)? else {
+                            if self.any_sequence(rt)
+                                && (SEQUENCE_METHODS.contains(&&*name) || ARRAY_SEQUENCE_METHODS.contains(&&*name))
+                                && let Some(r) = unchecked_recv
+                            {
+                                // Of its elements, as an array.
+                                **recv = collected(r);
+                                return self.expr(e, expected);
+                            }
                             return Err(self.no_existential_member(rt, &name, FuncKind::Normal, nspan));
                         };
                         let value = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, nspan));
@@ -9085,7 +9075,7 @@ impl Checker {
                             Some("__tsStrReplacingOccurrences")
                         }
                         ("components", [Some("separatedBy")]) if self.foundation => Some("__tsStrComponents"),
-                        ("split", [Some("separator"), _, ..]) => Some("__tsStrSplit"),
+                        ("split", [Some("separator"), ..]) => Some("__tsStrSplit"),
                         ("split", [.., Some("whereSeparator")]) => Some("__tsStrSplitWhere"),
                         ("split", [.., None])
                             if matches!(args.last().map(|a| &a.value.kind), Some(ExprKind::Closure(_))) =>
@@ -9120,7 +9110,6 @@ impl Checker {
                         "contains" => (&[None], Type::Bool, Type::String),
                         "append" => (&[None], Type::Void, Type::String),
                         "reversed" => (&[], chars, Type::String),
-                        "split" => (&[Some("separator")], Type::array(Type::String), Type::Character),
                         _ => {
                             return Err(Diagnostic::error(
                                 nspan,
@@ -9140,7 +9129,9 @@ impl Checker {
                     }
                     for a in args.iter_mut() {
                         // A Character argument is used as a one-character string.
-                        let t = self.expr(&mut a.value, Some(arg))?;
+                        self.expr(&mut a.value, Some(arg))?;
+                        self.substring_text(&mut a.value)?;
+                        let t = a.value.ty;
                         if t != Type::Character {
                             self.convert(&mut a.value, arg)?;
                         }
@@ -9283,6 +9274,11 @@ impl Checker {
                 return self.member_call(e, id, expected);
             }
             Callee::Value(f) => {
+                if args.is_empty()
+                    && let Some(t) = expected
+                {
+                    self.made_by_closure(f, t);
+                }
                 let ft = self.unwrapped(f, None)?;
                 if ft.func_parts().is_none() {
                     return Err(Diagnostic::error(f.span, format!("cannot call value of non-function type '{ft}'")));
@@ -10280,6 +10276,46 @@ impl Checker {
         Some(Expr::new(ExprKind::Name(info.name.clone()), span))
     }
 
+    /// `let x: T = { ... return y }()`: the closure gives a `T`, if it can.
+    fn made_by_closure(&mut self, f: &mut Expr, t: Type) {
+        let span = f.span;
+        let ExprKind::Closure(c) = &mut f.kind else { return };
+        if c.ret.is_some() || !c.params.is_empty() || matches!(t, Type::Void | Type::Unknown) {
+            return;
+        }
+        c.ret = Some(self.written(t, span));
+        if self.expr(&mut f.clone(), None).is_err()
+            && let ExprKind::Closure(c) = &mut f.kind
+        {
+            c.ret = None;
+        }
+    }
+
+    /// `let x: T = .start.next()`: the chain starts with a member of the type
+    /// that it gives, `T.start`.
+    fn implicit_chain(&self, e: &mut Expr, expected: Type) {
+        let Some(head) = chain_start(e).filter(|(_, links)| *links > 0).map(|(head, _)| head) else { return };
+        let t = expected.without_optionals();
+        let name = match self.member_owner(t) {
+            Some(id) if self.struct_ids.get(&self.struct_info(id).name) == Some(&id) => {
+                self.struct_info(id).name.clone()
+            }
+            None if t.is_numeric() || matches!(t, Type::Bool | Type::String | Type::Character) => t.to_string(),
+            _ => return,
+        };
+        let base = |at: Span| Box::new(Expr::new(ExprKind::Name(name), at));
+        match &mut head.kind {
+            ExprKind::ImplicitMember(m, at) => {
+                head.kind = ExprKind::Member(base(*at), std::mem::take(m), *at);
+            }
+            ExprKind::Call { callee, .. } => {
+                let Callee::ImplicitMember(m, at) = callee else { return };
+                *callee = Callee::Method(base(*at), std::mem::take(m), *at);
+            }
+            _ => {}
+        }
+    }
+
     /// The full name of the nested type `n` refers to here: `n` declared
     /// in the type whose code is being checked (`Outer.n`), or in a type
     /// enclosing it.
@@ -10290,6 +10326,10 @@ impl Checker {
             let full = format!("{scope}.{n}");
             if self.struct_ids.contains_key(&full) || self.generic_types.contains_key(&full) {
                 return Some(full);
+            }
+            if standins::is_stand_in(scope) {
+                // (`S.SubSequence` of a parameter `S` is not in a type `S`.)
+                return None;
             }
             scope = scope.rsplit_once('.')?.0;
         }
@@ -10406,7 +10446,7 @@ impl Checker {
     }
 
     /// Whether `convert` would accept a value of type `have` for `want`.
-    fn convertible(&self, have: Type, want: Type) -> bool {
+    fn convertible(&mut self, have: Type, want: Type) -> bool {
         let have = if want == Type::Void { have } else { have.as_value() };
         if have == want || self.upcastable(have, want) || self.erasable(have, want) || only_reads(have, want) {
             return true;
@@ -10475,7 +10515,10 @@ impl Checker {
     }
 
     fn switch(&mut self, subject: &mut Expr, cases: &mut Vec<SwitchCase>, span: Span) -> Result<()> {
-        let st = self.value(subject, None)?;
+        let mut st = self.value(subject, None)?;
+        if casts::only_casts(cases.iter().flat_map(|c| &c.patterns)) {
+            self.boxed_subject(subject, &mut st)?;
+        }
         // `case .a(let x), .b(let x):` becomes one case per pattern, each with
         // its own copy of the body; every pattern must bind the same names,
         // with the same types. As in Swift, a `where` clause belongs to the
@@ -10663,7 +10706,7 @@ impl Checker {
         payload.len() == 1 && self.covers(&subs.iter().map(|s| &s[0].1).collect::<Vec<_>>(), payload[0].1)
     }
 
-    fn check_related(&self, from: Type, to: Type, span: Span) -> Result<()> {
+    fn check_related(&mut self, from: Type, to: Type, span: Span) -> Result<()> {
         if self.erasable(to, from) {
             return Ok(());
         }
@@ -11525,11 +11568,18 @@ impl Checker {
             return false;
         }
         let mut probe = e.clone();
-        let Ok(Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = self.expr(&mut probe, None) else {
-            return false;
+        let t = self.expr(&mut probe, None);
+        let Ok(Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
+            return t.is_ok_and(|t| self.any_sequence(t));
         };
         self.sequence_iterator(id).is_some()
             && method.is_none_or(|m| !self.methods.keys().any(|k| k.0 == id && k.1 == *m))
+    }
+
+    /// Whether `t` is an `any Collection<Int>` or the like.
+    fn any_sequence(&self, t: Type) -> bool {
+        t.existential_protos().is_some_and(|ps| self.protocol_closure(ps).iter().any(|p| p == "Sequence"))
+            && self.bounds(t).contains_key("Element")
     }
 
     /// Whether `f` makes an `Int` of one and an `elem`, for `reduce(0, f)`.
@@ -11607,6 +11657,9 @@ impl Checker {
             let r = self.expr(&mut a.value, Some(*want));
             self.nonescaping_arg = false;
             r?;
+            if *want == Type::String && stdlib::is_library(sig.decl) {
+                self.substring_text(&mut a.value)?;
+            }
             self.convert(&mut a.value, *want).map_err(|d| d.with_note(format!("in call to '{}'", sig.display())))?;
             if sig.extern_c.is_some() && want.func_parts().is_some() {
                 self.c_callback_arg(&a.value, *want)?;
@@ -11725,6 +11778,10 @@ impl Checker {
                         format!("'{name}(truncatingIfNeeded:)' requires an integer, found '{t}'"),
                     ));
                 }
+                if !truncating && self.is_substring(t) {
+                    self.substring_text(&mut args[0].value)?;
+                    return Ok(Some(Type::optional(target)));
+                }
                 if t == Type::String && !truncating {
                     // Parsing: `Int("42")` is an optional.
                     return Ok(Some(Type::optional(target)));
@@ -11743,7 +11800,9 @@ impl Checker {
                         if a.label.is_none() && self.gives_characters(&a.value) {
                             collect_sequence(&mut a.value);
                         }
-                        let t = self.value(&mut a.value, None)?;
+                        self.value(&mut a.value, None)?;
+                        self.substring_text(&mut a.value)?;
+                        let t = a.value.ty;
                         if t == Type::Nil {
                             return Err(Diagnostic::error(
                                 a.value.span,
@@ -12070,6 +12129,14 @@ impl Checker {
                 }
                 Type::Void
             }
+            "_tsFindCharacter" if stdlib::is_library(span) => {
+                expect_args(name, args, &[None; 3], span)?;
+                for (a, t) in args.iter_mut().zip([Type::String, Type::Int, Type::Character]) {
+                    self.expr(&mut a.value, Some(t))?;
+                    self.convert(&mut a.value, t)?;
+                }
+                Type::Int
+            }
             // Strings by byte offset, as functions of the runtime library.
             "_tsStrCount" | "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring"
             | "_tsCharacterAt"
@@ -12312,6 +12379,17 @@ fn noncopyable_generic_params(f: &FuncDecl) -> Result<()> {
     Ok(())
 }
 
+/// Whether a parameter of `s` can take the closure after a call with `args`,
+/// if there is one: `f { ... }` is not `f(_: Int)`.
+fn takes_closure(s: &FuncSig, args: &[Arg]) -> bool {
+    !args.last().is_some_and(is_trailing_closure)
+        || s.params.is_empty()
+        || s.params.iter().any(|&t| {
+            let t = t.optional_inner().unwrap_or(t);
+            !(t.is_numeric() || matches!(t, Type::Bool | Type::String | Type::Character) || t.array_elem().is_some())
+        })
+}
+
 /// An unlabeled closure written after the call's parentheses.
 fn is_trailing_closure(a: &Arg) -> bool {
     a.label.is_none() && matches!(&a.value.kind, ExprKind::Closure(c) if c.trailing)
@@ -12429,6 +12507,13 @@ fn unify(
     }
 }
 
+/// The elements of the sequence `value`, as an array.
+fn collected(value: Expr) -> Expr {
+    let (span, args) = (value.span, vec![Arg { label: None, value }]);
+    let callee = Callee::Name("__tsCollect".into(), span);
+    Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span)
+}
+
 fn local_func_key(name: &str, labels: &[Option<String>]) -> String {
     format!("func {name}({})", labels_str(labels))
 }
@@ -12510,11 +12595,41 @@ fn is_collection_lit(e: &Expr) -> bool {
     }
 }
 
+/// Whether `e` is `.member`, or a chain that starts with one: `.member.next()`.
 fn is_implicit_member(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::ImplicitMember(..) | ExprKind::Call { callee: Callee::ImplicitMember(..), .. } => true,
-        ExprKind::Paren(i) => is_implicit_member(i),
+        ExprKind::Paren(i)
+        | ExprKind::Member(i, _, _)
+        | ExprKind::Subscript(i, _)
+        | ExprKind::ForceUnwrap(i)
+        | ExprKind::BindOptional(i)
+        | ExprKind::OptionalEval(i)
+        | ExprKind::TupleField(i, _)
+        | ExprKind::Call { callee: Callee::Method(i, _, _) | Callee::Value(i), .. } => is_implicit_member(i),
         _ => false,
+    }
+}
+
+/// What the chain `e` (see `is_implicit_member`) starts with, and how many
+/// links follow it.
+fn chain_start(mut e: &mut Expr) -> Option<(&mut Expr, usize)> {
+    let mut links = 0;
+    loop {
+        if matches!(e.kind, ExprKind::ImplicitMember(..) | ExprKind::Call { callee: Callee::ImplicitMember(..), .. }) {
+            return Some((e, links));
+        }
+        links += 1;
+        e = match &mut e.kind {
+            ExprKind::Member(base, _, _)
+            | ExprKind::Subscript(base, _)
+            | ExprKind::ForceUnwrap(base)
+            | ExprKind::BindOptional(base)
+            | ExprKind::OptionalEval(base)
+            | ExprKind::TupleField(base, _)
+            | ExprKind::Call { callee: Callee::Method(base, _, _) | Callee::Value(base), .. } => base,
+            _ => return None,
+        };
     }
 }
 
@@ -12775,11 +12890,6 @@ fn receiver_overlap(recv: &Expr, args: &[Arg]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// True if `f` returns `some P`.
-fn is_opaque(f: &FuncDecl) -> bool {
-    matches!(&f.ret, Some(TypeRef { kind: TypeRefKind::Opaque(..), .. }))
 }
 
 /// Conservative "all paths return" analysis.

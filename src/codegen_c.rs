@@ -4281,13 +4281,14 @@ impl<'a> Gen<'a> {
             }
             "_tsStrCount" => format!("({}->len)", vals[0]),
             "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring" | "_tsCharacterAt"
-            | "_tsStrMoveEnd" => {
+            | "_tsStrMoveEnd" | "_tsFindCharacter" => {
                 self.need_unicode = true;
                 let args = vals.join(", ");
                 match name {
                     "_tsGraphemeEnd" => format!("ts_grapheme_end({0}->data, {0}->len, {1})", vals[0], vals[1]),
                     "_tsGraphemeStart" => format!("ts_grapheme_start({args})"),
                     "_tsStrMoveEnd" => format!("ts_str_move_end({args})"),
+                    "_tsFindCharacter" => format!("ts_find_char({args})"),
                     "_tsScalarStart" => format!("ts_scalar_start({args})"),
                     "_tsSubstring" => format!("((ts_str)ts_autorelease(ts_substring({args})))"),
                     _ => format!("((ts_str)ts_autorelease(ts_char_at({args})))"),
@@ -4602,7 +4603,9 @@ pub(crate) fn contains_call(e: &Expr) -> bool {
         ExprKind::Closure(c) => !c.captures.is_empty(),
         ExprKind::Upcast(i) => e.ty.optional_inner().is_some() || contains_call(i),
         ExprKind::Erase(_) | ExprKind::Consume(_) | ExprKind::Access(..) => true,
-        ExprKind::Paren(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => contains_call(i),
+        ExprKind::Paren(i) | ExprKind::Checked(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => {
+            contains_call(i)
+        }
         ExprKind::Binary(op, l, r) => {
             (*op == BinOp::Add && (l.ty == Type::String || l.ty.array_elem().is_some()))
                 || contains_call(l)

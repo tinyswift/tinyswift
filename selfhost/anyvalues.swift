@@ -61,7 +61,73 @@ func heldCast(_ x: Expr, _ kind: String, _ type: TypeRef, _ e: Expr) -> Expr {
     return Expr(kind: .binary("!=", some, none)).placed(like: e)
 }
 
+// Whether `patterns` only ask for types.
+func onlyCasts(_ patterns: [Pattern]) -> Bool {
+    return !patterns.isEmpty && patterns.allSatisfy { p in
+        if case .cast = p.kind {
+            return true
+        }
+        return false
+    }
+}
+
+func asAny(_ x: Expr) -> Expr {
+    return Expr(kind: .cast(x, "as", TypeRef.name("Any").placed(x.at, end: x.end))).placed(like: x)
+}
+
 extension Checker {
+    // The cast `e` of the value `x`, of type `from`, to `to`, if it is done
+    // by other casts: by way of `Any`, which knows how to tell what a value
+    // is, or of what an optional holds.
+    func otherCast(_ x: Expr, _ kind: String, _ type: TypeRef, _ from: Ty, _ to: Ty, _ e: Expr) -> Expr? {
+        let inner = optionalInner(from)
+        let held = inner ?? from
+        if case .existential = held {
+            return inner == nil ? nil : heldCast(x, kind, type, e)
+        }
+        if case .named(let a) = held, case .named(let b) = to, isClass(held), isClass(to) {
+            if typeParams.isEmpty || isSubclass(a, b) || isSubclass(b, a) {
+                return nil
+            }
+        }
+        if optionalInner(to) != nil || !erasable(held, .existential([])) {
+            return nil
+        }
+        if inner != nil {
+            return heldCast(x, kind, type, e)
+        }
+        if case .named = held, !isClass(held), kind == "is" {
+            // Only the type matters, which is known.
+            var known: Bool? = same(held, to) ? true : nil
+            if case .existential = to {
+                known = erasable(held, to)
+            }
+            if let answer = known {
+                let pair = Expr(kind: .tuple(["", ""], [x, Expr(kind: .bool(answer)).placed(like: e)])).placed(like: e)
+                return Expr(kind: .field(pair, 1)).placed(like: e)
+            }
+        }
+        return Expr(kind: .cast(asAny(x), kind, type)).placed(like: e)
+    }
+
+    // Whether only an `Any` tells what a value of type `t` is.
+    func needsAny(_ t: Ty) -> Bool {
+        let held = optionalInner(t) ?? t
+        if case .existential = held {
+            return false
+        }
+        return (!isClass(held) || !typeParams.isEmpty) && erasable(held, .existential([]))
+    }
+
+    // `x`, of type `t`, as an `Any` or `Any?`.
+    func boxed(_ x: Expr, _ t: Ty) -> Expr {
+        if optionalInner(t) == nil {
+            return asAny(x)
+        }
+        let held = Expr(kind: .bind(x)).placed(like: x)
+        return Expr(kind: .optional(asAny(held))).placed(like: x)
+    }
+
     // Notes that a `have` is used as a `want`.
     mutating func noteErased(_ have: Ty, _ want: Ty) {
         var have = have

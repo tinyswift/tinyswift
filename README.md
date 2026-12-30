@@ -10,9 +10,8 @@ Every tinyswift program is also a valid Swift program. See
 > **Status:** early: 0.1.1 is the latest release. It has structs, enums,
 > classes with ARC, generics, protocols, closures, typed throws,
 > `async`/`await` and actors on all CPU cores, noncopyable types and spans.
-> It lacks much that Swift programs use, such as macros, `Substring`
-> and large parts of the standard library, so most existing Swift code
-> needs changes. What is missing is an error at compile time.
+> It lacks much that Swift programs use, such as macros and large parts of
+> the standard library, so most existing Swift code needs changes. What is missing is an error at compile time.
 > [How tinyswift is checked against Swift](docs/validation.md) has the
 > results and the full list.
 
