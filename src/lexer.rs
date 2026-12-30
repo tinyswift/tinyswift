@@ -56,6 +56,7 @@ pub enum Tok {
     Comma,
     Colon,
     Semi,
+    Backslash,
     Arrow,
     Assign,
     // operators
@@ -145,6 +146,7 @@ impl Tok {
             Tok::Comma => ",",
             Tok::Colon => ":",
             Tok::Semi => ";",
+            Tok::Backslash => "\\",
             Tok::Arrow => "->",
             Tok::Assign => "=",
             Tok::Plus => "+",
@@ -333,7 +335,7 @@ impl<'a> Lexer<'a> {
         }
         // `$0`: an implicit closure parameter; `@escaping`: an attribute;
         // `#expect`: a macro.
-        if (c == b'$' && self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit))
+        if (c == b'$' && self.src.get(self.pos + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_'))
             || (c == b'@' && self.src.get(self.pos + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_'))
             || (c == b'#' && self.src.get(self.pos + 1).is_some_and(u8::is_ascii_alphabetic))
         {
@@ -428,6 +430,7 @@ impl<'a> Lexer<'a> {
             [b',', ..] => (Tok::Comma, 1),
             [b':', ..] => (Tok::Colon, 1),
             [b';', ..] => (Tok::Semi, 1),
+            [b'\\', ..] => (Tok::Backslash, 1),
             [b'=', ..] => (Tok::Assign, 1),
             [b'+', ..] => (Tok::Plus, 1),
             [b'-', ..] => (Tok::Minus, 1),

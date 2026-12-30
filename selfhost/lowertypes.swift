@@ -169,12 +169,34 @@ extension Lower {
             if i.isClass {
                 _ = callRaw("$clearWeak", [p], [])
             }
+            var ends: [String] = []
             var from: String? = n
             while let o = from {
                 if c.bodies[o + ".deinit deinit()"] != nil {
-                    _ = callRaw(need(o + ".deinit deinit()"), [p], [])
+                    ends.append(need(o + ".deinit deinit()"))
                 }
                 from = info(o).superclass
+            }
+            if !i.isClass {
+                for e in ends {
+                    _ = callRaw(e, [p], [])
+                }
+            } else if !ends.isEmpty {
+                // Its reference count meanwhile: what they retain they must
+                // release again. One that is left would be to freed memory.
+                let ending = int(274_877_906_944)
+                store(p, 0, ending)
+                for e in ends {
+                    _ = callRaw(e, [p], [])
+                }
+                // The weak ones that they made: nobody can use one after this.
+                _ = callRaw("$clearWeak", [p], [])
+                let left = branch(binary("Bool", "eq", op("Int", "load [%\(p)]"), ending))
+                store(p, 0, int(1_099_511_627_776))
+                let fine = edge()
+                resume(left)
+                trap("Object of class \(display(t)) deallocated with non-zero retain count")
+                _ = join([fine], 0)
             }
         default:
             break
@@ -401,9 +423,9 @@ extension Lower {
             return "Set"
         case "ArraySlice":
             return "ArraySlice"
-        case "Range", "__DoubleRange":
+        case "Range":
             return "Range"
-        case "ClosedRange", "__DoubleClosedRange":
+        case "ClosedRange":
             return "ClosedRange"
         case "Unicode.Scalar":
             return "quoted"
@@ -547,12 +569,8 @@ extension Lower {
                 continue
             }
             switch t {
-            case .existential(let ps):
-                var all = true
-                for p in ps where !c.conformsTo(n, p) {
-                    all = false
-                }
-                if all {
+            case .existential:
+                if c.erasable(me, t) {
                     out.append(n)
                 }
             case .named(let m):
@@ -618,6 +636,12 @@ extension Lower {
             case "show", "showNested":
                 terminate("return %\(try show(args[0], v, d.kind == "showNested"))")
             default:
+                if let symbol = c.openedWitness(d.sig.name, t) {
+                    let r = callRaw(need(symbol), [v.id], results)[0]
+                    terminate("return %\(r)")
+                    resume(next)
+                    continue
+                }
                 if d.kind == "method" {
                     outsideCall(n, d.sig)
                 } else if isActor(n) {
@@ -633,6 +657,8 @@ extension Lower {
                 } else if fieldNamed(i, d.sig.name) != nil || d.sig.name == "rawValue" {
                     let x = own(coerced(try property(v, n, d.sig.name, d.sig.ret), d.sig.ret))
                     terminate("return %\(x.id)")
+                } else if d.sig.name == "description" && extendableName(t) != nil {
+                    terminate("return %\(own(try member(held(v), d.sig.name, .string)).id)")
                 }
             }
             terminate("unreachable")

@@ -1,0 +1,13 @@
+d
+base e+e+e ee <e> -
+derived d <d>
+base d+d+d dd <d> n
+base n+n+n nn <n> -
+true
+base z+z+z zz <z> -
+shy shy y true
+base y+y+y yy <y> -
+base 2+2+2 22 <2> 1
+base 1+1+1 11 <1> 0
+base 0+0+0 00 <0> -
+done

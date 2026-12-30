@@ -35,7 +35,7 @@ struct ArraySlice<Element>: Sequence, CustomStringConvertible {
     var last: Element? {
         return isEmpty ? nil : __base[endIndex - 1]
     }
-    var indices: Range {
+    var indices: Range<Int> {
         return startIndex..<endIndex
     }
     func index(after i: Int) -> Int {
@@ -60,7 +60,7 @@ struct ArraySlice<Element>: Sequence, CustomStringConvertible {
             __base[position] = newValue
         }
     }
-    subscript(bounds: Range) -> ArraySlice<Element> {
+    subscript(bounds: Range<Int>) -> ArraySlice<Element> {
         return __tsSubSlice(self, bounds.lowerBound, bounds.upperBound)
     }
     func __items() -> [Element] {
@@ -354,17 +354,40 @@ func __Array_partition<T>(_ xs: inout [T], by second: (T) throws -> Bool) rethro
         lo += 1
     }
 }
+func __Array_reduce<T, R>(_ xs: [T], into initial: R, _ update: (inout R, T) throws -> Void) rethrows -> R {
+    var result = initial
+    for x in xs {
+        try update(&result, x)
+    }
+    return result
+}
+func __Dictionary_reduce<K: Hashable, V, R>(
+    _ d: [K: V], into initial: R, _ update: (inout R, (key: K, value: V)) throws -> Void
+) rethrows -> R {
+    var result = initial
+    for x in d {
+        try update(&result, x)
+    }
+    return result
+}
+func __String_reduce<R>(_ s: String, into initial: R, _ update: (inout R, Character) throws -> Void) rethrows -> R {
+    var result = initial
+    for c in s {
+        try update(&result, c)
+    }
+    return result
+}
 func __Array_get_startIndex<T>(_ xs: [T]) -> Int {
     return 0
 }
 func __Array_get_endIndex<T>(_ xs: [T]) -> Int {
     return xs.count
 }
-func __Array_get_indices<T>(_ xs: [T]) -> Range {
+func __Array_get_indices<T>(_ xs: [T]) -> Range<Int> {
     return 0..<xs.count
 }
 func __Array_get_capacity<T>(_ xs: [T]) -> Int {
-    return xs.count
+    return xs.__capacity
 }
 func __Array_get_lazy<T>(_ xs: [T]) -> [T] {
     return xs
@@ -389,9 +412,16 @@ func __Array_distance<T>(_ xs: [T], from a: Int, to b: Int) -> Int {
     return b - a
 }
 func __Array_reserveCapacity<T>(_ xs: inout [T], _ n: Int) {
+    xs.__reserve(n)
 }
 func __Array_removeAll<T>(_ xs: inout [T], keepingCapacity: Bool) {
-    xs.removeAll()
+    if keepingCapacity {
+        let n = xs.__capacity
+        xs.removeAll()
+        xs.__reserve(n)
+    } else {
+        xs.removeAll()
+    }
 }
 func __Array_reverse<T>(_ xs: inout [T]) {
     var i = 0

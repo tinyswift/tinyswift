@@ -92,6 +92,14 @@ pub(super) fn uses_generics(t: &TypeRef) -> bool {
 }
 
 impl Checker {
+    /// The type for the parameter `name` in the class `copy`, if that is a
+    /// copy of a generic one.
+    pub(super) fn copied_param(&self, copy: &str, name: &str) -> Option<Type> {
+        let c = self.copies.iter().find(|c| c.name == copy)?;
+        let (_, here) = c.params.iter().find(|(n, _)| n == name)?;
+        self.copy_params.get(here).copied()
+    }
+
     /// What the generic parameter `name` stands for here.
     pub(super) fn param(&self, name: &str) -> Option<Type> {
         self.type_params.get(name).or_else(|| self.copy_params.get(name)).copied()
@@ -269,7 +277,7 @@ impl Checker {
     }
 
     /// How `t` is written, with full names.
-    fn written(&self, t: Type, span: Span) -> TypeRef {
+    pub(super) fn written(&self, t: Type, span: Span) -> TypeRef {
         let go = |t: Type| Box::new(self.written(t, span));
         let kind = if let Some(e) = t.array_elem() {
             TypeRefKind::Array(go(e))
@@ -287,6 +295,8 @@ impl Checker {
         } else if let Some((p, mutable)) = t.pointer_info() {
             let name = if mutable { "UnsafeMutablePointer" } else { "UnsafePointer" };
             TypeRefKind::Generic(name.to_string(), vec![*go(p)])
+        } else if let Some(t) = t.inout_type() {
+            TypeRefKind::Generic(INOUT.to_string(), vec![*go(t)])
         } else {
             let args = match t {
                 Type::Struct(id) | Type::Class(id) | Type::Enum(id) => self.struct_info(id).type_args.clone(),

@@ -445,7 +445,10 @@ impl Checker {
                     let all = self.method_overloads.get(&key).cloned().unwrap_or_else(|| vec![sig]);
                     all.iter().any(|s| self.check_args(&mut trial.clone(), s).is_ok())
                 }
-                None => self.generic_methods.contains_key(&key),
+                None => self.generic_methods.get(&key).is_some_and(|(f, _)| {
+                    let closure = |a: &Arg| matches!(a.value.kind, ExprKind::Closure(_));
+                    !f.params.iter().zip(&trial).any(|(p, a)| closure(a) && p.ty.is_data())
+                }),
             };
             if !fits {
                 return Ok(None);

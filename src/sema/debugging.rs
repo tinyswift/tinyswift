@@ -8,8 +8,7 @@ const REFLECT: &str = "__tsReflect";
 
 /// The library's types with a `debugDescription`, besides those that conform
 /// to the protocol.
-const LIBRARY: [&str; 7] =
-    ["Set", "ArraySlice", "Range", "ClosedRange", "__DoubleRange", "__DoubleClosedRange", "Unicode.Scalar"];
+const LIBRARY: [&str; 5] = ["Set", "ArraySlice", "Range", "ClosedRange", "Unicode.Scalar"];
 
 impl Checker {
     /// Whether the built-in type `t` is `CustomDebugStringConvertible`.

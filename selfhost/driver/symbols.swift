@@ -219,7 +219,7 @@ struct SymbolFinder {
         for s in b.statics {
             out.append(named(s.name, .property, s.nameAt))
         }
-        for m in b.methods where m.nameAt >= 0 {
+        for m in b.methods where m.nameAt >= 0 && !m.name.hasPrefix("$") {
             out.append(function(m, .method))
         }
         for c in b.cases {

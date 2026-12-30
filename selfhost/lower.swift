@@ -837,6 +837,9 @@ final class Lower {
         if case .void = v.ty {
             return try coerce(asValue(v), want)
         }
+        if let how = c.pathConversion(v.ty, want) {
+            return try lower(.member(held(v), how), want)
+        }
         if !c.implicitNames.isEmpty, let inner = optionalInner(v.ty), !c.convertible(v.ty, want) {
             // Of something declared `T!`.
             check(isSome(v), "Unexpectedly found nil while unwrapping an Optional value")
@@ -846,6 +849,15 @@ final class Lower {
         case .optional(let inner):
             if case .null = v.ty {
                 return nilValue(inner)
+            }
+            if case .existential = inner, let have = optionalInner(v.ty), c.erasable(have, inner) {
+                // What an optional holds, as an `any P`.
+                let depth = f.env.count
+                let held = own(v)
+                let no = branch(isSome(held))
+                let yes = edge(own(wrap(try coerce(payload(held), inner))).id)
+                resume(no)
+                return Val(id: join([yes, edge(nilValue(inner).id)], depth, irType(want)), ty: want, owned: true)
             }
             if case .optional(let have) = v.ty, !same(have, inner), !c.convertible(v.ty, inner) {
                 // `Sub?` as `Super?`.
@@ -1419,7 +1431,8 @@ final class Lower {
 
     // ---- the program -----------------------------------------------------
 
-    func program(_ items: [Item]) throws -> String {
+    func program(_ declared: [Item]) throws -> String {
+        let items = adoptComparisons(declared)
         let sources = c.access.sources
         for item in items where sources.hasDependencies {
             switch item {

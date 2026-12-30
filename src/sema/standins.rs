@@ -18,6 +18,10 @@ use crate::modules::MARK;
 /// module's name.)
 pub(super) const STAND_IN: &str = "0s";
 
+pub(super) fn is_stand_in(name: &str) -> bool {
+    name.split_once(MARK).is_some_and(|(_, rest)| rest.starts_with(STAND_IN))
+}
+
 /// Types for generic parameters.
 type Chosen = Vec<(String, TypeRef)>;
 
@@ -41,10 +45,21 @@ struct Subject {
     noncopyable: bool,
 }
 
+#[derive(Default)]
+struct Inherited<'a> {
+    superclass: Option<&'a str>,
+    conforms: Vec<&'a str>,
+    members: Vec<&'a str>,
+}
+
 struct Maker<'a> {
     protocols: HashMap<&'a str, &'a ProtocolDecl>,
     /// The parameters of generic types.
     generics: HashMap<&'a str, &'a [GenericParam]>,
+    /// Classes that others can inherit from, by name, with their
+    /// superclass, the protocols they conform to and the names of their
+    /// members.
+    classes: HashMap<&'a str, Inherited<'a>>,
     items: Vec<Item>,
     /// Aliases for what associated types are said to be equal to: these may
     /// use all other stand-ins.
@@ -163,6 +178,7 @@ impl<'a> Maker<'a> {
     /// Whether a type can be made that conforms to `p`.
     fn known(&self, p: &str) -> bool {
         self.protocols.contains_key(p)
+            || self.classes.contains_key(p)
             || matches!(
                 p,
                 "Equatable"
@@ -178,6 +194,19 @@ impl<'a> Maker<'a> {
             )
     }
 
+    /// What a subclass of `class` has: the protocols it conforms to, and the
+    /// names of its members.
+    fn inherited(&self, class: &str) -> (Vec<&'a str>, Vec<&'a str>) {
+        let (mut conforms, mut members) = (Vec::new(), Vec::new());
+        let mut next = self.classes.get(class);
+        while let Some(c) = next {
+            conforms.extend(&c.conforms);
+            members.extend(&c.members);
+            next = c.superclass.and_then(|s| self.classes.get(s));
+        }
+        (conforms, members)
+    }
+
     fn unique(&mut self, shown: &str) -> String {
         self.count += 1;
         format!("{shown}{MARK}{STAND_IN}{}", self.count)
@@ -187,7 +216,12 @@ impl<'a> Maker<'a> {
     /// types for the other ones. `outer`: the stand-ins this is an
     /// associated type of, with their protocols.
     fn make(&mut self, s: &Subject, map: &[(String, TypeRef)], outer: &[(Vec<String>, TypeRef)]) -> Option<TypeRef> {
-        let all = self.closure(&s.protocols);
+        let mut all = self.closure(&s.protocols);
+        // `T: SomeClass`: a class that inherits from it.
+        let class = all.iter().find(|p| self.classes.contains_key(p.as_str())).cloned();
+        let (met, inherited) = class.as_ref().map(|c| self.inherited(c)).unwrap_or_default();
+        let met = self.closure(&met.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        all.retain(|p| !met.contains(p));
         let span = s.span;
         let has = |p: &str| all.iter().any(|q| q == p);
         let user = all.iter().any(|p| self.protocols.contains_key(p.as_str()));
@@ -206,7 +240,10 @@ impl<'a> Maker<'a> {
         if outer.len() > 4 || !all.iter().all(|p| self.known(p)) || s.noncopyable && !all.is_empty() {
             return None;
         }
-        let is_class = has("AnyObject");
+        if all.iter().filter(|p| self.classes.contains_key(p.as_str())).count() > 1 {
+            return None;
+        }
+        let is_class = has("AnyObject") || class.is_some();
         if is_class && (has("Equatable") || has("Hashable") || has("Comparable") || has("BitwiseCopyable")) {
             return None;
         }
@@ -288,7 +325,12 @@ impl<'a> Maker<'a> {
         }
         let mut types = map.to_vec();
         types.push((s.shown.clone(), me.clone()));
+        let says_same = requirements.iter().any(|r| matches!(r, AssocReq::Same(..)));
         for (a, protos) in assoc {
+            // (What is equal to it would have to be that class.)
+            if says_same && protos.iter().any(|p| self.classes.contains_key(p.as_str())) {
+                return None;
+            }
             if !protos.iter().all(|p| self.known(p) || constraints::number_for(std::slice::from_ref(p)).is_some()) {
                 return None;
             }
@@ -382,8 +424,9 @@ impl<'a> Maker<'a> {
             let iterator = self.make(&iterator, &[], &[])?;
             other(member(FuncKind::Normal, "makeIterator", Vec::new(), Some(iterator), span));
         }
+        methods.retain(|m| !inherited.contains(&m.name.as_str()));
         let mut conforms: Vec<(String, Span)> = Vec::new();
-        for p in s.protocols.iter().filter(|p| *p != "AnyObject") {
+        for p in s.protocols.iter().filter(|p| *p != "AnyObject" && Some(*p) != class.as_ref() && !met.contains(p)) {
             if !conforms.iter().any(|(q, _)| q == p) {
                 conforms.push((p.clone(), span));
             }
@@ -401,7 +444,7 @@ impl<'a> Maker<'a> {
             default: None,
             span,
         };
-        if is_class || s.noncopyable {
+        if (is_class || s.noncopyable) && class.is_none() {
             let value = parameter("$opaque", named("Int", span), span);
             methods.push(member(FuncKind::Init, "init", vec![value], None, span));
         }
@@ -409,13 +452,13 @@ impl<'a> Maker<'a> {
             is_class,
             noncopyable: s.noncopyable,
             is_actor: false,
-            superclass: None,
+            fields: if class.is_some() { Vec::new() } else { vec![field] },
+            superclass: class.map(|c| (c, span)),
             superclass_args: Vec::new(),
             conforms,
             name,
             name_span: span,
             generics: Vec::new(),
-            fields: vec![field],
             methods,
             statics: Vec::new(),
         }));
@@ -660,8 +703,37 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
             _ => None,
         };
     }
-    let mut maker =
-        Maker { protocols, generics, items: Vec::new(), equal: Vec::new(), count: 0, final_classes: Vec::new() };
+    let mut classes: HashMap<&str, Inherited> = HashMap::new();
+    for item in &program.items {
+        if let Item::Struct(s) = item
+            && s.is_class
+            && s.generics.is_empty()
+            && !program.final_classes.iter().any(|(n, _)| *n == s.name)
+        {
+            let c = classes.entry(&s.name).or_default();
+            c.superclass = s.superclass.as_ref().map(|s| s.0.as_str());
+            c.conforms = s.conforms.iter().map(|p| p.0.as_str()).collect();
+            c.members = s.methods.iter().map(|m| m.name.as_str()).collect();
+            c.members.extend(s.fields.iter().map(|f| f.name.as_str()));
+        }
+    }
+    for item in &program.items {
+        if let Item::Extension(e) = item
+            && let Some(c) = classes.get_mut(e.target.as_str())
+        {
+            c.conforms.extend(e.conforms.iter().map(|p| p.0.as_str()));
+            c.members.extend(e.methods.iter().map(|m| m.name.as_str()));
+        }
+    }
+    let mut maker = Maker {
+        protocols,
+        generics,
+        classes,
+        items: Vec::new(),
+        equal: Vec::new(),
+        count: 0,
+        final_classes: Vec::new(),
+    };
     let mut extensions: HashMap<&str, Vec<&ExtensionDecl>> = HashMap::new();
     for item in &program.items {
         if let Item::Extension(e) = item {

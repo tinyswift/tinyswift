@@ -269,7 +269,16 @@ extension Checker {
         if getterMethods, let call = try setComputedLocal(target, op, value) {
             return call
         }
+        if let call = try setKeyPath(target, op, value) {
+            return call
+        }
+        if let call = try setSuper(target, op, value) {
+            return call
+        }
         if functionSubscripts, let call = try setFunctionSubscript(target, op, value) {
+            return call
+        }
+        if erased.hasSetter, let call = try setOpened(target, op, value) {
             return call
         }
         if op == "=" || !hasOperator(op) {

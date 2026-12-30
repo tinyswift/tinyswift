@@ -27,7 +27,8 @@ extension Checker {
             return e
         }
         var trial = self
-        guard let t = try? trial.expr(value, nil) else {
+        // (Not `expr`, which makes a function of a method that is called here.)
+        guard let t = try? trial.exprType(value, nil) else {
             return e
         }
         var callable = false

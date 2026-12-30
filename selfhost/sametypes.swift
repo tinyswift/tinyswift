@@ -187,7 +187,7 @@ extension Checker {
 
     mutating func checkFunction(_ f: FuncDecl, _ outer: [GenericParam]) throws {
         let all = outer + f.generics
-        let says = all.contains { !$0.assocReqs.isEmpty } || f.requires.count > 1
+        let says = all.contains { !$0.assocReqs.isEmpty || $0.constraints.count > 1 } || f.requires.count > 1
         if f.nameAt == noPlace || !says {
             return
         }
@@ -320,6 +320,17 @@ extension Checker {
         func isFree(_ t: TypeRef) -> Bool {
             return !writtenText(t).contains("<") && !typeNames(t).contains { roots.contains(memberPath($0).0) }
         }
+        // No class inherits from two that are not related.
+        for (path, _) in facts.conforms {
+            let classes = (known[canonicalPath(equal, path)] ?? []).filter {
+                constraints.userClasses[$0] != nil && structs[$0] != nil
+            }
+            for i in 0..<classes.count {
+                for b in classes[..<i] where !conformsTo(classes[i], b) && !conformsTo(b, classes[i]) {
+                    throw both(path, ": \(classes[i])", ": \(b)")
+                }
+            }
+        }
         for i in 0..<concrete.count {
             let c = concrete[i]
             let text = writtenText(c.type)
@@ -338,7 +349,7 @@ extension Checker {
                 }
             }
             for p in known[c.representative] ?? [] {
-                if let d = protocols[p], d.nameAt != noPlace, !conforms(found, p) {
+                if constraints.userClasses[p] != nil || (protocols[p]?.nameAt ?? noPlace) != noPlace, !conforms(found, p) {
                     throw both(c.path, "== \(text)", ": \(p)")
                 }
             }

@@ -8,7 +8,7 @@ use crate::ast::{Arg, CallTarget, Callee, Expr, ExprKind, Item, Program};
 use crate::diag::{Diagnostic, Result};
 
 /// Slices, and the members of built-in types that `library_members` finds.
-const MEMBERS: &str = include_str!("members.swift");
+const MEMBERS: &str = concat!(include_str!("members.swift"), "\n", include_str!("numbers.swift"));
 /// Raw values, literals and option sets.
 const LITERALS: &str = include_str!("literals.swift");
 
@@ -520,6 +520,12 @@ func __tsStrSliceIndex(_ s: String, _ lo: __StringIndex, _ hi: __StringIndex) ->
 func __tsStrSliceThrough(_ s: String, _ lo: __StringIndex, _ hi: __StringIndex) -> String {
     return __tsStrSliceIndex(s, lo, __tsStrIndexAfter(s, after: hi))
 }
+func __tsStrInRange(_ s: String, _ r: Range<__StringIndex>) -> String {
+    return __tsStrSliceIndex(s, r.lowerBound, r.upperBound)
+}
+func __tsStrInClosedRange(_ s: String, _ r: ClosedRange<__StringIndex>) -> String {
+    return __tsStrSliceThrough(s, r.lowerBound, r.upperBound)
+}
 func __tsStrPrefixUpTo(_ s: String, upTo i: __StringIndex) -> String {
     return __tsStrSliceIndex(s, __StringIndex(_offset: 0), i)
 }
@@ -646,13 +652,25 @@ func __tsLastWhere<T>(_ xs: [T], _ test: (T) throws -> Bool) rethrows -> T? {
     return nil
 }
 func zip<S: Sequence, T: Sequence>(_ first: S, _ second: T) -> [(S.Element, T.Element)] {
-    let a = __tsCollect(first)
+    // (`first` may not end.)
     let b = __tsCollect(second)
     var out: [(S.Element, T.Element)] = []
-    var i = 0
-    while i < a.count && i < b.count {
-        out.append((a[i], b[i]))
-        i += 1
+    if b.isEmpty {
+        return out
+    }
+    for a in first {
+        out.append((a, b[out.count]))
+        if out.count == b.count {
+            break
+        }
+    }
+    return out
+}
+// `zip(first, 1...)`
+func __tsZipFrom<S: Sequence>(_ first: S, _ second: PartialRangeFrom<Int>) -> [(S.Element, Int)] {
+    var out: [(S.Element, Int)] = []
+    for a in first {
+        out.append((a, second.lowerBound + out.count))
     }
     return out
 }
@@ -716,6 +734,43 @@ final class __UnownedBox<T: AnyObject> {
     unowned let value: T
     init(_ value: T) { self.value = value }
 }
+// Key paths: see `sema/key_paths.rs`.
+struct KeyPath<Root, Value> {
+    let __get: (Root) -> Value
+    func __read(_ root: Root) -> Value {
+        return __get(root)
+    }
+}
+struct WritableKeyPath<Root, Value> {
+    let __get: (Root) -> Value
+    let __set: (inout Root, Value) -> Void
+    func __read(_ root: Root) -> Value {
+        return __get(root)
+    }
+    func __write(_ root: inout Root, _ value: Value) {
+        __set(&root, value)
+    }
+    var __asKeyPath: KeyPath<Root, Value> {
+        return KeyPath<Root, Value>(__get: __get)
+    }
+}
+struct ReferenceWritableKeyPath<Root, Value> {
+    let __get: (Root) -> Value
+    let __set: (Root, Value) -> Void
+    func __read(_ root: Root) -> Value {
+        return __get(root)
+    }
+    func __write(_ root: Root, _ value: Value) {
+        __set(root, value)
+    }
+    var __asKeyPath: KeyPath<Root, Value> {
+        return KeyPath<Root, Value>(__get: __get)
+    }
+    var __asWritableKeyPath: WritableKeyPath<Root, Value> {
+        let set = __set
+        return WritableKeyPath<Root, Value>(__get: __get, __set: { (root: inout Root, value: Value) in set(root, value) })
+    }
+}
 // A success or a failure (Swift requires `Failure: Error`).
 enum Result<Success, Failure> {
     case success(Success)
@@ -756,7 +811,26 @@ enum Result<Success, Failure> {
             return .failure(error)
         }
     }
+
+    func flatMapError<NewFailure>(_ transform: (Failure) -> Result<Success, NewFailure>) -> Result<Success, NewFailure> {
+        switch self {
+        case .success(let value):
+            return .success(value)
+        case .failure(let error):
+            return transform(error)
+        }
+    }
+
+    init(catching body: () throws -> Success) where Failure == any Error {
+        do {
+            self = .success(try body())
+        } catch {
+            self = .failure(error)
+        }
+    }
 }
+extension Result: Equatable where Success: Equatable, Failure: Equatable {}
+extension Result: Hashable where Success: Hashable, Failure: Hashable {}
 
 // A read-only view of an array's elements (`xs.span`), which may not
 // outlive the code that made it: elements `__start..<__start + __count` of
@@ -786,7 +860,7 @@ struct Span<Element> {
     var isEmpty: Bool {
         return __count == 0
     }
-    var indices: Range {
+    var indices: Range<Int> {
         return 0..<__count
     }
     subscript(position: Int) -> Element {
@@ -798,11 +872,11 @@ struct Span<Element> {
     subscript(unchecked position: Int) -> Element {
         return self[position]
     }
-    func extracting(_ bounds: Range) -> Span<Element> {
+    func extracting(_ bounds: Range<Int>) -> Span<Element> {
         __tsCheckRange(bounds.lowerBound, bounds.upperBound, __count)
         return Span<Element>(__items: __items, __start: __start + bounds.lowerBound, __count: bounds.count)
     }
-    func extracting(_ bounds: ClosedRange) -> Span<Element> {
+    func extracting(_ bounds: ClosedRange<Int>) -> Span<Element> {
         return extracting(bounds.lowerBound..<bounds.upperBound + 1)
     }
     func extracting(first maxLength: Int) -> Span<Element> {
@@ -848,7 +922,7 @@ struct MutableSpan<Element>: ~Copyable {
     var isEmpty: Bool {
         return __count == 0
     }
-    var indices: Range {
+    var indices: Range<Int> {
         return 0..<__count
     }
     subscript(position: Int) -> Element {
@@ -878,11 +952,11 @@ struct MutableSpan<Element>: ~Copyable {
             __tsSetShared(__items, __start + i, repeatedValue)
         }
     }
-    mutating func extracting(_ bounds: Range) -> MutableSpan<Element> {
+    mutating func extracting(_ bounds: Range<Int>) -> MutableSpan<Element> {
         __tsCheckRange(bounds.lowerBound, bounds.upperBound, __count)
         return MutableSpan<Element>(__items: __items, __start: __start + bounds.lowerBound, __count: bounds.count)
     }
-    mutating func extracting(_ bounds: ClosedRange) -> MutableSpan<Element> {
+    mutating func extracting(_ bounds: ClosedRange<Int>) -> MutableSpan<Element> {
         return extracting(bounds.lowerBound..<bounds.upperBound + 1)
     }
     mutating func extracting(first maxLength: Int) -> MutableSpan<Element> {
@@ -934,7 +1008,7 @@ struct RawSpan {
     var isEmpty: Bool {
         return __count == 0
     }
-    var byteOffsets: Range {
+    var byteOffsets: Range<Int> {
         return 0..<__count
     }
     func __load<T>(_ offset: Int, _ size: Int, _ alignment: Int) -> T {
@@ -952,11 +1026,11 @@ struct RawSpan {
         p.deallocate()
         return value
     }
-    func extracting(_ bounds: Range) -> RawSpan {
+    func extracting(_ bounds: Range<Int>) -> RawSpan {
         __tsCheckByteRange(bounds.lowerBound, bounds.upperBound, __count)
         return RawSpan(__items: __items, __width: __width, __start: __start + bounds.lowerBound, __count: bounds.count)
     }
-    func extracting(_ bounds: ClosedRange) -> RawSpan {
+    func extracting(_ bounds: ClosedRange<Int>) -> RawSpan {
         return extracting(bounds.lowerBound..<bounds.upperBound + 1)
     }
     func extracting(first maxLength: Int) -> RawSpan {
@@ -1007,7 +1081,7 @@ struct MutableRawSpan: ~Copyable {
     var isEmpty: Bool {
         return __count == 0
     }
-    var byteOffsets: Range {
+    var byteOffsets: Range<Int> {
         return 0..<__count
     }
     var bytes: RawSpan {
@@ -1033,11 +1107,11 @@ struct MutableRawSpan: ~Copyable {
         }
         p.deallocate()
     }
-    mutating func extracting(_ bounds: Range) -> MutableRawSpan {
+    mutating func extracting(_ bounds: Range<Int>) -> MutableRawSpan {
         __tsCheckByteRange(bounds.lowerBound, bounds.upperBound, __count)
         return MutableRawSpan(__items: __items, __width: __width, __start: __start + bounds.lowerBound, __count: bounds.count)
     }
-    mutating func extracting(_ bounds: ClosedRange) -> MutableRawSpan {
+    mutating func extracting(_ bounds: ClosedRange<Int>) -> MutableRawSpan {
         return extracting(bounds.lowerBound..<bounds.upperBound + 1)
     }
     mutating func extracting(first maxLength: Int) -> MutableRawSpan {
@@ -1329,10 +1403,10 @@ func __tsRandomInt(_ lower: Int, _ upper: Int, _ closed: Bool) -> Int {
     }
     return lower &+ Int(truncatingIfNeeded: __tsRandomBelow(span))
 }
-func __tsRandomIntIn(_ range: Range) -> Int {
+func __tsRandomIntIn(_ range: Range<Int>) -> Int {
     return __tsRandomInt(range.lowerBound, range.upperBound, false)
 }
-func __tsRandomIntIn(_ range: ClosedRange) -> Int {
+func __tsRandomIntIn(_ range: ClosedRange<Int>) -> Int {
     return __tsRandomInt(range.lowerBound, range.upperBound, true)
 }
 func __tsRandomDouble(_ lower: Double, _ upper: Double, _ closed: Bool) -> Double {
@@ -1363,48 +1437,100 @@ func __tsShuffle<T>(_ xs: inout [T]) {
         i -= 1
     }
 }
-func __tsBetween(_ x: Int, _ low: Int, _ high: Int) -> Int {
-    return x < low ? low : x > high ? high : x
+// What `x` holds, which is written back to it as if it had changed.
+func __tsTouched<T>(_ x: inout T) -> T {
+    return x
+}
+func __tsBetween<T: Comparable>(_ x: T, _ low: T, _ high: T) -> T {
+    return x < low ? low : high < x ? high : x
 }
 protocol RangeExpression {
-    func __range() -> Range
+    func __range() -> Range<Int>
 }
-struct Range: Sequence, Equatable, CustomStringConvertible, RangeExpression {
-    let lowerBound: Int
-    let upperBound: Int
-    var count: Int {
-        return upperBound - lowerBound
+struct Range<Bound: Comparable>: Equatable, CustomStringConvertible {
+    let lowerBound: Bound
+    let upperBound: Bound
+    init(uncheckedBounds bounds: (lower: Bound, upper: Bound)) {
+        lowerBound = bounds.lower
+        upperBound = bounds.upper
     }
     var isEmpty: Bool {
         return lowerBound == upperBound
     }
-    func contains(_ value: Int) -> Bool {
-        return value >= lowerBound && value < upperBound
+    func contains(_ element: Bound) -> Bool {
+        return lowerBound <= element && element < upperBound
     }
-    func __range() -> Range {
-        return self
-    }
-    func overlaps(_ other: Range) -> Bool {
+    func overlaps(_ other: Range<Bound>) -> Bool {
         return !isEmpty && !other.isEmpty && lowerBound < other.upperBound && other.lowerBound < upperBound
     }
-    func overlaps(_ other: ClosedRange) -> Bool {
+    func overlaps(_ other: ClosedRange<Bound>) -> Bool {
         return !isEmpty && lowerBound <= other.upperBound && other.lowerBound < upperBound
     }
-    func clamped(to limits: Range) -> Range {
+    func clamped(to limits: Range<Bound>) -> Range<Bound> {
         let lower = __tsBetween(lowerBound, limits.lowerBound, limits.upperBound)
-        return __tsRange(lower, __tsBetween(upperBound, limits.lowerBound, limits.upperBound))
+        return Range(uncheckedBounds: (lower, __tsBetween(upperBound, limits.lowerBound, limits.upperBound)))
     }
-    var first: Int? {
+    static func == (a: Range<Bound>, b: Range<Bound>) -> Bool {
+        return a.lowerBound == b.lowerBound && a.upperBound == b.upperBound
+    }
+    var description: String {
+        return "\(lowerBound)..<\(upperBound)"
+    }
+}
+extension Range: Hashable where Bound: Hashable {
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(lowerBound)
+        hasher.combine(upperBound)
+    }
+}
+extension Range: Sequence where Bound: __Integer {
+    init(_ other: ClosedRange<Bound>) {
+        self.init(uncheckedBounds: (other.lowerBound, other.upperBound + 1))
+    }
+    func makeIterator() -> __RangeIterator<Bound> {
+        return __RangeIterator(_next: lowerBound, _last: lowerBound == upperBound ? lowerBound : upperBound - 1, _done: lowerBound == upperBound)
+    }
+    var count: Int {
+        return Int(upperBound) - Int(lowerBound)
+    }
+    var first: Bound? {
         return isEmpty ? nil : lowerBound
     }
-    var last: Int? {
+    var last: Bound? {
         return isEmpty ? nil : upperBound - 1
     }
-    func min() -> Int? {
+    func min() -> Bound? {
         return first
     }
-    func max() -> Int? {
+    func max() -> Bound? {
         return last
+    }
+    func prefix(_ n: Int) -> Range<Bound> {
+        precondition(n >= 0, "Can't take a prefix of negative length from a collection")
+        return __tsRange(lowerBound, n < count ? lowerBound + Bound(n) : upperBound)
+    }
+    func suffix(_ n: Int) -> Range<Bound> {
+        precondition(n >= 0, "Can't take a suffix of negative length from a collection")
+        return __tsRange(n < count ? upperBound - Bound(n) : lowerBound, upperBound)
+    }
+    func dropFirst(_ n: Int = 1) -> Range<Bound> {
+        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
+        return __tsRange(n < count ? lowerBound + Bound(n) : upperBound, upperBound)
+    }
+    func dropLast(_ n: Int = 1) -> Range<Bound> {
+        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
+        return __tsRange(lowerBound, n < count ? upperBound - Bound(n) : lowerBound)
+    }
+}
+extension Range: RangeExpression where Bound == Int {
+    func __range() -> Range<Int> {
+        return self
+    }
+    var indices: Range<Int> {
+        return __range()
+    }
+    func randomElement() -> Int? {
+        return isEmpty ? nil : __tsRandomInt(lowerBound, upperBound, false)
     }
     var startIndex: Int {
         return lowerBound
@@ -1412,115 +1538,157 @@ struct Range: Sequence, Equatable, CustomStringConvertible, RangeExpression {
     var endIndex: Int {
         return upperBound
     }
-    var indices: Range {
-        return __tsRange(lowerBound, upperBound)
+}
+// One-sided ranges as values: `1...`, `..<1` and `...1`.
+struct PartialRangeFrom<Bound: Comparable> {
+    let lowerBound: Bound
+    init(_ lowerBound: Bound) {
+        precondition(lowerBound == lowerBound, "Range cannot have an unordered lower bound.")
+        self.lowerBound = lowerBound
     }
-    func prefix(_ n: Int) -> Range {
-        precondition(n >= 0, "Can't take a prefix of negative length from a collection")
-        return __tsRange(lowerBound, lowerBound + __tsAtMost(n, count))
-    }
-    func suffix(_ n: Int) -> Range {
-        precondition(n >= 0, "Can't take a suffix of negative length from a collection")
-        return __tsRange(endIndex - __tsAtMost(n, count), endIndex)
-    }
-    func dropFirst(_ n: Int = 1) -> Range {
-        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
-        return __tsRange(lowerBound + __tsAtMost(n, count), endIndex)
-    }
-    func dropLast(_ n: Int = 1) -> Range {
-        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
-        return __tsRange(lowerBound, endIndex - __tsAtMost(n, count))
-    }
-    func randomElement() -> Int? {
-        return isEmpty ? nil : __tsRandomInt(lowerBound, upperBound, false)
-    }
-    func makeIterator() -> __RangeIterator {
-        return __RangeIterator(_next: lowerBound, _last: upperBound - 1, _done: lowerBound == upperBound)
-    }
-    static func == (a: Range, b: Range) -> Bool {
-        return a.lowerBound == b.lowerBound && a.upperBound == b.upperBound
-    }
-    var description: String {
-        return "\(lowerBound)..<\(upperBound)"
+    func contains(_ element: Bound) -> Bool {
+        return lowerBound <= element
     }
 }
-struct ClosedRange: Sequence, Equatable, CustomStringConvertible, RangeExpression {
-    let lowerBound: Int
-    let upperBound: Int
-    var count: Int {
-        return upperBound - lowerBound + 1
+extension PartialRangeFrom: Sequence where Bound == Int {
+    func makeIterator() -> __IntsFrom {
+        return __IntsFrom(next: lowerBound)
+    }
+    func prefix(_ n: Int) -> [Int] {
+        precondition(n >= 0, "Can't take a prefix of negative length from a sequence")
+        return __tsCollect(__tsRange(lowerBound, lowerBound + n))
+    }
+    func first(where predicate: (Int) throws -> Bool) rethrows -> Int? {
+        var i = lowerBound
+        while !(try predicate(i)) {
+            i += 1
+        }
+        return i
+    }
+}
+struct __IntsFrom: IteratorProtocol {
+    var __next: Int
+    init(next: Int) {
+        __next = next
+    }
+    mutating func next() -> Int? {
+        let n = __next
+        __next += 1
+        return n
+    }
+}
+struct PartialRangeUpTo<Bound: Comparable> {
+    let upperBound: Bound
+    init(_ upperBound: Bound) {
+        precondition(upperBound == upperBound, "Range cannot have an unordered upper bound.")
+        self.upperBound = upperBound
+    }
+    func contains(_ element: Bound) -> Bool {
+        return element < upperBound
+    }
+}
+struct PartialRangeThrough<Bound: Comparable> {
+    let upperBound: Bound
+    init(_ upperBound: Bound) {
+        precondition(upperBound == upperBound, "Range cannot have an unordered upper bound.")
+        self.upperBound = upperBound
+    }
+    func contains(_ element: Bound) -> Bool {
+        return element <= upperBound
+    }
+}
+struct ClosedRange<Bound: Comparable>: Equatable, CustomStringConvertible {
+    let lowerBound: Bound
+    let upperBound: Bound
+    init(uncheckedBounds bounds: (lower: Bound, upper: Bound)) {
+        lowerBound = bounds.lower
+        upperBound = bounds.upper
     }
     var isEmpty: Bool {
         return false
     }
-    func contains(_ value: Int) -> Bool {
-        return value >= lowerBound && value <= upperBound
+    func contains(_ element: Bound) -> Bool {
+        return lowerBound <= element && element <= upperBound
     }
-    func __range() -> Range {
-        return __tsRange(lowerBound, upperBound + 1)
-    }
-    func overlaps(_ other: ClosedRange) -> Bool {
+    func overlaps(_ other: ClosedRange<Bound>) -> Bool {
         return lowerBound <= other.upperBound && other.lowerBound <= upperBound
     }
-    func overlaps(_ other: Range) -> Bool {
+    func overlaps(_ other: Range<Bound>) -> Bool {
         return !other.isEmpty && lowerBound < other.upperBound && other.lowerBound <= upperBound
     }
-    func clamped(to limits: ClosedRange) -> ClosedRange {
+    func clamped(to limits: ClosedRange<Bound>) -> ClosedRange<Bound> {
         let lower = __tsBetween(lowerBound, limits.lowerBound, limits.upperBound)
-        return lower...__tsBetween(upperBound, limits.lowerBound, limits.upperBound)
+        return ClosedRange(uncheckedBounds: (lower, __tsBetween(upperBound, limits.lowerBound, limits.upperBound)))
     }
-    var first: Int? {
-        return isEmpty ? nil : lowerBound
-    }
-    var last: Int? {
-        return isEmpty ? nil : upperBound
-    }
-    func min() -> Int? {
-        return first
-    }
-    func max() -> Int? {
-        return last
-    }
-    var __end: Int {
-        return upperBound + 1
-    }
-    var indices: Range {
-        return __tsRange(lowerBound, upperBound + 1)
-    }
-    func prefix(_ n: Int) -> Range {
-        precondition(n >= 0, "Can't take a prefix of negative length from a collection")
-        return __tsRange(lowerBound, lowerBound + __tsAtMost(n, count))
-    }
-    func suffix(_ n: Int) -> Range {
-        precondition(n >= 0, "Can't take a suffix of negative length from a collection")
-        return __tsRange(__end - __tsAtMost(n, count), __end)
-    }
-    func dropFirst(_ n: Int = 1) -> Range {
-        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
-        return __tsRange(lowerBound + __tsAtMost(n, count), __end)
-    }
-    func dropLast(_ n: Int = 1) -> Range {
-        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
-        return __tsRange(lowerBound, __end - __tsAtMost(n, count))
-    }
-    func randomElement() -> Int? {
-        return __tsRandomInt(lowerBound, upperBound, true)
-    }
-    func makeIterator() -> __RangeIterator {
-        return __RangeIterator(_next: lowerBound, _last: upperBound, _done: false)
-    }
-    static func == (a: ClosedRange, b: ClosedRange) -> Bool {
+    static func == (a: ClosedRange<Bound>, b: ClosedRange<Bound>) -> Bool {
         return a.lowerBound == b.lowerBound && a.upperBound == b.upperBound
     }
     var description: String {
         return "\(lowerBound)...\(upperBound)"
     }
 }
-struct __RangeIterator: IteratorProtocol {
-    var _next: Int
-    let _last: Int
+extension ClosedRange: Hashable where Bound: Hashable {
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(lowerBound)
+        hasher.combine(upperBound)
+    }
+}
+extension ClosedRange: Sequence where Bound: __Integer {
+    init(_ other: Range<Bound>) {
+        precondition(!other.isEmpty, "Cannot form ClosedRange from an empty Range")
+        self.init(uncheckedBounds: (other.lowerBound, other.upperBound - 1))
+    }
+    func makeIterator() -> __RangeIterator<Bound> {
+        return __RangeIterator(_next: lowerBound, _last: upperBound, _done: false)
+    }
+    var count: Int {
+        return Int(upperBound) - Int(lowerBound) + 1
+    }
+    var first: Bound? {
+        return lowerBound
+    }
+    var last: Bound? {
+        return upperBound
+    }
+    func min() -> Bound? {
+        return first
+    }
+    func max() -> Bound? {
+        return last
+    }
+    func prefix(_ n: Int) -> Range<Bound> {
+        precondition(n >= 0, "Can't take a prefix of negative length from a collection")
+        return __tsRange(lowerBound, n < count ? lowerBound + Bound(n) : upperBound + 1)
+    }
+    func suffix(_ n: Int) -> Range<Bound> {
+        precondition(n >= 0, "Can't take a suffix of negative length from a collection")
+        return __tsRange(n < count ? upperBound + 1 - Bound(n) : lowerBound, upperBound + 1)
+    }
+    func dropFirst(_ n: Int = 1) -> Range<Bound> {
+        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
+        return __tsRange(n < count ? lowerBound + Bound(n) : upperBound + 1, upperBound + 1)
+    }
+    func dropLast(_ n: Int = 1) -> Range<Bound> {
+        precondition(n >= 0, "Can't drop a negative number of elements from a collection")
+        return __tsRange(lowerBound, n < count ? upperBound + 1 - Bound(n) : lowerBound)
+    }
+}
+extension ClosedRange: RangeExpression where Bound == Int {
+    func __range() -> Range<Int> {
+        return __tsRange(lowerBound, upperBound + 1)
+    }
+    var indices: Range<Int> {
+        return __range()
+    }
+    func randomElement() -> Int? {
+        return __tsRandomInt(lowerBound, upperBound, true)
+    }
+}
+struct __RangeIterator<Bound: __Integer>: IteratorProtocol {
+    var _next: Bound
+    let _last: Bound
     var _done: Bool
-    mutating func next() -> Int? {
+    mutating func next() -> Bound? {
         if _done {
             return nil
         }
@@ -1533,57 +1701,13 @@ struct __RangeIterator: IteratorProtocol {
         return v
     }
 }
-func __tsRange(_ lo: Int, _ hi: Int) -> Range {
+func __tsRange<Bound: Comparable>(_ lo: Bound, _ hi: Bound) -> Range<Bound> {
     precondition(lo <= hi, "Range requires lowerBound <= upperBound")
-    return Range(lowerBound: lo, upperBound: hi)
+    return Range(uncheckedBounds: (lo, hi))
 }
-func __tsClosedRange(_ lo: Int, _ hi: Int) -> ClosedRange {
+func __tsClosedRange<Bound: Comparable>(_ lo: Bound, _ hi: Bound) -> ClosedRange<Bound> {
     precondition(lo <= hi, "Range requires lowerBound <= upperBound")
-    return ClosedRange(lowerBound: lo, upperBound: hi)
-}
-struct __DoubleRange: CustomStringConvertible {
-    let lowerBound: Double
-    let upperBound: Double
-    var isEmpty: Bool {
-        return lowerBound == upperBound
-    }
-    func contains(_ x: Double) -> Bool {
-        return lowerBound <= x && x < upperBound
-    }
-    func clamped(to limits: __DoubleRange) -> __DoubleRange {
-        let lo = lowerBound < limits.lowerBound ? limits.lowerBound : (lowerBound > limits.upperBound ? limits.upperBound : lowerBound)
-        let hi = upperBound > limits.upperBound ? limits.upperBound : (upperBound < limits.lowerBound ? limits.lowerBound : upperBound)
-        return __DoubleRange(lowerBound: lo, upperBound: hi)
-    }
-    var description: String {
-        return "\(lowerBound)..<\(upperBound)"
-    }
-}
-struct __DoubleClosedRange: CustomStringConvertible {
-    let lowerBound: Double
-    let upperBound: Double
-    var isEmpty: Bool {
-        return false
-    }
-    func contains(_ x: Double) -> Bool {
-        return lowerBound <= x && x <= upperBound
-    }
-    func clamped(to limits: __DoubleClosedRange) -> __DoubleClosedRange {
-        let lo = lowerBound < limits.lowerBound ? limits.lowerBound : (lowerBound > limits.upperBound ? limits.upperBound : lowerBound)
-        let hi = upperBound > limits.upperBound ? limits.upperBound : (upperBound < limits.lowerBound ? limits.lowerBound : upperBound)
-        return __DoubleClosedRange(lowerBound: lo, upperBound: hi)
-    }
-    var description: String {
-        return "\(lowerBound)...\(upperBound)"
-    }
-}
-func __tsRangeDouble(_ lo: Double, _ hi: Double) -> __DoubleRange {
-    precondition(lo <= hi, "Range requires lowerBound <= upperBound")
-    return __DoubleRange(lowerBound: lo, upperBound: hi)
-}
-func __tsClosedRangeDouble(_ lo: Double, _ hi: Double) -> __DoubleClosedRange {
-    precondition(lo <= hi, "Range requires lowerBound <= upperBound")
-    return __DoubleClosedRange(lowerBound: lo, upperBound: hi)
+    return ClosedRange(uncheckedBounds: (lo, hi))
 }
 struct StrideTo: Sequence {
     let _start: Int
@@ -2840,23 +2964,6 @@ fn declared_names(items: &[Item]) -> std::collections::HashSet<String> {
     items.iter().filter_map(name).collect()
 }
 
-/// Whether the program declares a conformance to `Codable`, `Encodable`
-/// or `Decodable`.
-fn uses_codable(program: &Program) -> bool {
-    let codable = |c: &[(String, crate::diag::Span)]| {
-        c.iter().any(|(p, _)| matches!(p.as_str(), "Codable" | "Encodable" | "Decodable"))
-    };
-    program.items.iter().any(|i| match i {
-        Item::Struct(s) => codable(&s.conforms) || s.superclass.as_ref().is_some_and(|(p, _)| p == "Codable"),
-        Item::Enum(e) => {
-            codable(&e.conforms)
-                || matches!(&e.raw_type, Some(t) if matches!(&t.kind, crate::ast::TypeRefKind::Name(n) if n == "Codable"))
-        }
-        Item::Extension(x) => codable(&x.conforms),
-        _ => false,
-    })
-}
-
 /// Where the library's source positions start, past any program's, so
 /// that its declarations can be told apart (see [`is_library`]).
 const LIBRARY_BASE: usize = usize::MAX / 2;
@@ -2911,7 +3018,7 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     let mut sources = vec![PRELUDE, MEMBERS, LITERALS];
     if foundation {
         sources.extend([FOUNDATION, FORMAT, JSON, FOUNDATION_JSON]);
-    } else if uses_codable(program) {
+    } else if program.codable {
         sources.push(JSON);
     }
     if volatile {
@@ -2984,7 +3091,7 @@ pub(super) fn inline_array(n: impl std::fmt::Display) -> String {
     var endIndex: Int {{
         return {n}
     }}
-    var indices: Range {{
+    var indices: Range<Int> {{
         return 0..<{n}
     }}
     var span: Span<Element> {{

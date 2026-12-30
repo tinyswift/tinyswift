@@ -88,6 +88,11 @@ func lastPart(_ name: String) -> String {
     return splitLastDot(name)?[1] ?? name
 }
 
+// Before the name of a property: a call of the superclass's getter or setter
+// (`Checker.superCall`).
+let superGetter = "$get super."
+let superSetter = "$set super."
+
 extension Checker {
     // What the generic parameter `name` stands for here.
     func param(_ name: String) -> Ty? {
@@ -265,6 +270,28 @@ extension Checker {
         facts.missing.append(NeededCopy(template: template, args: types.map { written($0) }, name: name))
     }
 
+    // `super.x = value` or `super.x += value` as a call of the setter, if `x`
+    // has one.
+    func setSuper(_ target: Expr, _ op: String, _ value: Expr) throws -> Expr? {
+        guard case .member(let base, let field) = target.kind, case .name("super") = base.kind, !isVariable("super"),
+            selfType != nil
+        else {
+            return nil
+        }
+        let p = try superclassOfSelf()
+        if getterNamed(p, field) == nil {
+            return nil
+        }
+        if !structs[p]!.setters.contains(where: { $0.name == field }) {
+            throw CheckError(message: "cannot assign to property: '\(field)' is a get-only property", at: target.nameAt)
+        }
+        var new = value
+        if op != "=" {
+            new = Expr.binary(String(op.dropLast()), target, value).placed(target.at, target.at, end: value.end)
+        }
+        return Expr.call(.method(base, superSetter + field), [unlabeled(new)]).placed(target.at, target.nameAt, end: value.end)
+    }
+
     // How `t` is written, with full names.
     func written(_ t: Ty) -> TypeRef {
         switch t {
@@ -280,6 +307,8 @@ extension Checker {
             return TypeRef(kind: .function(ps.map { written($0) }, written(r), effects))
         case .existential(let ps):
             return ps.isEmpty ? .name("Any") : TypeRef(kind: .existential(ps))
+        case .inoutOf(let x):
+            return TypeRef(kind: .generic(inoutName, [written(x)]))
         case .pointer(.void, _):
             return .name(display(t))
         case .pointer(let x, let mutable):

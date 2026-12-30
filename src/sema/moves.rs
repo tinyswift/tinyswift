@@ -1118,12 +1118,16 @@ impl Mover<'_> {
                 }
                 // A closure borrows its arguments.
                 for ((name, ..), &t) in c.params.iter().zip(&c.param_types) {
-                    if inner.is_nc(t) {
-                        let v = VarState { storage: Storage::Borrowed, noncopyable: true, loop_depth: 0 };
+                    let inout = t.inout_type();
+                    if inner.is_nc(inout.unwrap_or(t)) {
+                        let storage = if inout.is_some() { Storage::InOut } else { Storage::Borrowed };
+                        let v = VarState { storage, noncopyable: true, loop_depth: 0 };
                         inner.vars.insert(name.clone(), v);
                     }
                 }
-                inner.block(&mut c.body)?;
+                if inner.block(&mut c.body)? {
+                    inner.check_inouts()?;
+                }
                 return Ok(());
             }
             // Like Swift, wrapping a noncopyable variable in an optional

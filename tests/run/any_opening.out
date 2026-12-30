@@ -1,0 +1,13 @@
+3 2 3 ints! ints
+4 #1 1
+failed -4
+false 14 s0 4 s0
+true 12 s1 2 s1
+false 13 s2 3 s2
+2 0 4 4
+s2 0
+3 2
+top 2
+50000
+square 8 *square2
+circle 7 *circle5

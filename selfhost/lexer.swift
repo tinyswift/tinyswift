@@ -122,7 +122,7 @@ enum Syntax {
     // The other punctuation, longest first.
     static let puncts: [String] = [
         "...", "..<", "->", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "??", "||", "&", "?", ".", "(",
-        ")", "{", "}", "[", "]", ",", ":", ";", "=", "+", "-", "*", "/", "%", "<", ">", "!",
+        ")", "{", "}", "[", "]", ",", ":", ";", "=", "+", "-", "*", "/", "%", "<", ">", "!", "\\",
     ]
 }
 
@@ -514,7 +514,7 @@ struct Lexer {
         }
         // `$0`, `@escaping` and `#expect`.
         let next = peek(1)
-        if (c == "$" && isDigit(next)) || (c == "@" && (isAlpha(next) || next == "_")) || (c == "#" && isAlpha(next)) {
+        if (c == "$" && (isDigit(next) || isAlpha(next) || next == "_")) || (c == "@" && (isAlpha(next) || next == "_")) || (c == "#" && isAlpha(next)) {
             pos += 1
             while isAlpha(peek(0)) || isDigit(peek(0)) || peek(0) == "_" {
                 pos += 1

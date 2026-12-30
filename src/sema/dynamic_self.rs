@@ -151,13 +151,23 @@ impl Checker {
     }
 
     /// Checks that all subclasses have the initializer `sig` of a class,
-    /// which `Self(...)` calls.
-    pub(super) fn check_dynamic_init(&self, sig: &FuncSig, at: Span) -> Result<()> {
+    /// which `Self(...)` calls, or `T(...)` where `T: SomeClass`.
+    pub(super) fn check_dynamic_init(&self, id: StructId, sig: &FuncSig, at: Span) -> Result<()> {
         if stdlib::is_library(sig.decl) || self.required_inits.contains(&(sig.decl.start, sig.labels.clone())) {
             return Ok(());
         }
-        let message =
-            "constructing an object of class type 'Self' with a metatype value must use a 'required' initializer";
+        // (What a protocol asks for, all have.)
+        let of_protocol = |d: &ProtocolDecl| d.funcs.iter().any(|f| f.name_span == sig.decl);
+        let mut name = "Self";
+        if standins::is_stand_in(&self.struct_info(id).name) {
+            if self.protocols.values().any(of_protocol) {
+                return Ok(());
+            }
+            name = self.struct_info(id).name.split(crate::modules::MARK).next().unwrap();
+        }
+        let message = format!(
+            "constructing an object of class type '{name}' with a metatype value must use a 'required' initializer"
+        );
         Err(Diagnostic::error(at, message))
     }
 

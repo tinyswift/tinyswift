@@ -92,6 +92,9 @@ impl Checker {
         {
             return Ok(Some(raw));
         }
+        if let Some(t) = self.copied_param(&self.struct_info(id).name, member) {
+            return Ok(Some(t));
+        }
         let key = (id, member.to_string());
         if let Some(t) = self.assoc_bindings.get(&key) {
             return Ok(Some(*t));

@@ -207,13 +207,21 @@ extension Checker {
     }
 
     // Checks that all subclasses have the initializer `sig` of a class,
-    // which `Self(...)` calls.
-    func checkDynamicInit(_ sig: Sig) throws {
+    // which `Self(...)` calls, or `T(...)` where `T: SomeClass`.
+    func checkDynamicInit(_ name: String, _ sig: Sig) throws {
         if requiredInits[requiredKey(sig.decl, sig.labels)] == nil {
+            var shown = "Self"
+            if isStandIn(name) {
+                // (What a protocol asks for, all have.)
+                for (_, d) in protocols where d.funcs.contains(where: { $0.nameAt == sig.decl }) {
+                    return
+                }
+                shown = splitMark(name)?.0 ?? name
+            }
             throw CheckError(
                 message:
-                "constructing an object of class type 'Self' with a metatype value must use a 'required' initializer", at: access.nameAt,
-                end: access.nameAt + 4)
+                "constructing an object of class type '\(shown)' with a metatype value must use a 'required' initializer", at: access.nameAt,
+                end: access.nameAt + shown.count)
         }
     }
 

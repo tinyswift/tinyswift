@@ -1,0 +1,866 @@
+// Property wrappers. `@Clamped(0...9) var x: Int = 3` is read as
+//
+//     var _x: Clamped<Int> = Clamped<Int>(wrappedValue: 3, 0...9)
+//     var x: Int { get { _x.wrappedValue } set { _x.wrappedValue = newValue } }
+//
+// and a property `$x` for `_x.projectedValue` if there is one. An initializer
+// that gives `x` its first value starts `_x` with it. As src/wrappers.rs.
+
+// `wrappedValue` or `projectedValue` of a wrapper.
+struct WrapperValue {
+    var found = false
+    // Its type as written; empty if it is not.
+    var type: [Token] = []
+    var settable = false
+    // Setting it does not change the wrapper.
+    var nonmutating = false
+    // Where its getter says that it throws or waits.
+    var effect = noPlace
+    var effectEnd = noPlace
+}
+
+// What may stand before the declaration of a type.
+let beforeType = [
+    "public", "package", "internal", "fileprivate", "private", "open", "final", "indirect", "nonisolated",
+]
+
+// A type marked `@propertyWrapper`.
+struct Wrapper {
+    var name = ""
+    var generics: [String] = []
+    var value = WrapperValue()
+    var projected = WrapperValue()
+    // The labels of its initializers, each with whether there is a default.
+    var inits: [[(String, Bool)]] = []
+}
+
+// How the variable of a wrapper starts: with the value given to the variable,
+// as the attribute or the wrapper says, or with the first value that an
+// initializer gives it.
+enum WrapperStart {
+    case value, own, later
+}
+
+// A variable that has a wrapper, as written.
+struct WrappedVar {
+    var name = ""
+    var nameAt = noPlace
+    var nameEnd = noPlace
+    // Where the attribute is.
+    var at = noPlace
+    var end = noPlace
+    var modifiers: [Token] = []
+    // `<Int>` and `(0...9)` after the attribute's name, without brackets.
+    var typeArgs: [Token]? = nil
+    var args: [Token] = []
+    var type: [Token] = []
+    var initial: [Token]? = nil
+}
+
+struct WrappedMember {
+    let name: String
+    let start: WrapperStart
+    // `Clamped<Int>(wrappedValue: $value, 0...9)`
+    let fromValue: [Token]
+}
+
+func wordText(_ tokens: [Token], _ i: Int) -> String {
+    if i < 0 || i >= tokens.count {
+        return ""
+    }
+    return identText(tokens[i])
+}
+
+func isPunctIn(_ tokens: [Token], _ i: Int, _ p: String) -> Bool {
+    return i >= 0 && i < tokens.count && isPunctToken(tokens[i], p)
+}
+
+// How much deeper `t` goes into brackets.
+func bracketStep(_ t: Token) -> Int {
+    guard case .punct(let p) = t.tok else {
+        return 0
+    }
+    switch p {
+    case "(", "[", "{":
+        return 1
+    case ")", "]", "}":
+        return -1
+    default:
+        return 0
+    }
+}
+
+// Where the bracket that is open at `from` closes.
+func closingBracket(_ tokens: [Token], _ from: Int) -> Int {
+    var depth = 0
+    for k in from..<tokens.count {
+        depth += bracketStep(tokens[k])
+        if depth == 0 {
+            return k
+        }
+    }
+    return tokens.count - 1
+}
+
+// Where the `<` at `from` closes.
+func closingAngle(_ tokens: [Token], _ from: Int) -> Int {
+    var depth = 0
+    for k in from..<tokens.count {
+        if isPunctToken(tokens[k], "<") {
+            depth += 1
+        } else if isPunctToken(tokens[k], ">") {
+            depth -= 1
+        } else if isPunctToken(tokens[k], ">>") {
+            depth -= 2
+        }
+        if depth <= 0 {
+            return k
+        }
+    }
+    return tokens.count - 1
+}
+
+// `text` as tokens that stand from `at` to `end`.
+func quotedTokens(_ text: String, _ at: Int, _ end: Int) -> [Token] {
+    let chars = Array(text)
+    var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false)
+    var out: [Token] = []
+    for t in (try? lexer.run()) ?? [] {
+        var tok = t.tok
+        switch t.tok {
+        case .eof:
+            continue
+        case .ident(let n):
+            // (Names with `$` are for the compiler and the properties here.)
+            if n.hasPrefix("ts__") {
+                tok = .ident("$" + n.dropFirst(4))
+            }
+        default:
+            break
+        }
+        // (The start of a text counts as after a new line.)
+        let first = out.isEmpty
+        out.append(
+            Token(
+                tok: tok, newlineBefore: !first && t.newlineBefore, spaceBefore: !first && t.spaceBefore, at: at, end: end))
+    }
+    return out
+}
+
+func tokenTexts(_ tokens: [Token]) -> [String] {
+    return tokens.map { t in
+        if case .punct(let p) = t.tok {
+            return p
+        }
+        return identText(t)
+    }
+}
+
+func nameToken(_ name: String, _ at: Int, _ end: Int, space: Bool) -> Token {
+    return Token(tok: .ident(name), newlineBefore: false, spaceBefore: space, at: at, end: end)
+}
+
+// `list` at its commas.
+func splitTokens(_ list: [Token]) -> [[Token]] {
+    var out: [[Token]] = []
+    var one: [Token] = []
+    var depth = 0
+    for t in list {
+        depth += bracketStep(t)
+        if depth == 0 && isPunctToken(t, ",") {
+            out.append(one)
+            one = []
+        } else {
+            one.append(t)
+        }
+    }
+    if !one.isEmpty {
+        out.append(one)
+    }
+    return out
+}
+
+// The labels of `list`, the parameters or arguments between two parentheses,
+// each with whether it has a default.
+func labelsOf(_ list: [Token]) -> [(String, Bool)] {
+    return splitTokens(list).map { p in
+        var label = ""
+        for k in 0..<min(3, p.count) where isPunctToken(p[k], ":") {
+            label = wordText(p, 0)
+        }
+        var given = false
+        var depth = 0
+        for t in p {
+            depth += bracketStep(t)
+            given = given || depth == 0 && isPunctToken(t, "=")
+        }
+        return (label, given)
+    }
+}
+
+// Takes the marks `@propertyWrapper` out of `files` and says what the types
+// that have them are like, by name.
+func findWrappers(_ files: inout [[Token]]) throws -> [String: Wrapper] {
+    var found: [String: Wrapper] = [:]
+    var marks: [(Int, Int, Int)] = []
+    for tokens in files {
+        for k in 1..<max(1, tokens.count) {
+            let n = identText(tokens[k])
+            if n.hasPrefix("$"), let c = n.dropFirst().first, !c.isNumber,
+                ["var", "let", "func", "struct", "enum"].contains(where: { isPunctIn(tokens, k - 1, $0) })
+                || wordText(tokens, k - 1) == "class"
+            {
+                throw ParseError(message: "cannot declare entity named '\(n)'", at: tokens[k].at, end: tokens[k].end)
+            }
+        }
+    }
+    for f in 0..<files.count where files[f].contains(where: { identText($0) == "@propertyWrapper" }) {
+        var kept: [Token] = []
+        var newline = false
+        for t in files[f] {
+            if identText(t) == "@propertyWrapper" {
+                marks.append((f, kept.count, t.at))
+                newline = newline || t.newlineBefore
+                continue
+            }
+            if newline {
+                kept.append(Token(tok: t.tok, newlineBefore: true, spaceBefore: t.spaceBefore, at: t.at, end: t.end))
+                newline = false
+            } else {
+                kept.append(t)
+            }
+        }
+        files[f] = kept
+    }
+    for (f, place, mark) in marks {
+        let tokens = files[f]
+        var i = place
+        // Other attributes, `public` and `final`.
+        while true {
+            let attribute = wordText(tokens, i).hasPrefix("@")
+            if attribute && isPunctIn(tokens, i + 1, "(") && !tokens[i + 1].spaceBefore {
+                i = closingBracket(tokens, i + 1)
+            } else if !attribute && !beforeType.contains(wordText(tokens, i)) {
+                break
+            }
+            i += 1
+        }
+        let inClass = wordText(tokens, i) == "class"
+        let name = wordText(tokens, i + 1)
+        if !(isPunctIn(tokens, i, "struct") || isPunctIn(tokens, i, "enum") || inClass) || name.isEmpty {
+            throw ParseError(
+                message: "'@propertyWrapper' attribute cannot be applied to this declaration", at: mark, end: mark + 16)
+        }
+        var wrapper = Wrapper()
+        wrapper.name = name
+        let at = tokens[i + 1].at
+        let end = tokens[i + 1].end
+        i += 2
+        if isPunctIn(tokens, i, "<") {
+            let last = closingAngle(tokens, i)
+            var k = i + 1
+            while k < last {
+                wrapper.generics.append(wordText(tokens, k))
+                while k < last && !isPunctToken(tokens[k], ",") {
+                    k += 1
+                }
+                k += 1
+            }
+            i = last
+        }
+        while i < tokens.count - 1 && !isPunctToken(tokens[i], "{") {
+            i += 1
+        }
+        let stored = wrapperMembers(tokens, i, inClass, &wrapper)
+        if wrapper.inits.isEmpty {
+            wrapper.inits.append(stored)
+        }
+        for other in files {
+            for k in 0..<other.count where wordText(other, k) == "extension" && wordText(other, k + 1) == name {
+                var open = k
+                while open < other.count - 1 && !isPunctToken(other[open], "{") {
+                    open += 1
+                }
+                _ = wrapperMembers(other, open, inClass, &wrapper)
+            }
+        }
+        if !wrapper.value.found {
+            throw ParseError(
+                message:
+                "property wrapper type '\(plain(name))' does not contain a non-static property named 'wrappedValue'", at: at, end: end)
+        }
+        if wrapper.value.type.isEmpty {
+            throw ParseError(
+                message: "'wrappedValue' of a property wrapper needs a type annotation here", at: at, end: end)
+        }
+        if wrapper.value.effect != noPlace {
+            throw ParseError(
+                message: "property wrapper's 'wrappedValue' property cannot define an 'async' or 'throws' getter",
+                at: wrapper.value.effect, end: wrapper.value.effectEnd)
+        }
+        if found[plain(name)] != nil {
+            throw ParseError(message: "two property wrappers of the same name are not supported yet", at: at, end: end)
+        }
+        found[plain(name)] = wrapper
+    }
+    return found
+}
+
+// Reads the members of `wrapper` in the braces that open at `open`; returns
+// the stored ones as parameters.
+func wrapperMembers(_ tokens: [Token], _ open: Int, _ inClass: Bool, _ wrapper: inout Wrapper) -> [(String, Bool)] {
+    let end = closingBracket(tokens, open)
+    var stored: [(String, Bool)] = []
+    var i = open + 1
+    var isStatic = false
+    while i < end {
+        if bracketStep(tokens[i]) > 0 {
+            i = closingBracket(tokens, i)
+        } else if wordText(tokens, i) == "static" {
+            isStatic = true
+            i += 1
+            continue
+        } else if (isPunctToken(tokens[i], "var") || isPunctToken(tokens[i], "let")) && !isStatic {
+            let isLet = isPunctToken(tokens[i], "let")
+            let name = wordText(tokens, i + 1)
+            var k = i + 2
+            var value = WrapperValue()
+            value.found = true
+            value.nonmutating = inClass
+            if isPunctIn(tokens, k, ":") {
+                k += 1
+                let from = k
+                while k < end && !isPunctToken(tokens[k], "=") && !isPunctToken(tokens[k], "{") && !isPunctToken(tokens[k], ";") {
+                    if k > from && tokens[k].newlineBefore && !isPunctToken(tokens[k - 1], "->") && !isPunctToken(tokens[k - 1], ",") {
+                        break
+                    }
+                    k = (bracketStep(tokens[k]) > 0 ? closingBracket(tokens, k) : k) + 1
+                }
+                value.type = Array(tokens[from..<k])
+            }
+            let given = isPunctIn(tokens, k, "=")
+            value.settable = !isLet
+            var computed = false
+            if isPunctIn(tokens, k, "{") {
+                let last = closingBracket(tokens, k)
+                let first = wordText(tokens, k + 1)
+                computed = first != "willSet" && first != "didSet"
+                if computed {
+                    value.settable = false
+                    if first == "get", ["async", "throws"].contains(where: { $0 == wordText(tokens, k + 2) || isPunctIn(tokens, k + 2, $0) }) {
+                        value.effect = tokens[k + 2].at
+                        value.effectEnd = tokens[k + 2].end
+                    }
+                    var j = k + 1
+                    while j < last {
+                        if wordText(tokens, j) == "set" && (isPunctIn(tokens, j + 1, "{") || isPunctIn(tokens, j + 1, "(")) {
+                            value.settable = true
+                            value.nonmutating = value.nonmutating || wordText(tokens, j - 1) == "nonmutating"
+                        }
+                        j = (isPunctToken(tokens[j], "{") ? closingBracket(tokens, j) : j) + 1
+                    }
+                }
+                k = last
+            }
+            if !computed && !(isLet && given) {
+                stored.append((name, given))
+            }
+            if name == "wrappedValue" {
+                wrapper.value = value
+            } else if name == "projectedValue" {
+                wrapper.projected = value
+            }
+            i = k
+            if !isPunctIn(tokens, k, "}") {
+                continue
+            }
+        } else if isPunctToken(tokens[i], "init") && !isPunctIn(tokens, i - 1, ".") {
+            var k = i + 1
+            while k < end && !isPunctToken(tokens[k], "(") {
+                k += 1
+            }
+            let last = closingBracket(tokens, k)
+            wrapper.inits.append(k + 1 <= last ? labelsOf(Array(tokens[(k + 1)..<last])) : [])
+            i = last
+        }
+        if wordText(tokens, i).isEmpty {
+            isStatic = false
+        }
+        i += 1
+    }
+    return stored
+}
+
+extension Wrapper {
+    // Whether an initializer takes arguments with these labels.
+    func accepts(_ labels: [String]) -> Bool {
+        for params in inits {
+            var k = 0
+            var fits = true
+            for (label, hasDefault) in params {
+                if k < labels.count && labels[k] == label {
+                    k += 1
+                } else if !hasDefault {
+                    fits = false
+                }
+            }
+            if fits && k == labels.count {
+                return true
+            }
+        }
+        return false
+    }
+
+    // What the generic names in the type of `wrappedValue` stand for in `ty`,
+    // which is written in the same way.
+    func bind(_ ty: [Token]) -> [String: [Token]] {
+        let pattern = value.type
+        var bound: [String: [Token]] = [:]
+        var at = 0
+        for k in 0..<pattern.count {
+            let name = identText(pattern[k])
+            if !generics.contains(name) {
+                at += 1
+                continue
+            }
+            let rest = Array(pattern[(k + 1)...])
+            var end = ty.count - rest.count
+            if rest.contains(where: { generics.contains(identText($0)) }) {
+                // Up to what comes next.
+                var next = ""
+                if case .punct(let p) = rest[0].tok {
+                    next = p
+                }
+                end = at
+                while end < ty.count && !(end > at && isPunctToken(ty[end], next)) {
+                    if isPunctToken(ty[end], "<") {
+                        end = closingAngle(ty, end) + 1
+                    } else {
+                        end = (bracketStep(ty[end]) > 0 ? closingBracket(ty, end) : end) + 1
+                    }
+                }
+            }
+            if end <= at {
+                return bound
+            }
+            if bound[name] == nil {
+                bound[name] = Array(ty[at..<end])
+            }
+            at = end
+        }
+        return bound
+    }
+
+    // `ty` with the type arguments `bound`; nil if one is not known.
+    func filled(_ ty: [Token], _ bound: [String: [Token]], _ own: [Token]) -> [Token]? {
+        var out: [Token] = []
+        for k in 0..<ty.count {
+            let n = identText(ty[k])
+            if isPunctIn(ty, k - 1, ".") || n.isEmpty {
+                out.append(ty[k])
+            } else if generics.contains(n) {
+                guard let t = bound[n] else {
+                    return nil
+                }
+                out += t
+            } else if n == "Self" || (n == name && !isPunctIn(ty, k + 1, "<")) {
+                out += own
+            } else {
+                out.append(ty[k])
+            }
+        }
+        return out
+    }
+
+    // What stands for the variable `v`, which is a member of a type if
+    // `member`, a struct's or an enum's if `inValue`.
+    func make(_ v: WrappedVar, _ member: Bool, _ inValue: Bool) throws -> ([Token], WrappedMember) {
+        func q(_ text: String) -> [Token] {
+            return quotedTokens(text, v.at, v.end)
+        }
+        var bound: [String: [Token]] = [:]
+        if let args = v.typeArgs {
+            let all = splitTokens(args)
+            for k in 0..<min(all.count, generics.count) {
+                bound[generics[k]] = all[k]
+            }
+        } else {
+            bound = bind(v.type)
+        }
+        // (Other types may be the same by another name.)
+        if generics.isEmpty, v.type.allSatisfy({ !identText($0).isEmpty || isPunctToken($0, "?") }),
+            tokenTexts(value.type) == tokenTexts(v.type) + ["?"] {
+            let shown = plain(tokenTexts(v.type).joined())
+            throw ParseError(
+                message: "property type '\(shown)' does not match 'wrappedValue' type '\(shown)?'", at: v.nameAt, end: v.nameEnd)
+        }
+        var own = [nameToken(name, v.at, v.end, space: true)]
+        let known = generics.allSatisfy { bound[$0] != nil }
+        if known && !generics.isEmpty {
+            for k in 0..<generics.count {
+                own += q(k == 0 ? "<" : ",")
+                own += bound[generics[k]]!
+            }
+            own += q(">")
+        }
+        var ty = v.type
+        if ty.isEmpty {
+            guard let t = filled(value.type, bound, own) else {
+                throw ParseError(
+                    message: "a variable with a property wrapper needs a type annotation here", at: v.nameAt, end: v.nameEnd)
+            }
+            ty = t
+        }
+        var fromValue = own + q("(wrappedValue: ts__value")
+        if !v.args.isEmpty {
+            fromValue += q(",") + v.args
+        }
+        fromValue += q(")")
+        var start = WrapperStart.later
+        var initial = v.initial
+        if initial != nil {
+            start = .value
+        } else if accepts(labelsOf(v.args).map { $0.0 }) {
+            start = .own
+        } else if v.type.count > 0 && isPunctToken(v.type[v.type.count - 1], "?") {
+            // An optional starts as `nil`.
+            initial = q("nil")
+            start = .value
+        } else if v.args.count > 0 {
+            throw ParseError(
+                message: "missing argument for parameter 'wrappedValue' in call", at: v.args[0].at, end: v.args[0].end)
+        }
+        var out: [Token] = []
+        func declare(_ n: String, _ at: Int, _ end: Int) {
+            var all = v.modifiers + q("var")
+            all.append(nameToken(n, at, end, space: true))
+            let t = all[0]
+            all[0] = Token(tok: t.tok, newlineBefore: true, spaceBefore: true, at: t.at, end: t.end)
+            out += all
+        }
+        declare("_" + v.name, v.at, v.end)
+        if known {
+            out += q(":") + own
+        }
+        switch start {
+        case .value:
+            out += q("=")
+            for t in fromValue {
+                if identText(t) == "$value" {
+                    out += initial!
+                } else {
+                    out.append(t)
+                }
+            }
+        case .own:
+            out += q("=") + own + q("(") + v.args + q(")")
+        case .later:
+            if !member {
+                throw ParseError(
+                    message: "a variable with a property wrapper needs an initial value here", at: v.nameAt, end: v.nameEnd)
+            }
+            if !known {
+                throw ParseError(
+                    message: "the type arguments of this property wrapper could not be inferred", at: v.at, end: v.end)
+            }
+        }
+        func accessors(_ what: String, _ of: WrapperValue) {
+            var set = ""
+            if of.settable {
+                set = "set { x.\(what) = newValue }"
+                if of.nonmutating && inValue {
+                    set = "nonmutating " + set
+                }
+            }
+            for t in q("{ get { return x.\(what) } \(set) }") {
+                if identText(t) == "x" {
+                    out.append(renamed(t, .ident("_" + v.name)))
+                } else {
+                    out.append(t)
+                }
+            }
+        }
+        declare(v.name, v.nameAt, v.nameEnd)
+        out += q(":") + ty
+        accessors("wrappedValue", value)
+        if projected.found {
+            guard let t = filled(projected.type, bound, own), !t.isEmpty else {
+                throw ParseError(
+                    message: "'projectedValue' of a property wrapper needs a type annotation here", at: v.at, end: v.end)
+            }
+            // (Its place is its own, for its access level.)
+            declare("$" + v.name, v.at + 1, v.end)
+            out += q(":") + t
+            accessors("projectedValue", projected)
+        }
+        return (out, WrappedMember(name: v.name, start: start, fromValue: fromValue))
+    }
+}
+
+extension Parser {
+    func atWrapper() -> Bool {
+        let n = identAt(0)
+        return n.hasPrefix("@") && operators.wrappers[String(n.dropFirst())] != nil
+    }
+
+    // `@Wrapper(...) var x: T = value`, at the attribute: puts what it stands
+    // for in its place.
+    mutating func wrapped(_ member: Bool, _ inValue: Bool) throws -> WrappedMember {
+        let from = pos
+        let wrapper = operators.wrappers[String(identAt(0).dropFirst())]!
+        var v = WrappedVar()
+        v.at = here()
+        v.end = token().end
+        _ = bump()
+        if isPunct("<") {
+            _ = bump()
+            let start = pos
+            _ = try typeRef()
+            while eat(",") {
+                _ = try typeRef()
+            }
+            v.typeArgs = Array(toks[start..<pos])
+            try closeAngle()
+        }
+        if isPunct("(") && !token().spaceBefore {
+            let end = closingBracket(toks, pos)
+            v.args = Array(toks[(pos + 1)..<end])
+            pos = end + 1
+        }
+        let modifiers = pos
+        while !isPunct("var") && !isPunct("let") {
+            if atWrapper() {
+                throw ParseError(message: "several property wrappers are not supported yet", at: here(), end: token().end)
+            }
+            let n = identAt(0)
+            if n == "lazy" || n == "weak" || n == "unowned" {
+                throw ParseError(message: "property wrapper cannot be applied to a '\(n)' property", at: v.at, end: v.end)
+            }
+            if n != "static" && n != "override" {
+                throw ParseError(message: "a property wrapper is only supported on a variable", at: v.at, end: v.end)
+            }
+            _ = bump()
+        }
+        v.modifiers = Array(toks[modifiers..<pos])
+        if eat("let") {
+            throw ParseError(message: "property wrapper can only be applied to a 'var'", at: v.at, end: v.end)
+        }
+        _ = bump()
+        v.nameEnd = token().end
+        v.name = try identName("variable name")
+        v.nameAt = nameAt
+        if eat(":") {
+            let start = pos
+            _ = try typeRef()
+            v.type = Array(toks[start..<pos])
+        }
+        if eat("=") {
+            let start = pos
+            let (used, spans, later) = (usedParams, unsafeSpans, after)
+            let value = try expr()
+            (usedParams, unsafeSpans, after) = (used, spans, later)
+            v.initial = Array(toks[start..<pos])
+            if v.type.isEmpty, let t = valueType(value) {
+                v.type = typeTokens(t, v.at, v.end)
+            }
+        }
+        if isPunct("{") && !token().newlineBefore {
+            let message = observed()
+            ? "a property wrapper on a variable with observers is not supported yet"
+            : "property wrapper cannot be applied to a computed property"
+            throw ParseError(message: message, at: v.at, end: v.end)
+        }
+        if isPunct(",") {
+            throw ParseError(message: "property wrapper can only apply to a single variable", at: v.at, end: v.end)
+        }
+        let (tokens, made) = try wrapper.make(v, member, inValue)
+        toks.replaceSubrange(from..<pos, with: tokens)
+        pos = from
+        wrappedAt.append((v.nameAt, v.at))
+        return made
+    }
+
+    // `t` as tokens, if it is a name or made of arrays of one.
+    func typeTokens(_ t: TypeRef, _ at: Int, _ end: Int) -> [Token] {
+        switch t.kind {
+        case .name(let n):
+            return [nameToken(n, at, end, space: true)]
+        case .array(let x):
+            let inner = typeTokens(x, at, end)
+            return inner.isEmpty ? [] : quotedTokens("[", at, end) + inner + quotedTokens("]", at, end)
+        default:
+            return []
+        }
+    }
+
+    // Makes the initializers in `body` start the wrappers of `wrapped` when
+    // they give the variables a value. A struct without one gets its
+    // memberwise initializer here: its parameters are the variables.
+    mutating func startWrapped(_ body: inout TypeBody, _ isStruct: Bool, _ wrapped: [WrappedMember]) throws {
+        var values: [Expr] = []
+        for w in wrapped {
+            let at = pos
+            toks.insert(contentsOf: w.fromValue, at: at)
+            values.append(try expr())
+            toks.removeSubrange(at..<(at + w.fromValue.count))
+            pos = at
+            for k in 0..<body.fields.count where body.fields[k].name == "_" + w.name {
+                body.fields[k].wrapped = true
+            }
+        }
+        var hasInit = false
+        for i in 0..<body.methods.count where body.methods[i].kind == "init" {
+            hasInit = true
+            let f = body.methods[i]
+            for k in 0..<wrapped.count {
+                var done = f.body.contains { isOwnInitCall($0) }
+                if case .later = wrapped[k].start {
+                } else {
+                    done = true
+                }
+                let hidden = f.params.contains { $0.name == wrapped[k].name }
+                body.methods[i].body = startWith(body.methods[i].body, wrapped[k].name, values[k], hidden, &done)
+            }
+        }
+        if !isStruct || hasInit {
+            return
+        }
+        var fields: [Field] = []
+        var own: [String] = []
+        for f in body.fields {
+            guard let w = wrapped.first(where: { "_" + $0.name == f.name }) else {
+                fields.append(retyped(f, f.name, f.type ?? valueType(f.defaultValue), f.defaultValue))
+                continue
+            }
+            var initial: Expr? = nil
+            switch w.start {
+            case .own:
+                own.append(w.name)
+                fields.append(f)
+                continue
+            case .value:
+                if let e = f.defaultValue, case .call(_, let args) = e.kind {
+                    initial = args[0].value
+                }
+            case .later:
+                break
+            }
+            let getter = body.methods.first(where: { $0.kind == "getter" && $0.name == w.name })
+            fields.append(retyped(f, w.name, getter?.ret, initial))
+        }
+        var made = memberwiseInit(fields, here())
+        for k in 0..<made.params.count {
+            if case .function = made.params[k].type.kind {
+                made.params[k].escaping = true
+            }
+            for n in own where made.params[k].name == "_" + n {
+                made.params[k].label = n
+            }
+        }
+        for k in 0..<wrapped.count where !own.contains(wrapped[k].name) {
+            var done = false
+            made.body = startWith(made.body, wrapped[k].name, values[k], true, &done)
+        }
+        body.methods.append(made)
+    }
+
+    func retyped(_ f: Field, _ name: String, _ type: TypeRef?, _ value: Expr?) -> Field {
+        return Field(
+            mutable: f.mutable, ownership: f.ownership, name: name, type: type, defaultValue: value, at: f.at, end: f.end,
+            nameAt: f.nameAt)
+    }
+
+    func isOwnInitCall(_ s: Stmt) -> Bool {
+        if case .expr(let e) = s.kind, case .call(.method(let x, "init"), _) = e.kind, case .selfRef = x.kind {
+            return true
+        }
+        return false
+    }
+}
+
+// `stmts` with the first `self.name = v` on each way through them as
+// `self._name = value`, where `v` stands for `$value`, and the others as
+// `self._name.wrappedValue = v`. `name` alone means something else if
+// `hidden`. `done`: whether there was one before.
+func startWith(_ stmts: [Stmt], _ name: String, _ value: Expr, _ hidden: Bool, _ done: inout Bool) -> [Stmt] {
+    var hidden = hidden
+    var out: [Stmt] = []
+    for s in stmts {
+        var kind = s.kind
+        switch s.kind {
+        case .varDecl(_, let n, _, _):
+            hidden = hidden || n == name
+        case .assign(let target, let op, let v):
+            var isIt = false
+            switch target.kind {
+            case .member(let x, let n):
+                isIt = n == name && isSelf(x)
+            case .name(let n):
+                isIt = n == name && !hidden
+            default:
+                break
+            }
+            if !isIt {
+                break
+            }
+            let own = Expr.selfRef.placed(target.at, end: target.end)
+            let kept = Expr(kind: .member(own, "_" + name), at: target.at, nameAt: target.at, end: target.end)
+            if done || op != "=" {
+                let whole = Expr(kind: .member(kept, "wrappedValue"), at: target.at, nameAt: target.at, end: target.end)
+                kind = .assign(whole, op, v)
+            } else if case .call(let callee, let args) = value.kind {
+                var all = args
+                all[0] = Arg(label: args[0].label, value: v)
+                let new = Expr(kind: .call(callee, all), at: value.at, nameAt: value.nameAt, end: value.end)
+                kind = .assign(kept, "=", new)
+                done = true
+            }
+        case .ifStmt(let conds, let then, let els):
+            var other = done
+            let first = startWith(then, name, value, hidden, &done)
+            var second = els
+            if let e = els {
+                second = startWith(e, name, value, hidden, &other)
+            }
+            kind = .ifStmt(conds, first, second)
+            done = done || other
+        case .switchStmt(let subject, let cases):
+            let before = done
+            var all: [SwitchCase] = []
+            for c in cases {
+                var one = before
+                let body = startWith(c.body, name, value, hidden, &one)
+                all.append(SwitchCase(patterns: c.patterns, guardExpr: c.guardExpr, body: body, at: c.at, end: c.end))
+                done = done || one
+            }
+            kind = .switchStmt(subject, all)
+        case .guardStmt(let conds, let els):
+            kind = .guardStmt(conds, startWith(els, name, value, hidden, &done))
+        case .block(let b):
+            kind = .block(startWith(b, name, value, hidden, &done))
+        case .whileStmt(let conds, let b):
+            kind = .whileStmt(conds, startWith(b, name, value, hidden, &done))
+        case .repeatWhile(let b, let cond):
+            kind = .repeatWhile(startWith(b, name, value, hidden, &done), cond)
+        case .forRange(let n, let lo, let hi, let inclusive, let b):
+            kind = .forRange(n, lo, hi, inclusive, startWith(b, name, value, hidden, &done))
+        case .forEach(let names, let tuple, let seq, let b):
+            kind = .forEach(names, tuple, seq, startWith(b, name, value, hidden, &done))
+        case .doCatch(let b, let catches):
+            let before = done
+            let first = startWith(b, name, value, hidden, &done)
+            var all: [CatchClause] = []
+            for c in catches {
+                var one = before
+                let body = startWith(c.body, name, value, hidden, &one)
+                all.append(CatchClause(type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: body, at: c.at))
+                done = done || one
+            }
+            kind = .doCatch(first, all)
+        default:
+            break
+        }
+        out.append(Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end, branches: s.branches))
+    }
+    return out
+}

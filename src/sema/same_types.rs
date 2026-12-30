@@ -163,7 +163,7 @@ impl Checker {
 
     fn check_function(&mut self, f: &FuncDecl, outer: &[GenericParam]) -> Result<()> {
         let all = || outer.iter().chain(&f.generics);
-        let says = all().any(|g| !g.assoc_reqs.is_empty()) || f.requires.len() > 1;
+        let says = all().any(|g| !g.assoc_reqs.is_empty() || g.constraints.len() > 1) || f.requires.len() > 1;
         if stdlib::is_library(f.name_span) || !says {
             return Ok(());
         }
@@ -329,6 +329,21 @@ impl Checker {
             names(t, &mut all);
             !has_generic(t) && !all.iter().any(|n| roots.contains(&root(n)))
         };
+        // No class inherits from two that are not related.
+        for (path, _) in &facts.conforms {
+            let known = protocols.get(&canon(&same, path)).into_iter().flatten();
+            let classes: Vec<(&String, Type)> = known
+                .filter(|p| self.user_classes.contains(*p))
+                .filter_map(|p| Some((p, self.nominal_type(*self.struct_ids.get(p)?))))
+                .collect();
+            for (i, (a, t)) in classes.iter().enumerate() {
+                if let Some((b, _)) =
+                    classes[..i].iter().find(|(b, u)| !self.conforms_to(*t, b) && !self.conforms_to(*u, a))
+                {
+                    return Err(both(path, format!(": {a}"), format!(": {b}")));
+                }
+            }
+        }
         for (i, (c, path, t)) in concrete.iter().enumerate() {
             let text = constraints::text(t);
             if self.is_endless(t, vec![c.clone()], &concrete, &same, roots) {
@@ -349,7 +364,8 @@ impl Checker {
                 }
             }
             for p in protocols.get(c).into_iter().flatten() {
-                let user = self.protocols.get(p).is_some_and(|d| !stdlib::is_library(d.name_span));
+                let user = self.protocols.get(p).is_some_and(|d| !stdlib::is_library(d.name_span))
+                    || self.user_classes.contains(p);
                 if user && !self.conforms_to(found, p) {
                     return Err(both(path, format!("== {text}"), format!(": {p}")));
                 }

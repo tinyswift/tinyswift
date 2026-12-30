@@ -76,9 +76,9 @@ fn in_library(p: &str) -> bool {
 
 /// Checks that what the parameters must conform to is there.
 fn constraints(cx: &Checker, generics: &[GenericParam]) -> Result<()> {
-    for (p, span) in generics.iter().flat_map(|g| &g.constraints) {
-        if !cx.is_constraint(p) && !cx.user_types.contains(p) && !in_library(p) && !stdlib::is_library(*span) {
-            return Err(Diagnostic::error(*span, format!("cannot find type '{p}' in scope")));
+    for (g, (p, span)) in generics.iter().flat_map(|g| g.constraints.iter().map(move |c| (g, c))) {
+        if !cx.is_constraint(p) && !in_library(p) && !stdlib::is_library(*span) {
+            return Err(Diagnostic::error(*span, cx.not_constraint(&g.name, p)));
         }
     }
     Ok(())

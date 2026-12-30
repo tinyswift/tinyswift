@@ -6,6 +6,7 @@ pub mod codegen_c;
 pub mod conditional;
 pub mod coro;
 pub mod diag;
+mod fallthrough;
 pub mod fmt;
 pub mod ir;
 pub mod json;
@@ -19,6 +20,7 @@ pub mod modules;
 #[cfg(feature = "cranelift")]
 pub mod native;
 pub mod noalloc;
+mod observers;
 pub mod operators;
 pub mod package;
 pub mod parallel;
@@ -32,6 +34,7 @@ pub mod token_rules;
 pub mod unicode;
 pub mod unsafety;
 pub mod wasm;
+mod wrappers;
 #[rustfmt::skip]
 mod entry;
 mod unicode_tables;

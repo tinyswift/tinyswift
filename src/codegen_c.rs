@@ -8,8 +8,8 @@ mod order;
 
 use crate::ast::*;
 use crate::sema::{
-    Checked, Description, FuncSig, Nested, OperatorSymbols, Witness, bound_before_arguments, is_mutating_array_op,
-    is_nil_lit,
+    Checked, Description, FuncSig, Nested, OperatorSymbols, Witness, bound_before_arguments, escaped_deinit,
+    is_mutating_array_op, is_nil_lit,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -203,7 +203,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.ensure_type(info.self_type(*id));
     }
     for (id, c) in concrete_composites() {
-        if let Composite::Pointer(..) = c {
+        if let Composite::Pointer(..) | Composite::InOut(_) = c {
             continue;
         }
         g.ensure_type(match c {
@@ -213,7 +213,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             Composite::Dict(..) => Type::Dict(id),
             Composite::Func(..) => Type::Func(id),
             Composite::Existential(_) => Type::Existential(id),
-            Composite::Pointer(..) => unreachable!(),
+            Composite::Pointer(..) | Composite::InOut(_) => unreachable!(),
         });
     }
     let late = std::mem::take(&mut g.late);
@@ -343,23 +343,21 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         let n = struct_c_name(StructId(i as u32));
         writeln!(g.out, "static void ts_destroy_{n}(ts_obj *o) {{").unwrap();
         writeln!(g.out, "    {n} v_self = ({n})o;").unwrap();
-        g.out.push_str(
-            "    o->rc = INT64_MIN / 2; /* retains and releases inside deinit do nothing */
-",
-        );
-        g.out.push_str(
-            "    ts_weak_clear((ts_cls *)o);
-",
-        );
-        // Each `deinit` runs, from the class up to its root superclass.
-        let mut c = Some(StructId(i as u32));
-        while let Some(cid) = c {
-            let deinit =
-                checked.funcs.values().find(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0 == cid));
-            if let Some(d) = deinit {
-                writeln!(g.out, "    {}(({})v_self);", func(&d.symbol), struct_c_name(cid)).unwrap();
+        g.out.push_str("    o->rc = INT64_MIN / 2; /* a dead object isn't counted */\n");
+        g.out.push_str("    ts_weak_clear((ts_cls *)o);\n");
+        // Each `deinit` runs, from the class up to its root superclass. What
+        // they retain they must release again.
+        let deinits = checked.deinits(StructId(i as u32));
+        if !deinits.is_empty() {
+            g.out.push_str("    o->rc = TS_ENDING;\n");
+            for d in deinits {
+                writeln!(g.out, "    {}(({})v_self);", func(&d.symbol), struct_c_name(d.owner.unwrap().0)).unwrap();
             }
-            c = checked.structs[cid.0 as usize].superclass;
+            // Those that they made: nobody can use one after this.
+            g.out.push_str("    ts_weak_clear((ts_cls *)o);\n");
+            let text = escaped_deinit(&info.name);
+            writeln!(g.out, "    if (TS_RC_LOAD(o) != TS_ENDING) ts_fatal({});", c_string(&text)).unwrap();
+            g.out.push_str("    o->rc = INT64_MIN / 2;\n");
         }
         for f in &info.fields {
             let acc = format!("v_self->{}", field(&f.name));
@@ -691,7 +689,7 @@ fn concrete_composites() -> Vec<(TyId, Composite)> {
                 Composite::Dict(..) => Type::Dict(*id),
                 Composite::Func(..) => Type::Func(*id),
                 Composite::Existential(_) => Type::Existential(*id),
-                Composite::Pointer(..) => Type::Pointer(*id),
+                Composite::Pointer(..) | Composite::InOut(_) => Type::Pointer(*id),
             };
             !t.mentions(Type::Unknown) && !t.mentions(Type::Nil)
         })
@@ -757,7 +755,10 @@ fn c_type(t: Type) -> String {
         Type::Dict(id) => format!("TM_{}", id.0),
         Type::Func(_) => "ts_fn".into(),
         Type::Existential(_) => "ts_any".into(),
-        Type::Pointer(id) => format!("TP_{}", id.0),
+        Type::Pointer(id) => match t.inout_type() {
+            Some(t) => format!("{} *", c_type(t)),
+            None => format!("TP_{}", id.0),
+        },
         Type::Nil | Type::Unknown | Type::Object => unreachable!("unchecked type reached the backend"),
     }
 }
@@ -927,6 +928,9 @@ fn c_string(s: &str) -> String {
 }
 
 fn c_double(v: f64) -> String {
+    if v.is_nan() {
+        return "__builtin_nan(\"\")".into();
+    }
     if v.is_infinite() {
         return if v > 0.0 { "(1.0/0.0)".into() } else { "(-1.0/0.0)".into() };
     }
@@ -1184,7 +1188,8 @@ impl<'a> Gen<'a> {
             let mut ps = vec!["void *env".to_string()];
             let mut args = Vec::new();
             for (i, t) in sig.params.iter().enumerate() {
-                ps.push(format!("{} a{i}", c_type(*t)));
+                let star = if sig.inouts[i] { "*" } else { "" };
+                ps.push(format!("{} {star}a{i}", c_type(*t)));
                 args.push(format!("a{i}"));
             }
             let ret = if sig.ret == Type::Void { "" } else { "return " };
@@ -2312,6 +2317,7 @@ impl<'a> Gen<'a> {
                 let b = self.expr(base);
                 match name.as_str() {
                     "count" => format!("ts_arr_count({b})"),
+                    "__capacity" => format!("ts_arr_capacity({b})"),
                     "isEmpty" => format!("(ts_arr_count({b}) == 0)"),
                     _ => {
                         let b = self.hoist(base.ty, b);
@@ -2453,14 +2459,21 @@ impl<'a> Gen<'a> {
                     return format!("({not}{})", opt_has(x.ty, &format!("({v})")));
                 }
                 let lv = self.expr(l);
-                if matches!(op, BinOp::Identical | BinOp::NotIdentical) && l.ty.optional_inner().is_some() {
+                let plain = |t: Type| matches!(t, Type::Class(_));
+                if matches!(op, BinOp::Identical | BinOp::NotIdentical) && !(plain(l.ty) && plain(r.ty)) {
                     // Optional references: nil is the null pointer.
                     let lt = self.hoist(l.ty, lv);
                     let rv = self.expr(r);
                     let rt = self.hoist(r.ty, rv);
                     let eq = if *op == BinOp::Identical { "==" } else { "!=" };
-                    let (lh, rh) = (opt_has(l.ty, &lt), opt_has(r.ty, &rt));
-                    return format!("(({lh} ? (void *){lt}.val : NULL) {eq} ({rh} ? (void *){rt}.val : NULL))");
+                    let object = |t: Type, v: &str| {
+                        let part = |t: Type| if matches!(t, Type::Existential(_)) { ".box" } else { "" };
+                        match t.optional_inner() {
+                            Some(i) => format!("({} ? (void *){v}.val{} : NULL)", opt_has(t, v), part(i)),
+                            None => format!("(void *){v}{}", part(t)),
+                        }
+                    };
+                    return format!("({} {eq} {})", object(l.ty, &lt), object(r.ty, &rt));
                 }
                 let lv = if contains_call(r) { self.hoist(l.ty, lv) } else { lv };
                 let rv = self.expr(r);
@@ -3357,6 +3370,7 @@ impl<'a> Gen<'a> {
                 }
                 "Array.removeAll" => self.line(&format!("ts_arr_clear(&{p});")),
                 "Array.sort" => self.line(&format!("ts_arr_sort(&{p}, &{td}, ts_cmp_{ta});")),
+                "Array.reserve" => self.line(&format!("ts_arr_reserve(&{p}, &{td}, {});", vals[0])),
                 "Array.swapAt" => self.line(&format!("ts_arr_swap(&{p}, &{td}, {}, {});", vals[0], vals[1])),
                 "Array.sortBy" => {
                     let f = self.hoist(args[0].value.ty, vals[0].clone());
@@ -4119,10 +4133,15 @@ impl<'a> Gen<'a> {
                 binary_c(BinOp::Eq, ty, ty, acc, &v)
             }
             PatternKind::Range { lo, hi, inclusive } => {
-                let l = self.expr(lo);
-                let h = self.expr(hi);
-                let op = if *inclusive { "<=" } else { "<" };
-                format!("({acc} >= {l} && {acc} {op} {h})")
+                let op = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                let mut tests = Vec::new();
+                for (b, op) in [(lo, BinOp::Ge), (hi, op)] {
+                    if !b.is_no_bound() {
+                        let v = self.expr(b);
+                        tests.push(binary_c(op, ty, ty, acc, &v));
+                    }
+                }
+                format!("({})", tests.join(" && "))
             }
             PatternKind::EnumCase { subpatterns, resolved: Some((id, idx)), .. } => {
                 let case = &self.checked.structs[id.0 as usize].cases[*idx];
@@ -4897,6 +4916,8 @@ static pthread_mutex_t ts_weak_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define TS_WEAK_UNLOCK() ((void)0)
 #endif
 
+/* The reference count of an object while its deinitializers run. */
+#define TS_ENDING (INT64_MAX / 2)
 static inline void *ts_retain(void *p) {
     ts_obj *o = p;
     if (o && TS_RC_LOAD(o) >= 0) TS_RC_ADD(o, 1);
@@ -5078,7 +5099,7 @@ static void *ts_weak_load(const ts_wbox *b) {
     if (!b) return NULL;
     TS_WEAK_LOCK();
     ts_obj *o = b->target;
-    if (o && TS_RC_LOAD(o) < 0) {
+    if (o && (TS_RC_LOAD(o) < 0 || TS_RC_LOAD(o) > TS_ENDING / 2)) {
         o = NULL;
     } else if (o && TS_RC_ADD(o, 1) <= 1) {
         TS_RC_ADD(o, -1);
@@ -5088,9 +5109,10 @@ static void *ts_weak_load(const ts_wbox *b) {
     return o;
 }
 #else
-/* The object, unless it is waiting to be destroyed. */
+/* The object, unless it is waiting to be destroyed, or being destroyed. */
 static inline void *ts_weak_get(const ts_wbox *b) {
-    return b && b->target && ((ts_obj *)b->target)->rc > 0 ? b->target : NULL;
+    ts_obj *o = b ? b->target : NULL;
+    return o && o->rc > 0 && o->rc < TS_ENDING / 2 ? o : NULL;
 }
 #endif
 
@@ -5536,6 +5558,7 @@ static ts_arr *ts_arr_new(const ts_arr_type *t, int64_t cap) {
 }
 
 static inline int64_t ts_arr_count(const ts_arr *a) { return a ? a->count : 0; }
+static inline int64_t ts_arr_capacity(const ts_arr *a) { return a ? a->cap : 0; }
 
 static inline void *ts_arr_at(const ts_arr *a, int64_t i) {
     if (i < 0 || i >= ts_arr_count(a)) ts_fatal("Index out of range");

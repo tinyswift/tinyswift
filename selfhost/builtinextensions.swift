@@ -538,7 +538,17 @@ extension Checker {
             let generic = (genericMethods[n] ?? []).filter { $0.decl.name == name && $0.decl.kind != "static" }
             let (all, given) = withMemberDefaults(declared, args, labels)
             let same = declared.filter { $0.labels == given && !isForwarded(n, $0) }
-            var fits = generic.contains(where: { paramLabels($0.decl) == given })
+            var fits = false
+            for g in generic where paramLabels(g.decl) == given {
+                // (A closure is for another one than `sorted(by: KeyPath<...>)`.)
+                var suits = true
+                for (k, a) in all.enumerated() {
+                    if case .closure = a.value.kind, k < g.decl.params.count, isData(g.decl.params[k].type) {
+                        suits = false
+                    }
+                }
+                fits = fits || suits
+            }
             if !same.isEmpty {
                 fits = try accepts(same, all)
             }

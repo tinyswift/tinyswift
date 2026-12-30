@@ -19,26 +19,6 @@
 // in the name of a declaration that not all of its module sees.
 let privateTag = "0f"
 
-func isNameCharacter(_ c: Character) -> Bool {
-    return c.isLetter || c.isNumber || c == "_"
-}
-
-// `text` without the modules in renamed declarations' names.
-func plain(_ text: String) -> String {
-    if !isMarked(text) {
-        return text
-    }
-    var out = ""
-    var skipping = false
-    for c in text {
-        skipping = c == renameMark || (skipping && isNameCharacter(c))
-        if !skipping {
-            out.append(c)
-        }
-    }
-    return out
-}
-
 // What is before the mark in a name, and after it.
 func splitMark(_ name: String) -> (String, String)? {
     if !isMarked(name) {
@@ -1284,7 +1264,7 @@ final class Resolver {
                 Field(
                     mutable: f.mutable, ownership: f.ownership, name: f.name, type: type,
                     defaultValue: try maybeExpr(f.defaultValue), at: f.at, end: f.end, nameAt: f.nameAt,
-                    observed: f.observed))
+                    observed: f.observed, wrapped: f.wrapped))
         }
         out.statics = []
         for s in b.statics {

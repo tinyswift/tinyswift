@@ -10,6 +10,8 @@
 // Protocols of Swift's number types. They can be used in constraints; only
 // the built-in number types conform to them.
 let numberProtocols = [
+    // `BinaryInteger` in the library, where a program may declare its own.
+    "__Integer",
     "AdditiveArithmetic", "Numeric", "SignedNumeric", "BinaryInteger", "FixedWidthInteger", "SignedInteger",
     "UnsignedInteger", "FloatingPoint", "BinaryFloatingPoint", "Strideable",
 ]
@@ -54,6 +56,7 @@ struct Unmet {
 // What constraints decide in a program.
 final class Constraints {
     var userTypes: [String] = []
+    var userClasses: [String: Bool] = [:]
     // The protocols each type is declared to conform to, and what its
     // arguments must meet for that, by "Type: Protocol".
     var declared: [String: [String]] = [:]
@@ -172,7 +175,15 @@ func isProtocol(_ item: Item, _ name: String) -> Bool {
 extension Checker {
     // Whether `p` can be used in a constraint.
     func isConstraint(_ p: String) -> Bool {
-        return isProtocolName(p) || (numberProtocols.contains(p) && !constraints.userTypes.contains(p))
+        return isProtocolName(p) || constraints.userClasses[p] != nil
+            || (numberProtocols.contains(p) && !constraints.userTypes.contains(p))
+    }
+
+    // Why `T: name` is wrong, if `name` is no constraint.
+    func notConstraint(_ parameter: String, _ name: String) -> String {
+        return isBuiltinTypeName(name) || constraints.userTypes.contains(name)
+        ? "type '\(parameter)' constrained to non-protocol, non-class type '\(name)'"
+        : "cannot find type '\(name)' in scope"
     }
 
     // Whether the number type `t` conforms to the number protocol `p`.
@@ -184,7 +195,7 @@ extension Checker {
         switch p {
         case "SignedNumeric":
             return info == nil || info!.1
-        case "BinaryInteger", "FixedWidthInteger":
+        case "__Integer", "BinaryInteger", "FixedWidthInteger":
             return info != nil
         case "SignedInteger":
             return info != nil && info!.1
@@ -475,7 +486,7 @@ extension Checker {
             }
             let note = "where '\(r.subject)' = '\(display(t))'"
             for p in r.protocols where !conforms(t, p) {
-                return ("requires that '\(display(t))' conform to '\(p)'", note)
+                return ("requires that '\(display(t))' conform to '\(p == "__Integer" ? "BinaryInteger" : p)'", note)
             }
             if let written = r.same {
                 let saved = resolveSelf
@@ -595,7 +606,7 @@ extension Checker {
                 constraints.unmet.append(
                     Unmet(
                         type: display(selfTypeOf(n)), kind: m.kind, name: m.name, labels: paramLabels(m),
-                        message: reason.0, owner: constraints.defaultOf[m.nameAt] ?? owner, note: reason.1))
+                        message: reason.0, owner: (m.nameAt == noPlace ? nil : constraints.defaultOf[m.nameAt]) ?? owner, note: reason.1))
                 continue
             }
             var i = 0

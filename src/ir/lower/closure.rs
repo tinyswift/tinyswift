@@ -149,7 +149,7 @@ fn lower_closure<'a>(cx: &'a Ctx<'a>, c: &'a Closure) -> Result<Function> {
     for t in &c.param_types {
         params.extend(cx.leaves_at(*t, Span::default())?);
     }
-    let rets = cx.leaves_at(c.ret_type, Span::default())?;
+    let rets = cx.closure_rets(c.ret_type, &c.param_types, Span::default())?;
     let mut b = FnBuilder::new(cx, c.symbol.clone(), params, rets);
     if c.throws {
         b.throws = Some(cx.leaves_at(c.ret_type, Span::default())?);
@@ -181,8 +181,16 @@ fn lower_closure<'a>(cx: &'a Ctx<'a>, c: &'a Closure) -> Result<Function> {
         let n = cx.count(*t);
         let vals: Vec<Value> = b.f.blocks[0].params[next..next + n].iter().map(|p| p.0).collect();
         next += n;
-        b.declare_ty(name, *t);
+        let Some(t) = t.inout_type() else {
+            b.declare_ty(name, *t);
+            b.write_var(name, vals);
+            continue;
+        };
+        // Handed over, and returned after the result.
+        let vals = b.hand_over(vals);
+        b.declare_ty(name, t);
         b.write_var(name, vals);
+        b.inouts.push(name.clone());
     }
     b.push_scope();
     b.stmts(&c.body.stmts)?;
@@ -194,6 +202,18 @@ fn lower_closure<'a>(cx: &'a Ctx<'a>, c: &'a Closure) -> Result<Function> {
         b.terminate(Terminator::Unreachable);
     }
     Ok(b.finish())
+}
+
+impl Ctx<'_> {
+    /// What a closure with these parameters returns: the result, then the
+    /// final value of each `inout` one.
+    fn closure_rets(&self, ret: Type, params: &[Type], span: Span) -> Result<Vec<Type>> {
+        let mut rets = self.leaves_at(ret, span)?;
+        for t in params.iter().filter_map(|t| t.inout_type()) {
+            rets.extend(self.leaves_at(t, span)?);
+        }
+        Ok(rets)
+    }
 }
 
 impl<'a> FnBuilder<'a> {
@@ -277,12 +297,17 @@ impl<'a> FnBuilder<'a> {
         let fv = self.expr(f)?;
         let mut call = CallArgs::default();
         self.user_args("", args, &mut call)?;
-        if !call.places.is_empty() {
-            return Err(unsupported(e.span, "'inout' parameters of function values"));
-        }
-        let rets = self.cx.leaves_at(e.ty, e.span)?;
+        let (params, _) = f.ty.func_parts().unwrap();
+        let rets = self.cx.closure_rets(e.ty, &params, e.span)?;
         let noted = self.begin_accesses();
-        let out = self.call_fn(&fv, call.vals, &rets);
+        let mut out = self.call_fn(&fv, call.vals, &rets);
+        let mut at = self.cx.count(e.ty);
+        for p in &call.places {
+            self.write_place(p, out[at..at + p.len()].to_vec());
+            at += p.len();
+            self.end_place(p);
+        }
+        out.truncate(self.cx.count(e.ty));
         self.end_accesses(noted);
         self.release(&call.temps);
         self.release(&fv);

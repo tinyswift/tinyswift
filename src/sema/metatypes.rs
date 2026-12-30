@@ -23,7 +23,7 @@ impl Checker {
     }
 
     /// Whether `e`, which is no variable, may be the name of a type.
-    fn may_name_type(&self, e: &Expr) -> bool {
+    pub(super) fn may_name_type(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Name(n) => {
                 self.lookup(n).is_none()
@@ -42,7 +42,7 @@ impl Checker {
     }
 
     /// The type that `e` names.
-    fn named_type(&self, e: &Expr) -> Option<TypeRef> {
+    pub(super) fn named_type(&self, e: &Expr) -> Option<TypeRef> {
         let kind = match &e.kind {
             ExprKind::ArrayLit(elems) => TypeRefKind::Array(Box::new(self.named_type(elems.first()?)?)),
             ExprKind::DictLit(pairs) => {
@@ -200,10 +200,7 @@ impl Checker {
             Type::Struct(id) | Type::Enum(id) | Type::Class(id) => match self.instance_args.get(&id) {
                 Some((n, args)) if n == METATYPE => format!("{}.Type", name(args[0])),
                 Some((n, args)) => format!("{}<{}>", crate::codegen_c::unqualified(n), list(args)),
-                None => match self.struct_info(id).name.as_str() {
-                    "Range" | "ClosedRange" => format!("{t}<Int>"),
-                    n => crate::codegen_c::unqualified(n).into_owned(),
-                },
+                None => crate::codegen_c::unqualified(&self.struct_info(id).name).into_owned(),
             },
             _ => t.to_string(),
         }

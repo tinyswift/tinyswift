@@ -149,7 +149,17 @@ func withoutSelf(_ path: String) -> String {
     return path.hasPrefix("Self.") ? String(path.dropFirst(5)) : path
 }
 
+// What subclasses of a class have: the protocols it conforms to, and the
+// names of its members.
+struct Inherited {
+    var superclass: String? = nil
+    var conforms: [String] = []
+    var members: [String] = []
+}
+
 struct StandInMaker {
+    // Classes that others can inherit from.
+    var classes: [String: Inherited] = [:]
     var protocols: [String: ProtocolDecl] = [:]
     // The parameters of generic types.
     var generics: [String: [GenericParam]] = [:]
@@ -180,14 +190,29 @@ struct StandInMaker {
             "Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol",
             "Sendable", "BitwiseCopyable", "Error", "AnyObject",
         ]
-        return protocols[p] != nil || builtin.contains(p)
+        return protocols[p] != nil || classes[p] != nil || builtin.contains(p)
+    }
+
+    func inherited(_ name: String?) -> Inherited {
+        var all = Inherited()
+        var next = name
+        while let n = next, let c = classes[n] {
+            all.conforms += c.conforms
+            all.members += c.members
+            next = c.superclass
+        }
+        return all
     }
 
     // A type for the parameter `s`; `nil` if none can be made. `map`: the
     // types for the other ones. `outer`: the stand-ins this is an
     // associated type of, with their protocols.
     mutating func make(_ s: Subject, _ map: Chosen, _ outer: [([String], TypeRef)]) -> TypeRef? {
-        let all = closure(s.protocols)
+        // `T: SomeClass`: a class that inherits from it.
+        let parent = s.protocols.first { classes[$0] != nil }
+        let inherited = inherited(parent)
+        let met = closure(inherited.conforms)
+        let all = closure(s.protocols).filter { !met.contains($0) }
         let at = s.at
         if let number = numberFor(all) {
             let user = all.contains { protocols[$0] != nil }
@@ -203,7 +228,10 @@ struct StandInMaker {
         if outer.count > 4 || !all.allSatisfy({ knows($0) }) || (s.noncopyable && !all.isEmpty) {
             return nil
         }
-        let isClass = all.contains("AnyObject")
+        if all.filter({ classes[$0] != nil }).count > 1 {
+            return nil
+        }
+        let isClass = all.contains("AnyObject") || parent != nil
         if isClass && ["Equatable", "Hashable", "Comparable", "BitwiseCopyable"].contains(where: { all.contains($0) }) {
             return nil
         }
@@ -219,7 +247,7 @@ struct StandInMaker {
             return nil
         }
         var conforms: [String] = []
-        for p in s.protocols where p != "AnyObject" && !conforms.contains(p) {
+        for p in s.protocols where p != "AnyObject" && p != parent && !met.contains(p) && !conforms.contains(p) {
             conforms.append(p)
         }
         if isClass {
@@ -227,15 +255,19 @@ struct StandInMaker {
         }
         var body = TypeBody()
         // A property without a value: nothing can make one.
-        body.fields = [
-            Field(mutable: false, ownership: "", name: "$opaque", type: .name("Int"), defaultValue: nil, at: at, nameAt: at)
-        ]
-        body.methods = methods
+        if parent == nil {
+            body.fields = [
+                Field(
+                    mutable: false, ownership: "", name: "$opaque", type: .name("Int"), defaultValue: nil, at: at,
+                    nameAt: at)
+            ]
+        }
+        body.methods = methods.filter { !inherited.members.contains($0.name) && (parent == nil || $0.kind != "init") }
         items.append(
                 .typeDecl(
                 TypeDecl(
-                    kind: isClass ? "class" : "struct", name: name, generics: [], superclass: nil, conforms: conforms,
-                    noncopyable: s.noncopyable, body: body, nameAt: at, conformsAt: conforms.map { _ in at })))
+                    kind: isClass ? "class" : "struct", name: name, generics: [], superclass: parent, conforms: conforms,
+                    noncopyable: s.noncopyable, body: body, nameAt: at, superclassAt: at, superclassEnd: at, conformsAt: conforms.map { _ in at })))
         return me
     }
 
@@ -330,8 +362,18 @@ struct StandInMaker {
                 add(to, more)
             }
         }
+        let saysSame = requirements.contains { r in
+            if case .same = r {
+                return true
+            }
+            return false
+        }
         for member in names {
             let protos = wanted[member]!
+            // (What is equal to it would have to be that class.)
+            if saysSame && protos.contains(where: { classes[$0] != nil }) {
+                return false
+            }
             if !protos.allSatisfy({ knows($0) || numberProtocols.contains($0) }) {
                 return false
             }
@@ -738,6 +780,17 @@ func addStandIns(_ file: inout File) -> StandInUses? {
             extensions[e.name, default: []].append(e)
         default:
             break
+        }
+    }
+    for item in file.items {
+        if case .typeDecl(let d) = item, d.kind != "struct" && d.generics.isEmpty && !file.finalClasses.contains(d.name) {
+            var c = Inherited(superclass: d.superclass, conforms: d.conforms)
+            c.members = d.body.methods.map { $0.name } + d.body.fields.map { $0.name }
+            for e in extensions[d.name] ?? [] {
+                c.conforms += e.conforms
+                c.members += e.body.methods.map { $0.name }
+            }
+            maker.classes[d.name] = c
         }
     }
     for item in file.items {

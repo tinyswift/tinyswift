@@ -31,8 +31,8 @@ the toolchain.
 
 ### Non-goals (for now)
 
-* Objective-C interop, `@objc`, dynamic `Any` casting, key paths, result
-  builders, macros, reflection (`Mirror`).
+* Objective-C interop, `@objc`, dynamic `Any` casting, result builders,
+  macros, reflection (`Mirror`).
 * Source compatibility with Apple frameworks (Foundation, SwiftUI).
 * Full ABI compatibility with `swiftc`-compiled libraries.
 
@@ -109,7 +109,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   classes, enums and generic types, with `g[x, y] = v`, `g[i] += 1` and
   `p[0].x = 1`. They can be `static` or generic, and have default
   arguments. `try` may also appear in any condition of an `if` or `guard`.
-* ✅ Ranges as values: `let r = 2..<5`, `Range<Int>`, `ClosedRange<Int>`
+* ✅ Ranges as values: `let r = 2..<5`, `Range<Int>`, `ClosedRange<String>`
   (`count`, `contains`, `isEmpty`, bounds, printing), `Array(0..<n)`,
   `(0..<n).map { ... }`, `for i in (0..<n).reversed()`, and
   `stride(from:to:by:)` / `stride(from:through:by:)`; a user `Sequence`
@@ -249,11 +249,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   conformance in the declaration or in an extension, protocol extensions
   whose members are copied into every conforming type (default
   implementations and extra methods, checked with the concrete `Self`),
-  user protocols as generic constraints (`<S: Shape>`, `where T: P`), and
+  user protocols and classes as generic constraints (`<S: Shape>`,
+  `where T: P`, `<A: Animal & Loud>`), and
   Swift's "does not conform" errors with the missing requirement.
 * ✅ Operator functions (`static func + (lhs: V, rhs: V) -> V`, global ones
   too) and the standard protocols: `Equatable` (`==` synthesized for structs
-  and enums with associated values, `!=` derived), `Comparable` (from `<`:
+  and enums with associated values, or a global `==` of the type;
+  `!=` derived), `Comparable` (from `<`:
   `>`, `<=`, `>=`, `sorted()`, `max()`), `Hashable` structs as dictionary
   keys, with Swift's "preventing synthesized conformance" diagnostics.
 * ✅ `CustomStringConvertible`: `print`, string interpolation and nested
@@ -307,6 +309,10 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   (as `String`s, where Swift has `Substring`s), `starts(with:)`,
   `replacing(_:with:)`, and with Foundation `trimmingCharacters(in:)`,
   `replacingOccurrences(of:with:)`, `components(separatedBy:)`.
+* ✅ Members of all number types, written in Swift once for both compilers
+  (`src/sema/numbers.swift`): `magnitude`, `addingReportingOverflow(_:)` and
+  its relatives, `byteSwapped`, `advanced(by:)`, `init(exactly:)`,
+  `init(bitPattern:)`, `nextUp`, `ulp`, `exponent`, `significand`.
 * ✅ `Double` `rounded()`/`rounded(_:)`, `squareRoot()`,
   `truncatingRemainder(dividingBy:)`, `isNaN`/`isInfinite`/`isFinite`/
   `isZero`, `magnitude`, `description`; `Int` `isMultiple(of:)`,
@@ -373,9 +379,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   box plus a witness table per concrete type, so heterogeneous arrays,
   optionals and stored properties work; protocol requirements are called
   through the table, the value prints as its dynamic type, and `is`,
-  `as?`, `as!` inspect the dynamic type. Not yet: `any` for protocols with
-  `Self` requirements (`Equatable`, ...), mutating requirements, and
-  passing an `any P` to a generic parameter (implicit opening).
+  `as?`, `as!` inspect the dynamic type. Protocols with `Self` or
+  associated type requirements, mutating requirements and settable
+  properties, members of protocol extensions, casts between protocols,
+  `AnyObject` and `any P & AnyObject` values, `weak` ones, and passing an
+  `any P` to a generic parameter (implicit opening). Not yet:
+  `type(of:)` on an `any P`, `AnyHashable`, tuples and functions as `Any`.
 * ✅ `associatedtype` (with protocol constraints): bound by a nested
   `typealias` or inferred from the members that satisfy requirements;
   `C.Item` in generic signatures and bodies, `where C.Item == T` and
@@ -1023,7 +1032,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     components). Implicit members now name static members of any type
     (`.zero`, `.seconds(1)`), and operators can take operands of different
     types.
-  * ✅ JSON: synthesized `Codable` for structs and raw-value enums
+  * ✅ JSON: synthesized `Codable` for structs and raw-value enums, also
+    through a protocol that inherits from it
     (generated Swift code per type, `src/sema/json.rs`), Foundation's
     `JSONEncoder` (`.sortedKeys`, `.prettyPrinted`,
     `.withoutEscapingSlashes`) and `JSONDecoder`, `Data`, `T.self`.

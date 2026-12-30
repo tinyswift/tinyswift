@@ -56,6 +56,8 @@ struct OperatorTable {
     var localTypes: [LocalType] = []
     // Where the first `Any` is.
     var any = noPlace
+    // The property wrappers, by name.
+    var wrappers: [String: Wrapper] = [:]
     // The associated types that protocols name in their headers, which are
     // looked for in all files, too: what `P<Int>` is about.
     var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"]]
@@ -535,12 +537,17 @@ struct OperatorReader {
     }
 }
 
-// Where the first `Any` in `tokens` is.
+// Where the first `Any` in `tokens` is, or `any P`: what makes a value of any
+// type one.
 func firstAny(_ tokens: [Token]) -> Int {
-    for t in tokens {
+    for k in 0..<tokens.count {
+        let t = tokens[k]
         switch t.tok {
         case .ident(let n):
             if n == "Any" {
+                return t.at
+            }
+            if n == "any" && k + 1 < tokens.count, case .ident(let p) = tokens[k + 1].tok, p != "Error" && p != "AnyObject" {
                 return t.at
             }
         case .str(let parts):
@@ -592,6 +599,7 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
             }
         }
     }
+    table.wrappers = try findWrappers(&out)
     return (out, table)
 }
 

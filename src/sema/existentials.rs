@@ -33,19 +33,7 @@ pub enum Witness {
 }
 
 /// Protocols whose requirements use `Self` and so cannot be `any` types here.
-const SELF_PROTOCOLS: [&str; 6] = ["Equatable", "Hashable", "Comparable", "Sequence", "IteratorProtocol", "AnyObject"];
-
-fn mentions_self(t: &TypeRef) -> bool {
-    match &t.kind {
-        TypeRefKind::Name(n) => n == "Self",
-        TypeRefKind::Optional(i, _) | TypeRefKind::Array(i) | TypeRefKind::Member(i, _) => mentions_self(i),
-        TypeRefKind::Dict(k, v) => mentions_self(k) || mentions_self(v),
-        TypeRefKind::Tuple(es) => es.iter().any(|(_, t)| mentions_self(t)),
-        TypeRefKind::Func(ps, r, ..) => ps.iter().any(mentions_self) || mentions_self(r),
-        TypeRefKind::Generic(_, args) => args.iter().any(mentions_self),
-        TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => false,
-    }
-}
+const SELF_PROTOCOLS: [&str; 2] = ["Sequence", "IteratorProtocol"];
 
 impl Checker {
     /// Resolves `any P & Q` (or a bare protocol name used as a type).
@@ -65,30 +53,32 @@ impl Checker {
             }
         }
         let t = Type::existential(protos.iter().map(|p| p.0.clone()).collect());
+        let all = self.protocol_closure(t.existential_protos().unwrap());
+        self.any_setter |= all.iter().filter_map(|p| self.protocols.get(p)).any(|d| d.props.iter().any(|p| p.settable));
         if let Type::Existential(tid) = t
             && self.existentials_pending.contains(&tid)
         {
             return Ok(t);
         }
-        self.existential_reqs(t, protos.first().map_or(Span::default(), |p| p.1))?;
+        self.existential_reqs(t)?;
         Ok(t)
     }
 
     /// The requirements callable on values of the existential type `t`.
-    pub(super) fn existential_reqs(&mut self, t: Type, span: Span) -> Result<Vec<Req>> {
+    pub(super) fn existential_reqs(&mut self, t: Type) -> Result<Vec<Req>> {
         let Type::Existential(tid) = t else { unreachable!() };
         if let Some(r) = self.existentials.get(&tid) {
             return Ok(r.clone());
         }
         self.existentials_pending.insert(tid);
-        let reqs = self.collect_reqs(t, span);
+        let reqs = self.collect_reqs(t);
         self.existentials_pending.remove(&tid);
         let reqs = reqs?;
         self.existentials.insert(tid, reqs.clone());
         Ok(reqs)
     }
 
-    fn collect_reqs(&mut self, t: Type, span: Span) -> Result<Vec<Req>> {
+    fn collect_reqs(&mut self, t: Type) -> Result<Vec<Req>> {
         let mut reqs: Vec<Req> = Vec::new();
         for p in self.protocol_closure(t.existential_protos().unwrap()) {
             if p == "CustomStringConvertible" {
@@ -105,22 +95,15 @@ impl Checker {
                 continue;
             }
             let Some(decl) = self.protocols.get(&p).cloned() else { continue };
-            if let Some(a) = decl.assoc.first() {
-                return Err(Diagnostic::error(span, format!("'any {p}' is not supported yet"))
-                    .with_note(format!("protocol '{p}' has associated type '{}'", a.name)));
-            }
-            let other = decl.funcs.iter().find(|f| !f.generics.is_empty() || f.kind == FuncKind::Getter);
-            if let Some(f) = other {
-                return Err(Diagnostic::error(span, format!("'any {p}' is not supported yet"))
-                    .with_note(format!("protocol '{p}' requires '{}'", f.name)));
-            }
-            let uses_self = |what: &str| {
-                Diagnostic::error(span, format!("'any {p}' is not supported yet"))
-                    .with_note(format!("protocol '{p}' {what} uses 'Self'"))
-            };
             for f in decl.funcs.iter().filter(|f| f.kind == FuncKind::Normal) {
-                if f.params.iter().any(|p| mentions_self(&p.ty)) || f.ret.as_ref().is_some_and(mentions_self) {
-                    return Err(uses_self(&format!("requirement '{}'", f.name)));
+                // (`opened_member` calls the others.)
+                let simple = f.generics.is_empty()
+                    && !f.mutating
+                    && !f.is_async
+                    && !f.params.iter().any(|p| self.of_self(&p.ty, t) || p.inout || p.variadic)
+                    && !f.ret.as_ref().is_some_and(|r| self.of_self(r, t));
+                if !simple {
+                    continue;
                 }
                 let sig = self.signature(f, None)?;
                 reqs.push(Req {
@@ -135,8 +118,8 @@ impl Checker {
                 });
             }
             for pr in decl.props.iter().filter(|p| !p.is_static) {
-                if mentions_self(&pr.ty) {
-                    return Err(uses_self(&format!("property '{}'", pr.name)));
+                if self.of_self(&pr.ty, t) {
+                    continue;
                 }
                 let ret = self.resolve_value_type(&pr.ty)?.as_result();
                 reqs.push(Req {
@@ -163,8 +146,8 @@ impl Checker {
                     && f.generics.is_empty()
                     && !f.mutating
                     && !f.is_async
-                    && !f.params.iter().any(|p| mentions_self(&p.ty) || p.inout || p.variadic)
-                    && !f.ret.as_ref().is_some_and(mentions_self);
+                    && !f.params.iter().any(|p| self.of_self(&p.ty, t) || p.inout || p.variadic)
+                    && !f.ret.as_ref().is_some_and(|r| self.of_self(r, t));
                 if !usable {
                     continue;
                 }
@@ -197,11 +180,19 @@ impl Checker {
             _ if ps.is_empty() => match have {
                 Type::Struct(id) | Type::Enum(id) | Type::Class(id) => !self.struct_info(id).noncopyable,
                 Type::String | Type::Character | Type::Bool => true,
-                _ => have.is_numeric() || have.array_elem().is_some() || have.dict_types().is_some(),
+                _ => {
+                    let parts = [have.optional_inner(), have.array_elem()];
+                    have.is_numeric()
+                        || have.dict_types().is_some()
+                        || parts.into_iter().flatten().any(|t| self.member_owner(t).is_some() || t.is_collection())
+                }
             },
             Type::Struct(_) | Type::Enum(_) | Type::Class(_) => ps.iter().all(|p| self.conforms_to(have, p)),
-            // Only what an extension declares has a witness table.
-            _ => ps.iter().any(|p| self.extension_conforms(have, p)) && ps.iter().all(|p| self.conforms_to(have, p)),
+            // What an extension declares, and what the library's protocols say.
+            _ => {
+                let known = |p: &String| self.extension_conforms(have, p) || !self.protocols.contains_key(p);
+                ps.iter().any(known) && ps.iter().all(|p| self.conforms_to(have, p))
+            }
         }
     }
 
@@ -221,8 +212,8 @@ impl Checker {
         let id = self.member_owner(e.ty).expect("a type that can be wrapped");
         if !self.witnesses.contains_key(&(id, tid)) {
             let mut table = Vec::new();
-            for r in self.existential_reqs(want, e.span)? {
-                let w = self.witness(id, &r).ok_or_else(|| {
+            for r in self.existential_reqs(want)?.into_iter().filter(|r| !opening::is_opened(r)) {
+                let w = self.witness_or_description(id, &r)?.ok_or_else(|| {
                     // `check_conformances`, which runs later, says so as well.
                     let proto =
                         self.protocol_closure(want.existential_protos().unwrap_or_default()).into_iter().find(|p| {
@@ -247,28 +238,41 @@ impl Checker {
 
     /// Every value that an `any P & Q` holds can be in the `any P` that it
     /// becomes: adds those witness tables.
-    /// Also reports casts to a type of array where the value could be
-    /// another array, whose elements Swift would cast.
-    pub(super) fn widen_witnesses(&mut self) -> Result<()> {
+    pub(super) fn widen_tables(&mut self) -> Result<()> {
         loop {
             let mut new = Vec::new();
             for (from, to) in &self.widened {
                 let ids = self.witnesses.keys().filter(|(_, t)| t == from).map(|k| k.0);
                 for id in ids.filter(|id| !self.witnesses.contains_key(&(*id, *to))) {
-                    let table = self.existentials[to].iter().map(|r| self.witness(id, r).expect("a witness")).collect();
-                    new.push(((id, *to), table));
+                    let reqs = self.existentials[to].iter().filter(|r| !opening::is_opened(r));
+                    new.push(((id, *to), reqs.cloned().collect::<Vec<_>>()));
                 }
             }
             if new.is_empty() {
-                break;
+                return Ok(());
             }
-            self.witnesses.extend(new);
+            for (key, reqs) in new {
+                let mut table = Vec::new();
+                for r in reqs {
+                    table.push(self.witness_or_description(key.0, &r)?.expect("a witness"));
+                }
+                self.witnesses.insert(key, table);
+            }
         }
+    }
+
+    /// Reports casts to a type of array where the value could be another
+    /// array, whose elements Swift would cast.
+    pub(super) fn check_collection_casts(&self) -> Result<()> {
         for (from, t, span) in &self.collection_casts {
             let held = self.witnesses.keys().filter(|(_, any)| any == from);
             let mut others: Vec<String> = held
                 .filter_map(|(id, _)| self.struct_info(*id).builtin)
-                .filter(|o| o != t && o.is_collection() && o.array_elem().is_some() == t.array_elem().is_some())
+                .filter(|o| {
+                    let collections = o.is_collection() && t.is_collection();
+                    let alike = collections && o.array_elem().is_some() == t.array_elem().is_some();
+                    *o != *t && (alike || o.optional_inner().is_some())
+                })
                 .map(|o| o.to_string())
                 .collect();
             others.sort();
@@ -278,6 +282,18 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// `witness`, also of a built-in type, whose `description` is no member.
+    fn witness_or_description(&mut self, id: StructId, r: &Req) -> Result<Option<Witness>> {
+        let found = self.witness(id, r);
+        let Some(t) = self.struct_info(id).builtin.filter(|_| found.is_none() && r.name == "description") else {
+            return Ok(found);
+        };
+        let decl = opening::parsed("func __text<__X>(_ x: __X) -> String { x.description }", "", Span::default());
+        let bound = HashMap::from([("__X".to_string(), t)]);
+        let symbol = self.instance(&decl[0], None, &HashMap::new(), bound, Span::default())?;
+        Ok(Some(Witness::Method(symbol)))
     }
 
     /// The member of `id` (or of a superclass) that satisfies `r`.
@@ -300,38 +316,37 @@ impl Checker {
     }
 
     /// `x.name(args)` or `x.name` on an `any P` value: a witness table call.
+    /// `None` for what `opened_member` calls.
     pub(super) fn existential_member(
         &mut self,
         t: Type,
         name: &str,
         kind: FuncKind,
         labels: &[Option<String>],
-        span: Span,
-    ) -> Result<(usize, Req)> {
-        let reqs = self.existential_reqs(t, span)?;
+    ) -> Result<Option<(usize, Req)>> {
+        let reqs = self.existential_reqs(t)?;
         let found = reqs
             .iter()
             .position(|r| r.kind == kind && r.name == name && (kind == FuncKind::Getter || r.labels == labels));
-        let Some(slot) = found else {
-            let mut d = Diagnostic::error(span, format!("value of type '{t}' has no member '{name}'"));
-            if reqs.iter().any(|r| r.name == name) {
-                d = d.with_note(if kind == FuncKind::Getter {
-                    format!("'{name}' is a method; call it with '{name}(...)'")
-                } else {
-                    format!("'{name}' is a requirement with different argument labels or a property")
-                });
-            } else {
-                d = d.with_note("only protocol requirements can be used on an 'any' value");
-            }
-            return Err(d);
-        };
+        let Some(slot) = found else { return Ok(None) };
         let r = reqs[slot].clone();
-        if r.mutating {
-            return Err(Diagnostic::error(span, format!("cannot use mutating member '{name}' on an 'any' value yet")));
-        }
         if r.implicit {
             self.implicit_requirement(t, slot);
         }
-        Ok((slot, r))
+        Ok(Some((slot, r)))
+    }
+
+    /// The error for a member that an `any P` does not have.
+    pub(super) fn no_existential_member(&self, t: Type, name: &str, kind: FuncKind, span: Span) -> Diagnostic {
+        let d = Diagnostic::error(span, format!("value of type '{t}' has no member '{name}'"));
+        let Type::Existential(tid) = t else { unreachable!() };
+        if self.existentials[&tid].iter().any(|r| r.name == name) {
+            return d.with_note(if kind == FuncKind::Getter {
+                format!("'{name}' is a method; call it with '{name}(...)'")
+            } else {
+                format!("'{name}' is a requirement with different argument labels or a property")
+            });
+        }
+        d.with_note("only protocol requirements can be used on an 'any' value")
     }
 }

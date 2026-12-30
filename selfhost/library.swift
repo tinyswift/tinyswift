@@ -355,29 +355,10 @@ extension Checker {
     // program declares itself. The functions are kept until they are used.
     mutating func libraryItems(_ source: File) throws -> [Item] {
         var own: [String: Bool] = [:]
-        var codable = false
-        let codableNames = ["Codable", "Encodable", "Decodable"]
         for item in source.items {
             own[itemName(item)] = true
             if case .protocolDecl(let p) = item {
                 own[p.name] = true
-            }
-            var conforms: [String] = []
-            switch item {
-            case .typeDecl(let d):
-                conforms = d.conforms + [d.superclass ?? ""]
-            case .enumDecl(let d):
-                conforms = d.conforms
-                if let r = d.rawType, case .name(let n) = r.kind {
-                    conforms.append(n)
-                }
-            case .extensionDecl(let d):
-                conforms = d.conforms
-            default:
-                break
-            }
-            for c in conforms where codableNames.contains(c) {
-                codable = true
             }
         }
         var names = ["prelude", "members", "literals"]
@@ -386,7 +367,7 @@ extension Checker {
         }
         if foundation {
             names += ["foundation", "format", "json", "foundationJSON"]
-        } else if codable {
+        } else if source.codable {
             names.append("json")
         }
         if source.imports.contains("_Volatile") {
@@ -496,26 +477,51 @@ extension Checker {
         return (f.name, f.args)
     }
 
-    // What the library's functions for the members of `t` start with.
-    func libraryPrefix(_ t: Ty) -> String {
+    // The function for an initializer that depends on what it is given:
+    // `Int(exactly: x)` with a fraction is `__Int_init_exact`, which takes
+    // a `Double`, and `Int(bitPattern: p)` with a pointer none of these.
+    mutating func numberInit(_ made: (String, [Arg])?) -> (String, [Arg])? {
+        guard let m = made, m.1.count == 1, ["exactly", "bitPattern"].contains(m.1[0].label),
+            let t = try? expr(m.1[0].value, nil)
+        else {
+            return made
+        }
+        if m.1[0].label == "bitPattern" {
+            return isNumeric(t) ? made : nil
+        }
+        if !isNumeric(t) || isInteger(t) {
+            return made
+        }
+        return (m.0 + "_exact", [unlabeled(.call(.name("Double"), [unlabeled(m.1[0].value)]))])
+    }
+
+    // What the library's functions for the members of `t` start with: its
+    // own, then those of all integer types.
+    func libraryPrefixes(_ t: Ty) -> [String] {
         switch t {
         case .string:
-            return "String"
+            return ["String"]
         case .character:
-            return "Character"
-        case .double:
-            return "Double"
-        case .int:
-            return "Int"
+            return ["Character"]
         case .array:
-            return "Array"
+            return ["Array"]
         case .dict:
-            return "Dictionary"
+            return ["Dictionary"]
         case .optional:
-            return "Optional"
+            return ["Optional"]
         default:
-            return ""
+            return isInteger(t) ? [display(t), "Integer"] : isNumeric(t) ? [display(t)] : []
         }
+    }
+
+    // The library function for the member `name` of `t`.
+    func libraryFunctionOn(_ t: Ty, _ name: String, _ args: [Arg]) -> (name: String, args: [Arg], changes: Bool)? {
+        for p in libraryPrefixes(t) {
+            if let f = libraryFunction(p, name, args, 1) {
+                return f
+            }
+        }
+        return nil
     }
 
     // `a[i..<j] = xs` on an array as a call of the library, or nil.
@@ -830,34 +836,13 @@ extension Checker {
         return nil
     }
 
-    // `a..<b`: the library's ranges hold integers or `Double`s.
-    mutating func rangeCall(_ name: String, _ args: [Arg]) throws -> Ty {
-        for a in args {
-            var double = false
-            if case .float = a.value.kind {
-                double = true
-            } else if plainExpr(a.value), let t = try? expr(a.value, .int) {
-                double = same(t, .double)
-            }
-            if double {
-                return try redirect(.name(name + "Double"), args, nil)
-            }
-        }
-        for a in args {
-            let t = try expr(a.value, .int)
-            if same(t, .int) {
-                continue
-            }
-            throw CheckError(
-                message: "ranges of '\(display(t))' are not supported yet; only ranges of 'Int' are", at: a.value.at, end: a.value.end)
-        }
-        return .named(name == "__tsRange" ? "Range" : "ClosedRange")
-    }
-
     // Calls by name that stand for library calls, or nil.
     mutating func libraryCall(_ n: String, _ args: [Arg], _ labels: [String], _ expected: Ty?) throws -> Ty? {
         if (n == "__tsRange" || n == "__tsClosedRange") && args.count == 2 {
-            return try rangeCall(n, args)
+            guard let typed = rangeBounds(args, expected) else {
+                return nil
+            }
+            return try redirect(.name(n), typed, expected)
         }
         if !userTask {
             switch n {
@@ -1004,7 +989,7 @@ extension Checker {
         let key = labels.joined(separator: ",")
         // An array of strings makes a string.
         let ofStrings = name == "joined" && same(rt, .array(.string))
-        if !ofStrings, let f = libraryFunction(libraryPrefix(rt), name, args, 1) {
+        if !ofStrings, let f = libraryFunctionOn(rt, name, args) {
             let first = f.changes ? Expr.inOut(recv) : checked(rt, recv)
             return try redirect(.name(f.name), [unlabeled(first)] + f.args, expected)
         }
@@ -1182,7 +1167,7 @@ extension Checker {
         // Its calls are not the call around it.
         callDepth += 1
         defer { callDepth -= 1 }
-        if let f = libraryFunction(libraryPrefix(bt), "get_" + field, [], 1) {
+        if let f = libraryFunctionOn(bt, "get_" + field, []) {
             return try redirect(.name(f.name), [unlabeled(checked(bt, base))], nil)
         }
         switch bt {
@@ -1477,6 +1462,24 @@ extension Checker {
         return nil
     }
 
+    // The library function that gives the character or the part of a string
+    // at an index of type `t`.
+    func stringPart(_ t: Ty) -> String? {
+        guard case .named(let n) = t else {
+            return nil
+        }
+        switch n {
+        case "__StringIndex":
+            return "__tsStrCharAt"
+        case "Range<__StringIndex>":
+            return "__tsStrInRange"
+        case "ClosedRange<__StringIndex>":
+            return "__tsStrInClosedRange"
+        default:
+            return nil
+        }
+    }
+
     // `s[i..<j]`, `s[i...]`, ... with `String.Index` bounds: a string (a
     // copy). Nil for integer bounds.
     mutating func stringSlice(_ bounds: [Arg]) throws -> Ty {
@@ -1659,8 +1662,17 @@ extension Checker {
             if !d.generics.isEmpty {
                 throw CheckError(message: "generic Codable types are not supported yet", at: d.nameAt)
             }
+            if d.body.fields.contains(where: { $0.wrapped }) {
+                throw CheckError(message: "Codable types with property wrappers are not supported yet", at: d.nameAt)
+            }
             for f in d.body.fields {
-                guard let t = f.type else {
+                if f.name == "CodingKeys" {
+                    throw CheckError(
+                        message: "type '\(d.name)' does not conform to protocol '\(encodable ? "Encodable" : "Decodable")'",
+                        at: d.nameAt)
+                        .noted("'CodingKeys' is not an enum")
+                }
+                guard let t = codedType(f) else {
                     throw CheckError(message: "add a type annotation to '\(f.name)' to encode it", at: f.at, end: f.end)
                 }
                 try checkShape(t)
@@ -1675,9 +1687,9 @@ extension Checker {
             // `let x: T = value` is encoded, never decoded.
             for f in d.body.fields where f.mutable || f.defaultValue == nil {
                 do {
-                    try checkDecoded(f.type!, false)
+                    try checkDecoded(codedType(f)!, false)
                 } catch let error as CheckError {
-                    throw error.within(f.type!.at, end: f.type!.end)
+                    throw error.within(codedType(f)!.at, end: codedType(f)!.end)
                 }
             }
         case .enumDecl(let d):
@@ -1720,7 +1732,7 @@ extension Checker {
         defer { resolveSelf = saved }
         for f in typeMembers[name]?.fields ?? []
         where proto == "Encodable" || f.mutable || f.defaultValue == nil {
-            if let t = f.type {
+            if let t = codedType(f) {
                 try checkCodedType(t, proto)
             }
         }
