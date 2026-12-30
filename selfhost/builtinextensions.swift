@@ -404,7 +404,7 @@ extension Checker {
 
     // Whether the sequence `n` gets the method `name` from an array.
     func isSequenceMethod(_ n: String, _ name: String) -> Bool {
-        return sequenceMethods.contains(name) && sequenceIterator(n) != nil
+        return (sequenceMethods.contains(name) || arraySequenceMethods.contains(name)) && sequenceIterator(n) != nil
             && !structs[n]!.methods.contains(where: { $0.name == name })
     }
 
@@ -574,7 +574,7 @@ extension Checker {
     mutating func extensionCall(
         _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?
     ) throws -> Ty? {
-        if !callsExtensions(labels) {
+        if !callsExtensions(labels) && (name != "write" || !extended) {
             return nil
         }
         if !extendedTypes.contains(where: { declares($0, name) }) {

@@ -131,9 +131,7 @@ extension Lower {
         let around = c.enter(e0)
         defer { c.access.place = around }
         var e = c.hasNested ? c.qualifyNested(e0) : e0
-        if !c.access.shared.isEmpty {
-            e = c.renamed(e)
-        }
+        e = c.intended(e)
         if !c.implicitNames.isEmpty {
             e = c.withForced(e)
         }

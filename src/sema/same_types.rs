@@ -136,7 +136,7 @@ impl Checker {
                     return Err(Diagnostic::error(r.span, message));
                 }
                 facts.named.push((r.path(), r.span));
-                if let RequirementKind::Same(t) = &r.kind {
+                if let RequirementKind::Same(t) | RequirementKind::Inherits(t) = &r.kind {
                     let mut all = Vec::new();
                     names(&standins::replaced(t, &map), &mut all);
                     facts.named.extend(all.into_iter().map(|n| (n, t.span)));
@@ -176,12 +176,15 @@ impl Checker {
         let roots: Vec<&str> = all().map(|g| g.name.as_str()).collect();
         let mut facts = Facts::default();
         let is_path = |n: &str| roots.contains(&n);
-        let told = |facts: &mut Facts, path: String, at: Span, t: &TypeRef| {
-            facts.same(&path, t, &is_path);
+        let named_in = |facts: &mut Facts, path: String, at: Span, t: &TypeRef| {
             facts.named.push((path, at));
             let mut all = Vec::new();
             names(t, &mut all);
             facts.named.extend(all.into_iter().map(|n| (n, t.span)));
+        };
+        let told = |facts: &mut Facts, path: String, at: Span, t: &TypeRef| {
+            facts.same(&path, t, &is_path);
+            named_in(facts, path, at, t);
         };
         let path = |g: &str, m: &str| if m.is_empty() { g.to_string() } else { format!("{g}.{m}") };
         for g in all() {
@@ -193,6 +196,7 @@ impl Checker {
                         facts.named.push((path(&g.name, m), *at));
                     }
                     AssocReq::Same(m, at, t) => told(&mut facts, path(&g.name, m), *at, t),
+                    AssocReq::Inherits(m, at, t) => named_in(&mut facts, path(&g.name, m), *at, t),
                 }
             }
         }
@@ -203,6 +207,7 @@ impl Checker {
                     facts.named.push((r.path(), r.span));
                 }
                 RequirementKind::Same(t) => told(&mut facts, r.path(), r.span, t),
+                RequirementKind::Inherits(t) => named_in(&mut facts, r.path(), r.span, t),
             }
         }
         self.check_facts(facts, &roots, f.name_span)
@@ -243,6 +248,7 @@ impl Checker {
             match &r.kind {
                 RequirementKind::Conforms(ps) => facts.conform(&inside(&r.path()), ps),
                 RequirementKind::Same(t) => facts.same(&inside(&r.path()), &standins::replaced(t, &map), &is_path),
+                RequirementKind::Inherits(_) => {}
             }
         }
         for (n, t) in self.protocol_aliases.get(p).into_iter().flatten() {

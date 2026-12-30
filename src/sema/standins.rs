@@ -34,11 +34,29 @@ type Chosen = Vec<(String, TypeRef)>;
 #[derive(Clone, Default)]
 pub(super) struct Uses {
     /// Generic functions, by where they are named.
-    functions: Vec<(usize, Chosen)>,
+    functions: Vec<(usize, Chosen, Settles)>,
     /// Instances of generic types.
-    types: Vec<TypeRef>,
+    types: Vec<(TypeRef, Settles)>,
     /// Generic methods of a type, by where they are named.
-    methods: Vec<(TypeRef, usize, Chosen)>,
+    methods: Vec<(TypeRef, usize, Chosen, Settles)>,
+    /// Stand-ins that have members from protocols' extensions.
+    given: Vec<(TypeRef, Settles)>,
+}
+
+/// Where the functions are named whose constraints a use has just as they
+/// are: what the names in these refer to does not change with the types.
+type Settles = HashSet<usize>;
+
+impl Uses {
+    /// The members of stand-ins whose constraints these have just as they
+    /// are.
+    pub(super) fn settled(&self) -> HashSet<(String, usize)> {
+        let named = self.given.iter().filter_map(|(t, all)| match &t.kind {
+            TypeRefKind::Name(n) => Some((n, all)),
+            _ => None,
+        });
+        named.flat_map(|(n, all)| all.iter().map(|at| (n.clone(), *at))).collect()
+    }
 }
 
 /// A type parameter, and what is known about it.
@@ -70,6 +88,8 @@ struct Maker<'a> {
     /// use all other stand-ins.
     equal: Vec<Item>,
     count: usize,
+    /// How many are numbers, which have more than is known.
+    numbers: usize,
     final_classes: Vec<(String, Span)>,
 }
 
@@ -77,7 +97,7 @@ fn named(name: impl Into<String>, span: Span) -> TypeRef {
     TypeRef { kind: TypeRefKind::Name(name.into()), span }
 }
 
-fn generic(name: &str, args: Vec<TypeRef>, span: Span) -> TypeRef {
+pub(super) fn generic(name: &str, args: Vec<TypeRef>, span: Span) -> TypeRef {
     let mut args = args;
     let kind = match (name, args.len()) {
         ("Array", 1) => TypeRefKind::Array(Box::new(args.remove(0))),
@@ -214,9 +234,15 @@ impl<'a> Maker<'a> {
         (conforms, members)
     }
 
+    /// `functions`, unless a number has taken a stand-in's place since there
+    /// were `before` of them.
+    fn settles(&self, before: usize, functions: impl IntoIterator<Item = usize>) -> Settles {
+        if self.numbers > before { Settles::new() } else { functions.into_iter().collect() }
+    }
+
     fn unique(&mut self, shown: &str) -> String {
         self.count += 1;
-        format!("{shown}{MARK}{STAND_IN}{}", self.count)
+        format!("{}{MARK}{STAND_IN}{}", crate::modules::plain(shown), self.count)
     }
 
     /// A type for the parameter `s`; `None` if none can be made. `map`: the
@@ -225,7 +251,20 @@ impl<'a> Maker<'a> {
     fn make(&mut self, s: &Subject, map: &[(String, TypeRef)], outer: &[(Vec<String>, TypeRef)]) -> Option<TypeRef> {
         let mut all = self.closure(&s.protocols);
         // `T: SomeClass`: a class that inherits from it.
-        let class = all.iter().find(|p| self.classes.contains_key(p.as_str())).cloned();
+        let mut class = all.iter().find(|p| self.classes.contains_key(p.as_str())).cloned();
+        let mut class_args = Vec::new();
+        for r in &s.requirements {
+            if let AssocReq::Inherits(m, _, t) = r
+                && m.is_empty()
+            {
+                let TypeRefKind::Generic(name, args) = &t.kind else { return None };
+                if class.is_some() || !self.classes.contains_key(name.as_str()) {
+                    return None;
+                }
+                class = Some(name.clone());
+                class_args = args.clone();
+            }
+        }
         let (met, inherited) = class.as_ref().map(|c| self.inherited(c)).unwrap_or_default();
         let met = self.closure(&met.iter().map(|p| p.to_string()).collect::<Vec<_>>());
         all.retain(|p| !met.contains(p));
@@ -233,6 +272,7 @@ impl<'a> Maker<'a> {
         let has = |p: &str| all.iter().any(|q| q == p);
         let user = all.iter().any(|p| self.protocols.contains_key(p.as_str()));
         if let Some(number) = constraints::number_for(&all) {
+            self.numbers += 1;
             return (!user && s.requirements.is_empty()).then(|| named(number, span));
         }
         let mut sorted = all.clone();
@@ -290,7 +330,7 @@ impl<'a> Maker<'a> {
         if has("Sequence") && !protocols_name(&decls, "Iterator") {
             // `S.Iterator.Element` is `S.Element`.
             for r in &mut requirements {
-                let (AssocReq::Conforms(m, ..) | AssocReq::Same(m, ..)) = r;
+                let (AssocReq::Conforms(m, ..) | AssocReq::Same(m, ..) | AssocReq::Inherits(m, ..)) = r;
                 if m == "Iterator.Element" || m.starts_with("Iterator.Element.") {
                     *m = m["Iterator.".len()..].to_string();
                 }
@@ -305,6 +345,7 @@ impl<'a> Maker<'a> {
             requirements.push(match &r.kind {
                 RequirementKind::Conforms(ps) => AssocReq::Conforms(path, r.span, ps.clone()),
                 RequirementKind::Same(t) => AssocReq::Same(path, r.span, replaced(t, &names)),
+                RequirementKind::Inherits(t) => AssocReq::Inherits(path, r.span, replaced(t, &names)),
             });
         }
         let own = |t: &TypeRef| match &t.kind {
@@ -316,6 +357,8 @@ impl<'a> Maker<'a> {
                 AssocReq::Conforms(m, _, protos) if !m.contains('.') => add(m, &mut protos.iter()),
                 AssocReq::Conforms(m, ..) => add(m.split('.').next().unwrap(), &mut [].iter()),
                 AssocReq::Same(m, ..) if m.is_empty() => return None,
+                AssocReq::Inherits(m, ..) if m.is_empty() => {}
+                AssocReq::Inherits(m, ..) => add(m.split('.').next().unwrap(), &mut [].iter()),
                 // (What the library says of `Collection.SubSequence`.)
                 AssocReq::Same(m, at, _) if stdlib::is_library(*at) && m.contains('.') => {}
                 AssocReq::Same(m, _, t) => {
@@ -345,9 +388,17 @@ impl<'a> Maker<'a> {
         // (First: two `some P` have the same name.)
         types.insert(0, (s.shown.clone(), me.clone()));
         let says_same = requirements.iter().any(|r| matches!(r, AssocReq::Same(..)));
+        // (A class that an associated type inherits from can mention others.)
+        let inner = |r: AssocReq| match r {
+            AssocReq::Inherits(m, at, t) => AssocReq::Inherits(m, at, replaced(&t, &types)),
+            r => r,
+        };
         for (a, protos) in assoc {
             // (What is equal to it would have to be that class.)
-            if says_same && protos.iter().any(|p| self.classes.contains_key(p.as_str())) {
+            let inherits = |r: &AssocReq| matches!(r, AssocReq::Inherits(m, ..) if *m == a);
+            if says_same
+                && (requirements.iter().any(inherits) || protos.iter().any(|p| self.classes.contains_key(p.as_str())))
+            {
                 return None;
             }
             if !protos.iter().all(|p| self.known(p) || constraints::number_for(std::slice::from_ref(p)).is_some()) {
@@ -365,7 +416,7 @@ impl<'a> Maker<'a> {
                         shown: format!("{}.{a}", s.shown),
                         span,
                         protocols: protos,
-                        requirements: requirements.iter().filter_map(|r| r.within(&a)).collect(),
+                        requirements: requirements.iter().filter_map(|r| r.within(&a)).map(inner).collect(),
                         noncopyable: false,
                     };
                     let ty = self.make(&subject, map, &around)?;
@@ -474,7 +525,7 @@ impl<'a> Maker<'a> {
             is_actor: false,
             fields: if class.is_some() { Vec::new() } else { vec![field] },
             superclass: class.map(|c| (c, span)),
-            superclass_args: Vec::new(),
+            superclass_args: class_args.iter().map(|t| replaced(t, &types)).collect(),
             conforms,
             name,
             name_span: span,
@@ -653,6 +704,12 @@ impl<'a> Maker<'a> {
                     (Some((m, s)), RequirementKind::Same(t)) => {
                         requirements.push(AssocReq::Same(m.clone(), *s, t.clone()))
                     }
+                    (None, RequirementKind::Inherits(t)) => {
+                        requirements.push(AssocReq::Inherits(String::new(), r.span, t.clone()))
+                    }
+                    (Some((m, s)), RequirementKind::Inherits(t)) => {
+                        requirements.push(AssocReq::Inherits(m.clone(), *s, t.clone()))
+                    }
                     (None, RequirementKind::Same(_)) => {}
                 }
             }
@@ -676,7 +733,9 @@ impl<'a> Maker<'a> {
         while !subjects.is_empty() {
             let waits = |s: &Subject| {
                 s.requirements.iter().any(|r| match r {
-                    AssocReq::Same(_, _, t) => subjects.iter().any(|(n, o)| !std::ptr::eq(o, s) && mentions(t, n)),
+                    AssocReq::Same(_, _, t) | AssocReq::Inherits(_, _, t) => {
+                        subjects.iter().any(|(n, o)| !std::ptr::eq(o, s) && mentions(t, n))
+                    }
                     _ => false,
                 })
             };
@@ -691,7 +750,7 @@ impl<'a> Maker<'a> {
 
 /// Whether the name `n` (or `n.Item`) is in `t`.
 pub(super) fn mentions(t: &TypeRef, n: &str) -> bool {
-    constraints::text(t).split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == n)
+    constraints::text(t).split(|c: char| !(c.is_alphanumeric() || c == '_' || c == MARK)).any(|w| w == n)
 }
 
 /// The types in the signature of `f`.
@@ -728,7 +787,6 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
     for item in &program.items {
         if let Item::Struct(s) = item
             && s.is_class
-            && s.generics.is_empty()
             && !program.final_classes.iter().any(|(n, _)| *n == s.name)
         {
             let c = classes.entry(&s.name).or_default();
@@ -753,6 +811,7 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
         items: Vec::new(),
         equal: Vec::new(),
         count: 0,
+        numbers: 0,
         final_classes: Vec::new(),
     };
     let mut extensions: HashMap<&str, Vec<&ExtensionDecl>> = HashMap::new();
@@ -782,8 +841,10 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
     for item in program.items.iter().chain(&library) {
         let (name, span, generics, methods): (&str, Span, &[GenericParam], &[FuncDecl]) = match item {
             Item::Func(f) if !f.generics.is_empty() => {
+                let before = maker.numbers;
                 if let Some(map) = maker.parameters(&f.generics, &[], &[], &signature(f)) {
-                    uses.functions.push((f.name_span.start, map));
+                    let at = f.name_span.start;
+                    uses.functions.push((at, map, maker.settles(before, [at])));
                 }
                 continue;
             }
@@ -795,6 +856,14 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
                     .iter()
                     .flat_map(|e| e.methods.iter().map(|m| [e.requires.as_slice(), &m.requires].concat()));
                 for set in distinct(sets) {
+                    let texts = constraints::sorted_texts(&set);
+                    let alone = |e: &ExtensionDecl, m: &FuncDecl| {
+                        constraints::sorted_texts(&[e.requires.as_slice(), &m.requires].concat()) == texts
+                    };
+                    let of = |e: &&ExtensionDecl| -> Vec<usize> {
+                        e.methods.iter().filter(|m| alone(e, m)).map(|m| m.name_span.start).collect()
+                    };
+                    let settles: Vec<usize> = extensions.iter().flat_map(of).collect();
                     let own = |n: &str| p.assoc.iter().any(|a| a.name == n);
                     // `Item: P` is short for `Self.Item: P`.
                     let names: Chosen = p
@@ -805,7 +874,7 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
                     let set: Option<Vec<Requirement>> = set
                         .into_iter()
                         .map(|mut r| {
-                            if let RequirementKind::Same(t) = &mut r.kind {
+                            if let RequirementKind::Same(t) | RequirementKind::Inherits(t) = &mut r.kind {
                                 *t = replaced(t, &names);
                             }
                             if r.name != "Self" {
@@ -825,10 +894,15 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
                         assoc_reqs: Vec::new(),
                         noncopyable: false,
                     };
+                    let before = maker.numbers;
                     let Some(map) = set.and_then(|set| maker.parameters(&[me], &set, &[], &[])) else { continue };
+                    let settles = maker.settles(before, settles);
+                    uses.given.push((map[0].1.clone(), settles.clone()));
                     for m in extensions.iter().flat_map(|e| &e.methods).filter(|m| !m.generics.is_empty()) {
+                        let (before, at) = (maker.numbers, m.name_span.start);
                         if let Some(own) = maker.parameters(&m.generics, &[], &map, &signature(m)) {
-                            uses.methods.push((map[0].1.clone(), m.name_span.start, own));
+                            let settles = maker.settles(before, settles.get(&at).copied());
+                            uses.methods.push((map[0].1.clone(), at, own, settles));
                         }
                     }
                 }
@@ -881,24 +955,39 @@ fn one_type(
         }),
     );
     let all_methods: Vec<&FuncDecl> = methods.iter().chain(extensions.iter().flat_map(|e| &e.methods)).collect();
+    // The members with their constraints.
+    let mut constrained: Vec<(usize, Vec<String>)> =
+        methods.iter().map(|m| (m.name_span.start, constraints::sorted_texts(&m.requires))).collect();
+    for e in extensions {
+        let all = same(e);
+        let texts = |m: &FuncDecl| constraints::sorted_texts(&[all.as_slice(), &m.requires].concat());
+        constrained.extend(e.methods.iter().map(|m| (m.name_span.start, texts(m))));
+    }
     for set in distinct(sets) {
+        let texts = constraints::sorted_texts(&set);
+        let settles: Vec<usize> = constrained.iter().filter(|(_, t)| *t == texts).map(|(at, _)| *at).collect();
+        let before = maker.numbers;
         let me = if generics.is_empty() {
             named(name, span)
         } else {
             let Some(map) = maker.parameters(generics, &set, &[], &[]) else { continue };
             let args = generics.iter().map(|g| map.iter().find(|(n, _)| *n == g.name).unwrap().1.clone()).collect();
             let me = generic(name, args, span);
-            uses.types.push(me.clone());
+            let settles = maker.settles(before, settles);
+            uses.types.push((me.clone(), settles.clone()));
             for m in all_methods.iter().filter(|m| !m.generics.is_empty()) {
+                let (before, at) = (maker.numbers, m.name_span.start);
                 if let Some(own) = maker.parameters(&m.generics, &[], &map, &signature(m)) {
-                    uses.methods.push((me.clone(), m.name_span.start, own));
+                    let settles = maker.settles(before, settles.get(&at).copied());
+                    uses.methods.push((me.clone(), at, own, settles));
                 }
             }
             continue;
         };
         for m in all_methods.iter().filter(|m| !m.generics.is_empty()) {
+            let (before, at) = (maker.numbers, m.name_span.start);
             if let Some(own) = maker.parameters(&m.generics, &[], &[], &signature(m)) {
-                uses.methods.push((me.clone(), m.name_span.start, own));
+                uses.methods.push((me.clone(), at, own, maker.settles(before, [at])));
             }
         }
         break;
@@ -912,6 +1001,14 @@ fn is_gap(d: &Diagnostic) -> bool {
     words.iter().any(|w| d.message.contains(w))
 }
 
+/// Whether `map` has the types for `f`, which is named `at`. (Copies of a
+/// function with parameter packs have the same place.)
+fn is_for(f: &FuncDecl, at: usize, map: &Chosen) -> bool {
+    f.name_span.start == at
+        && f.generics.len() == map.len()
+        && f.generics.iter().all(|g| map.iter().any(|(n, _)| *n == g.name))
+}
+
 /// Passes over what is no error of the program.
 pub(super) fn unless_gap(d: Diagnostic) -> Result<()> {
     if is_gap(&d) { Ok(()) } else { Err(d) }
@@ -920,32 +1017,54 @@ pub(super) fn unless_gap(d: Diagnostic) -> Result<()> {
 impl Checker {
     /// Uses everything generic with stand-ins and checks what that makes.
     pub(super) fn check_standins(&mut self, uses: Uses, items: &mut Vec<Item>) -> Result<()> {
-        for (at, map) in uses.functions {
-            let decl = self.generic_funcs.values().flatten().find(|f| f.name_span.start == at).cloned();
+        // Those of the instances to check that settle what names refer to.
+        let mut settled: HashSet<(Option<StructId>, usize, String)> = HashSet::new();
+        let mut settle = |cx: &Self, from: usize, settles: &Settles| {
+            for (f, _, owner) in cx.pending.get(from..).unwrap_or_default() {
+                if settles.contains(&f.name_span.start) {
+                    settled.insert((owner.map(|o| o.0), f.name_span.start, f.symbol.clone()));
+                }
+            }
+        };
+        for (at, map, settles) in uses.functions {
+            let from = self.pending.len();
+            let decl = self.generic_funcs.values().flatten().find(|f| is_for(f, at, &map)).cloned();
             let Some(decl) = decl else { continue };
             let r = self.bind(&decl, None, &HashMap::new(), &map);
+            settle(self, from, &settles);
             self.tolerate(r)?;
         }
-        for t in uses.types {
-            let r = self.resolve_type(&t).and_then(|t| self.instantiate_extended(t));
+        for (t, settles) in uses.types {
+            // (Not those that something else has made.)
+            let r = self.finish_instances();
+            let from = self.pending.len();
+            let r = r.and_then(|_| self.resolve_type(&t)).and_then(|t| self.instantiate_extended(t));
+            let r = r.and_then(|_| self.finish_instances());
+            settle(self, from, &settles);
             self.tolerate(r)?;
         }
-        for (owner, at, map) in uses.methods {
+        for (owner, at, map, settles) in uses.methods {
             let Ok(t) = self.resolve_type(&owner) else { continue };
             let Some(id) = self.member_owner(t) else { continue };
-            let found = self.all_generic_methods().find(|(k, (m, _))| k.0 == id && m.name_span.start == at);
+            let found = self.all_generic_methods().find(|(k, (m, _))| k.0 == id && is_for(m, at, &map));
             let Some((decl, outer)) = found.map(|(_, m)| m.clone()) else { continue };
+            let from = self.pending.len();
             let r = self.bind(&decl, Some((id, decl.mutating)), &outer, &map);
+            settle(self, from, &settles);
             self.tolerate(r)?;
         }
         loop {
             let r = self.finish_instances();
             self.tolerate(r)?;
             let Some((mut f, params, owner)) = self.pending.pop() else { return Ok(()) };
+            let settles = settled.contains(&(owner.map(|o| o.0), f.name_span.start, f.symbol.clone()));
             self.type_params = params;
             let r = self.func_body(&mut f, owner);
             self.type_params.clear();
             if r.is_ok() {
+                if settles {
+                    static_choice::note(&mut f, &self.all_sigs);
+                }
                 items.push(Item::Func(f));
             }
             self.tolerate(r)?;

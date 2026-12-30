@@ -95,6 +95,9 @@ fn texts(all: &[Requirement]) -> HashSet<String> {
             RequirementKind::Same(t) => {
                 out.insert(format!("{subject} == {}", text(t)));
             }
+            RequirementKind::Inherits(t) => {
+                out.insert(format!("{subject}: {}", text(t)));
+            }
         }
     }
     out
@@ -256,7 +259,7 @@ impl Checker {
                         }
                     }
                 }
-                RequirementKind::Same(t) => {
+                RequirementKind::Same(t) | RequirementKind::Inherits(t) => {
                     names.push("Self".into());
                     self.requirement_types.push((names.clone(), associated.clone(), t.clone()));
                 }
@@ -405,6 +408,15 @@ impl Checker {
                         return Ok(Some((format!("requires that '{t}' conform to '{p}'"), note)));
                     }
                 }
+                RequirementKind::Inherits(class) => {
+                    let saved = self.sig_owner.replace(id);
+                    let class = self.superclass_constraint(&subject, class);
+                    self.sig_owner = saved;
+                    let class = class?;
+                    if !self.ancestors(t).any(|c| c == class) {
+                        return Ok(Some((format!("requires that '{t}' inherit from '{class}'"), note)));
+                    }
+                }
                 RequirementKind::Same(want) => {
                     let saved = self.sig_owner.replace(id);
                     let want = self.resolve_type(want);
@@ -419,6 +431,44 @@ impl Checker {
         Ok(None)
     }
 
+    /// The class `t` and those it inherits from; nothing for other types.
+    pub(super) fn ancestors(&self, t: Type) -> impl Iterator<Item = Type> + '_ {
+        let first = match t {
+            Type::Class(id) => Some(id),
+            _ => None,
+        };
+        std::iter::successors(first, |id| self.struct_info(*id).superclass).map(Type::Class)
+    }
+
+    /// The class `written`, from which `subject` must inherit.
+    pub(super) fn superclass_constraint(&mut self, subject: &str, written: &TypeRef) -> Result<Type> {
+        let t = self.resolve_type(written)?;
+        if matches!(t, Type::Class(_)) {
+            return Ok(t);
+        }
+        let message = format!("type '{subject}' constrained to non-protocol, non-class type '{t}'");
+        Err(Diagnostic::error(written.span, message))
+    }
+
+    /// What the type written in `r` is, if its subject is `t`: the same, or
+    /// a class that this inherits from.
+    pub(super) fn told_type(&self, r: &AssocReq, t: Type) -> Option<Type> {
+        match r {
+            AssocReq::Inherits(_, _, class) => self.ancestor_like(t, class),
+            _ => Some(t),
+        }
+    }
+
+    /// The instance of the generic class in `written` that `t` is or
+    /// inherits from.
+    pub(super) fn ancestor_like(&self, t: Type, written: &TypeRef) -> Option<Type> {
+        let TypeRefKind::Generic(name, _) = &written.kind else { return None };
+        self.ancestors(t).find(|c| {
+            let Type::Class(id) = c else { return false };
+            self.instance_args.get(id).is_some_and(|(template, _)| template == name)
+        })
+    }
+
     /// Whether a requirement of a conditional conformance of a generic
     /// built-in type is met by the type arguments `args`.
     pub(super) fn holds(&self, r: &Requirement, args: &[(&str, Type)]) -> bool {
@@ -426,6 +476,7 @@ impl Checker {
         match &r.kind {
             RequirementKind::Conforms(ps) => ps.iter().all(|(p, _)| self.conforms_to(t, p)),
             RequirementKind::Same(want) => self.is_written(t, want, args),
+            RequirementKind::Inherits(class) => self.ancestors(t).any(|c| self.is_written(c, class, args)),
         }
     }
 

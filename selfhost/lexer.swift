@@ -48,7 +48,7 @@ enum Part {
 
 struct Token {
     let tok: Tok
-    let newlineBefore: Bool
+    var newlineBefore: Bool
     let spaceBefore: Bool
     // Where it starts: an index into the source's characters.
     var at = noPlace

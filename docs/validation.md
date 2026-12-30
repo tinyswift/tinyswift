@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 11,622 | 4,257 | 143 |
-| Unit tests of the standard library | 168 | 761 | 1 |
-| Programs whose output is checked | 71 | 158 | 4 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 11,921 | 3,942 | 159 |
+| Unit tests of the standard library | 189 | 740 | 1 |
+| Programs whose output is checked | 74 | 155 | 4 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -39,7 +39,7 @@ small programs, and runs each with tinyswift. No test file is copied here.
 ## Swift's own benchmarks
 
 `scripts/swift-bench.py` builds them with the LLVM, C and Cranelift back ends:
-70 of 182 files run and give the right results, and the others use something
+75 of 182 files run and give the right results, and the others use something
 that is not supported.
 
 `--time` compares their speed with `swiftc -O`, as the workflow "Swift's own
@@ -63,31 +63,31 @@ pull it down. Much slower than Swift:
 
 The features that Swift's tests use most and tinyswift lacks:
 
-* **Types:** tuples and functions as an `Any`, `AnyHashable`,
-  types of protocols (`P.Type`) and of objects whose
-  class has subclasses as values, `Substring`, `ContiguousArray`, generic types nested in generic ones,
-  parameter packs.
+* **Types:** tuples and functions as an `Any`, types of protocols
+  (`P.Type`) and of objects whose class has subclasses as values,
+  `Substring`, generic types nested in generic ones, generic functions
+  inside functions.
 * **Protocols:** `Dictionary` as a `Collection`, `any Collection<Int>`,
   custom `StringInterpolation` types.
 * **Declarations:** macros; several property wrappers on one variable, and
   wrappers of parameters; result builders whose `buildEither` has a type
   parameter that only the other branch says.
-* **Constraints:** instances of generic classes (`T: Base<Int>`).
-* **Unsafe memory:** `withUnsafeBufferPointer` and its relatives.
+* **Unsafe memory:** pointers to anything but integers, floating point,
+  `Bool`, pointers and structs of those.
 
 Each gives an error at compile time.
 
-One difference gives no error. Swift chooses among overloads, and among the
-members of protocol extensions, once for a generic function, by what its
-constraints promise. tinyswift compiles the function for each type, and
-chooses by that type:
+One difference gives no error. Swift settles once for a generic function what
+its names refer to, by what its constraints promise. tinyswift compiles the
+function for each type; it settles functions, methods, properties and
+initializers as Swift does, but a subscript or an operator of a protocol's
+extension gives way to one that the type itself has:
 
 ```swift
-func kind<T>(_ x: T) -> String { "anything" }
-func kind(_ x: Int) -> String { "an integer" }
-func ask<T>(_ x: T) -> String { kind(x) }
+protocol P {}
+extension P { subscript(i: Int) -> String { "from the extension" } }
+struct A: P { subscript(i: Int) -> String { "its own" } }
+func ask<T: P>(_ x: T) -> String { x[0] }
 
-print(ask(1)) // Swift: anything, tinyswift: an integer
+print(ask(A())) // Swift: from the extension, tinyswift: its own
 ```
-
-Methods that a protocol requires are not affected. This is to be fixed.

@@ -10,7 +10,7 @@ Every tinyswift program is also a valid Swift program. See
 > **Status:** early: 0.1.1 is the latest release. It has structs, enums,
 > classes with ARC, generics, protocols, closures, typed throws,
 > `async`/`await` and actors on all CPU cores, noncopyable types and spans.
-> It lacks much that Swift programs use, such as `AnyHashable`, macros
+> It lacks much that Swift programs use, such as macros, `Substring`
 > and large parts of the standard library, so most existing Swift code
 > needs changes. What is missing is an error at compile time.
 > [How tinyswift is checked against Swift](docs/validation.md) has the
@@ -513,6 +513,13 @@ integer, floating-point and `Bool` pointees (and structs of them, below): `alloc
 `pointee`, subscripts, `advanced(by:)`, `p + n` and `==`. They are passed
 to C functions as C pointers. As in Swift, nothing is checked: they are the
 explicit escape hatch for buffers shared with C and for low-level code.
+
+Raw pointers have `load(as:)`, `storeBytes(of:as:)` and `copyMemory`, and
+`UnsafeBufferPointer`, its mutable and its raw variants are collections.
+`withUnsafeBufferPointer`, `withUnsafeBytes` and their mutable variants give
+one for the elements of an array or for one value. The buffer is a copy,
+which the mutable ones write back at the end, so a call takes time in
+proportion to the array. `MemoryLayout<T>` tells sizes as in Swift.
 
 A pointee can also be a struct whose stored properties are such scalars or
 structs of them. It is laid out in memory as C lays out the same struct, so

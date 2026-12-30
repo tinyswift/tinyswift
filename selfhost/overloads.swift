@@ -46,6 +46,8 @@ func genericShape(_ f: FuncDecl) -> String {
                 }
             case .same(let m, _, let t):
                 rules.append("$\(i).\(m) == \(plainText(f, t))")
+            case .inherits(let m, _, let t):
+                rules.append("$\(i).\(m): \(plainText(f, t))")
             }
         }
     }
@@ -170,7 +172,17 @@ extension Checker {
             return nil
         }
         for k in 0..<min(args.count, g.params.count) {
-            guard case .name(name) = g.params[k].type.kind else {
+            var isMeta = false
+            switch g.params[k].type.kind {
+            case .name(name):
+                break
+            case .generic(metatypeName, let of):
+                // `as: UInt16.self` for an `as type: T.Type`.
+                guard case .name(name) = of[0].kind else {
+                    continue
+                }
+                isMeta = true
+            default:
                 continue
             }
             switch args[k].value.kind {
@@ -185,7 +197,7 @@ extension Checker {
             }
             do {
                 let t = try expr(args[k].value, nil)
-                if isNumeric(t) {
+                if let t = isMeta ? metatypeOf(t) : t, isNumeric(t) {
                     return t
                 }
             } catch let u as Unsupported {
@@ -372,6 +384,20 @@ extension Checker {
                     for s in h.assocReqs {
                         if case .same(path, _, _) = s {
                             told = true
+                        }
+                    }
+                    if !told {
+                        return false
+                    }
+                case .inherits(let m, _, _):
+                    let path = innerPath(member, m)
+                    var told = false
+                    for s in h.assocReqs {
+                        switch s {
+                        case .same(path, _, _), .inherits(path, _, _):
+                            told = true
+                        default:
+                            break
                         }
                     }
                     if !told {

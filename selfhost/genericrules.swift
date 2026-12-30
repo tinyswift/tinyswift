@@ -22,16 +22,16 @@ extension Checker {
         for item in items {
             switch item {
             case .function(let f):
-                try genericFunctionRules(f, [], aliased)
+                try genericFunctionRules(f, [], aliased, items)
             case .typeDecl(let d):
-                try genericTypeRules(d.name, d.nameAt, d.generics, d.body.statics)
+                try genericTypeRules(d.name, d.nameAt, d.generics, d.body.statics, items)
                 for m in d.body.methods {
-                    try genericFunctionRules(m, d.generics, aliased)
+                    try genericFunctionRules(m, d.generics, aliased, items)
                 }
             case .enumDecl(let d):
-                try genericTypeRules(d.name, d.nameAt, d.generics, d.body.statics)
+                try genericTypeRules(d.name, d.nameAt, d.generics, d.body.statics, items)
                 for m in d.body.methods {
-                    try genericFunctionRules(m, d.generics, aliased)
+                    try genericFunctionRules(m, d.generics, aliased, items)
                 }
             default:
                 break
@@ -39,19 +39,44 @@ extension Checker {
         }
     }
 
-    func genericTypeRules(_ name: String, _ at: Int, _ generics: [GenericParam], _ statics: [StaticDecl]) throws {
+    func genericTypeRules(_ name: String, _ at: Int, _ generics: [GenericParam], _ statics: [StaticDecl], _ items: [Item]) throws {
         if !isMarked(name), let parts = splitLastDot(name), protocols[parts[0]] != nil {
             throw CheckError(
                 message: "type '\(parts[1])' cannot be nested in protocol extension of '\(parts[0])'", at: at)
         }
-        try constraintRules(generics)
+        try constraintRules(generics, items)
+        // `class Bottom<T: Bottom<Top>>`
+        for g in generics {
+            for r in g.assocReqs {
+                if case .inherits(_, _, let t) = r, case .generic(let n, _) = t.kind, n == name {
+                    throw CheckError(
+                        message: "generic class '\(name)' has self-referential generic requirements", at: at)
+                }
+            }
+        }
         if !generics.isEmpty, let s = statics.first {
             throw CheckError(message: "static stored properties not supported in generic types", at: s.nameAt)
         }
     }
 
+    // "class", "struct" or "enum" for the generic type `name`; "" if there is
+    // none.
+    func genericKind(_ name: String, _ items: [Item]) -> String {
+        for item in items {
+            switch item {
+            case .typeDecl(let d) where d.name == name && !d.generics.isEmpty:
+                return d.kind == "struct" ? "struct" : "class"
+            case .enumDecl(let d) where d.name == name && !d.generics.isEmpty:
+                return "enum"
+            default:
+                break
+            }
+        }
+        return ""
+    }
+
     // Checks that what the parameters must conform to is there.
-    func constraintRules(_ generics: [GenericParam]) throws {
+    func constraintRules(_ generics: [GenericParam], _ items: [Item]) throws {
         for g in generics {
             for k in 0..<g.constraints.count {
                 let p = g.constraints[k]
@@ -63,13 +88,35 @@ extension Checker {
                 }
             }
         }
+        // `T: Base<Int>`
+        for g in generics {
+            for r in g.assocReqs {
+                guard case .inherits(let m, let at, let t) = r, case .generic(let name, _) = t.kind else {
+                    continue
+                }
+                let kind = genericKind(name, items)
+                if kind == "class" {
+                    continue
+                }
+                var message = notConstraint(g.name, name)
+                if !kind.isEmpty {
+                    let subject = m.isEmpty ? g.name : "\(g.name).\(m)"
+                    message = "type '\(subject)' constrained to non-protocol, non-class type '\(writtenText(t))'"
+                } else if libraryProtocols.contains(name) || name.hasPrefix("ExpressibleBy") {
+                    message = "'\(name)<...>' is not supported as a constraint yet"
+                } else if constraints.userTypes.contains(name) {
+                    message = "cannot specialize non-generic type '\(name)'"
+                }
+                throw CheckError(message: message, at: at)
+            }
+        }
     }
 
-    func genericFunctionRules(_ f: FuncDecl, _ outer: [GenericParam], _ aliased: [String: Bool]) throws {
+    func genericFunctionRules(_ f: FuncDecl, _ outer: [GenericParam], _ aliased: [String: Bool], _ items: [Item]) throws {
         if f.nameAt == noPlace {
             return
         }
-        try constraintRules(f.generics)
+        try constraintRules(f.generics, items)
         // A parameter is found from the arguments or the result, or from
         // what others' associated types are the same as.
         var known = signatureTypes(f)
@@ -79,6 +126,9 @@ extension Checker {
                 if case .same(_, _, let t) = r {
                     known.append(t)
                     fixed.append(g.name)
+                }
+                if case .inherits(_, _, let t) = r {
+                    known.append(t)
                 }
             }
         }

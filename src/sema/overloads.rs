@@ -38,6 +38,7 @@ fn shape(f: &FuncDecl) -> String {
             match r {
                 AssocReq::Conforms(m, _, ps) => rules.extend(ps.iter().map(|(p, _)| format!("${i}.{m}: {p}"))),
                 AssocReq::Same(m, _, t) => rules.push(format!("${i}.{m} == {}", plain(t))),
+                AssocReq::Inherits(m, _, t) => rules.push(format!("${i}.{m}: {}", plain(t))),
             }
         }
     }
@@ -149,8 +150,11 @@ impl Checker {
     ) -> Option<Type> {
         let TypeRefKind::Name(name) = &p.ty.kind else { return None };
         for (a, q) in args.iter().zip(&decl.params) {
-            let same = matches!(&q.ty.kind, TypeRefKind::Name(n) if n == name);
-            if !same || matches!(a.value.kind, ExprKind::Closure(_) | ExprKind::InOut(_)) {
+            let names_it = |t: &TypeRef| matches!(&t.kind, TypeRefKind::Name(n) if n == name);
+            // `as: UInt16.self` for an `as type: T.Type`.
+            let meta =
+                matches!(&q.ty.kind, TypeRefKind::Generic(n, of) if n == metatypes::METATYPE && names_it(&of[0]));
+            if !(meta || names_it(&q.ty)) || matches!(a.value.kind, ExprKind::Closure(_) | ExprKind::InOut(_)) {
                 continue;
             }
             // (`1` says less than `1.5`.)
@@ -158,6 +162,7 @@ impl Checker {
                 continue;
             }
             if let Ok(t) = self.expr(&mut a.value.clone(), None)
+                && let Some(t) = if meta { self.metatype_of(t) } else { Some(t) }
                 && t.is_numeric()
             {
                 return Some(t);
@@ -313,6 +318,12 @@ impl Checker {
                     AssocReq::Same(m, ..) => {
                         let m = inner(m);
                         h.assoc_reqs.iter().any(|r| matches!(r, AssocReq::Same(n, ..) if *n == m))
+                    }
+                    AssocReq::Inherits(m, ..) => {
+                        let m = inner(m);
+                        h.assoc_reqs
+                            .iter()
+                            .any(|r| matches!(r, AssocReq::Same(n, ..) | AssocReq::Inherits(n, ..) if *n == m))
                     }
                 })
         })

@@ -54,6 +54,8 @@ struct OperatorTable {
     var operators: [String: Int] = ["~=": 4]
     // The types declared inside functions, of all files.
     var localTypes: [LocalType] = []
+    // What `@available(*, unavailable)` declares, in all files.
+    var unavailable = UnavailableNames()
     // Where the first `Any` is.
     var any = noPlace
     // The property wrappers, by name.
@@ -594,7 +596,7 @@ func firstAny(_ tokens: [Token]) -> Int {
         let t = tokens[k]
         switch t.tok {
         case .ident(let n):
-            if n == "Any" {
+            if n == "Any" || n == "AnyHashable" {
                 return t.at
             }
             if protocolsInAny.contains(n) && isTypeName(tokens, k) {
@@ -624,7 +626,12 @@ func firstAny(_ tokens: [Token]) -> Int {
 // Also names the types declared inside functions (see localtypes.swift).
 func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
     var table = OperatorTable()
-    let (files, localTypes) = try renameLocalTypes(all)
+    var kept: [[Token]] = []
+    for tokens in all {
+        kept.append(table.unavailable.drop(tokens))
+    }
+    kept = try expandPacks(kept)
+    let (files, localTypes) = try renameLocalTypes(kept)
     table.localTypes = localTypes
     for tokens in files where table.any == noPlace {
         table.any = firstAny(tokens)

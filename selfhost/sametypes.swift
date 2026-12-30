@@ -68,6 +68,10 @@ struct TypeFacts {
 
     mutating func told(_ path: String, _ at: Int, _ t: TypeRef, _ roots: [String]) {
         same(path, t, roots)
+        mentioned(path, at, t)
+    }
+
+    mutating func mentioned(_ path: String, _ at: Int, _ t: TypeRef) {
         named.append((path, at))
         for n in typeNames(t) {
             named.append((n, t.at))
@@ -150,7 +154,7 @@ extension Checker {
                     }
                 }
                 facts.named.append((r.subject, r.at))
-                if let t = r.same {
+                if let t = r.same ?? r.base {
                     for n in typeNames(replacedNames(t, map)) {
                         facts.named.append((n, t.at))
                     }
@@ -204,12 +208,16 @@ extension Checker {
                     facts.named.append((path, at))
                 case .same(let m, let at, let t):
                     facts.told(m.isEmpty ? g.name : "\(g.name).\(m)", at, t, roots)
+                case .inherits(let m, let at, let t):
+                    facts.mentioned(m.isEmpty ? g.name : "\(g.name).\(m)", at, t)
                 }
             }
         }
         for r in f.requires where roots.contains(r.name) {
             if let t = r.same {
                 facts.told(r.subject, r.at, t, roots)
+            } else if let t = r.base {
+                facts.mentioned(r.subject, r.at, t)
             } else {
                 facts.conform(r.subject, r.protocols)
                 facts.named.append((r.subject, r.at))

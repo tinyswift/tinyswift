@@ -1088,6 +1088,8 @@ final class Resolver {
                 out.append(.conforms(m, at, try typeNames(ps, [], at)))
             case .same(let m, let at, let t):
                 out.append(.same(m, at, try typeRef(t)))
+            case .inherits(let m, let at, let t):
+                out.append(.inherits(m, at, try typeRef(t)))
             }
         }
         return out
@@ -1135,6 +1137,7 @@ final class Resolver {
             }
             new.protocols = try typeNames(r.protocols, r.protocolsAt, r.at)
             new.same = try maybeType(r.same)
+            new.base = try maybeType(r.base)
             out.append(new)
         }
         return out

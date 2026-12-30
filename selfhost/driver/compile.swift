@@ -82,7 +82,7 @@ func compile(_ sources: Sources, _ o: Options, _ library: Library) throws -> Com
         if o.noAlloc || o.strict {
             checker.safety = SafetyRules(noAlloc: o.noAlloc, strict: o.strict)
         }
-        try checker.checkFile(file)
+        try checker.checkFile(&file)
         if o.command == "check" && !o.noAlloc {
             return Compiled()
         }
@@ -142,7 +142,7 @@ func checkSources(_ sources: Sources, _ o: Options, _ library: Library, _ record
         file.tests = []
         var checker = Checker(library: library)
         checker.recorder = recorder
-        try checker.checkFile(file)
+        try checker.checkFile(&file)
         return true
     }
 }

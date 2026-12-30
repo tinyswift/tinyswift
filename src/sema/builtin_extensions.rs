@@ -431,7 +431,7 @@ impl Checker {
             |c: &Checker, id| c.methods.keys().any(|k| named(id, k)) || c.generic_methods.keys().any(|k| named(id, k));
         let declares = |i: &Item| matches!(i, Item::Struct(s) if s.methods.iter().any(|m| m.name == *name));
         let mut types = self.extended_builtins.iter().filter_map(|n| self.struct_ids.get(n));
-        if library_means_builtin(args, *name_span)
+        if library_means_builtin(args, *name_span) && name != "write"
             || !(types.any(|&id| named(self, id)) || self.extended_generics.values().any(declares))
             || self.type_name_expr(recv).is_some()
             || matches!(&recv.kind, ExprKind::Name(n) if n == "super")
@@ -584,7 +584,7 @@ impl Checker {
 
 /// Whether a member of a built-in type that is called at `at` with `args` is
 /// a built-in one, as it is in the library, but for `T(from: decoder)` and
-/// `x.encode(to: encoder)`.
+/// `x.encode(to: encoder)` (and `s.write(text)`, which is no built-in one).
 fn library_means_builtin(args: &[Arg], at: Span) -> bool {
     stdlib::is_library(at) && !matches!(args, [Arg { label: Some(l), .. }] if l == "from" || l == "to")
 }

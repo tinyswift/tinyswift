@@ -953,7 +953,7 @@ impl Resolver<'_> {
     fn associated(&mut self, all: &mut [AssocReq]) -> Result<()> {
         all.iter_mut().try_for_each(|r| match r {
             AssocReq::Conforms(_, _, ps) => self.names(ps),
-            AssocReq::Same(_, _, t) => self.type_ref(t),
+            AssocReq::Same(_, _, t) | AssocReq::Inherits(_, _, t) => self.type_ref(t),
         })
     }
 
@@ -966,7 +966,7 @@ impl Resolver<'_> {
         }
         all.iter_mut().try_for_each(|r| match &mut r.kind {
             RequirementKind::Conforms(ps) => self.names(ps),
-            RequirementKind::Same(t) => self.type_ref(t),
+            RequirementKind::Same(t) | RequirementKind::Inherits(t) => self.type_ref(t),
         })
     }
 

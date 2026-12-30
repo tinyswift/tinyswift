@@ -370,6 +370,8 @@ extension Lower {
             // 0.0 and -0.0 are equal.
             let x = binary("Double", "add", v.id, op("Double", "const 0.0"))
             return callRaw("rt:_tsMix", [op("Int", "bitcast %\(x)")], ["Int"])[0]
+        case .sized("Float"):
+            return try hashValue(convertNumber(v, .double, false))
         case .optional:
             let none = branch(isSome(v))
             let some = edge(try hash(payload(v)))

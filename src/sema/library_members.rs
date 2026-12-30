@@ -86,6 +86,14 @@ impl Checker {
             t if t.array_elem().is_some() => "Array".into(),
             t if t.dict_types().is_some() => "Dictionary".into(),
             t if t.optional_inner().is_some() => "Optional".into(),
+            t if let Some((to, mutable)) = t.pointer_info() => {
+                let raw = if to == Type::Void { "Raw" } else { "" };
+                let mut all = vec![format!("Unsafe{raw}Pointer")];
+                if mutable {
+                    all.insert(0, format!("UnsafeMutable{raw}Pointer"));
+                }
+                return all;
+            }
             _ => return Vec::new(),
         };
         vec![own]

@@ -10,16 +10,17 @@ pub(super) fn check(program: &Program, cx: &Checker) -> Result<()> {
         _ => None,
     });
     let aliases: HashSet<&str> = aliases.collect();
-    for item in &program.items {
+    let items = &program.items;
+    for item in items {
         match item {
-            Item::Func(f) => function(cx, f, &[], &aliases)?,
+            Item::Func(f) => function(cx, items, f, &[], &aliases)?,
             Item::Struct(s) => {
-                owner(cx, &s.name, s.name_span, &s.generics, &s.statics)?;
-                s.methods.iter().try_for_each(|f| function(cx, f, &s.generics, &aliases))?;
+                owner(cx, items, &s.name, s.name_span, &s.generics, &s.statics)?;
+                s.methods.iter().try_for_each(|f| function(cx, items, f, &s.generics, &aliases))?;
             }
             Item::Enum(e) => {
-                owner(cx, &e.name, e.name_span, &e.generics, &e.statics)?;
-                e.methods.iter().try_for_each(|f| function(cx, f, &e.generics, &aliases))?;
+                owner(cx, items, &e.name, e.name_span, &e.generics, &e.statics)?;
+                e.methods.iter().try_for_each(|f| function(cx, items, f, &e.generics, &aliases))?;
             }
             _ => {}
         }
@@ -27,7 +28,14 @@ pub(super) fn check(program: &Program, cx: &Checker) -> Result<()> {
     Ok(())
 }
 
-fn owner(cx: &Checker, name: &str, at: Span, generics: &[GenericParam], statics: &[StaticDecl]) -> Result<()> {
+fn owner(
+    cx: &Checker,
+    items: &[Item],
+    name: &str,
+    at: Span,
+    generics: &[GenericParam],
+    statics: &[StaticDecl],
+) -> Result<()> {
     if let Some((outer, inner)) = name.rsplit_once('.')
         && !name.contains(crate::modules::MARK)
         && cx.protocols.contains_key(outer)
@@ -37,7 +45,18 @@ fn owner(cx: &Checker, name: &str, at: Span, generics: &[GenericParam], statics:
             format!("type '{inner}' cannot be nested in protocol extension of '{outer}'"),
         ));
     }
-    constraints(cx, generics)?;
+    constraints(cx, items, generics)?;
+    // `class Bottom<T: Bottom<Top>>`
+    for r in generics.iter().flat_map(|g| &g.assoc_reqs) {
+        if let AssocReq::Inherits(_, _, t) = r
+            && matches!(&t.kind, TypeRefKind::Generic(n, _) if n == name)
+        {
+            return Err(Diagnostic::error(
+                at,
+                format!("generic class '{name}' has self-referential generic requirements"),
+            ));
+        }
+    }
     match statics.first() {
         Some(s) if !generics.is_empty() => {
             Err(Diagnostic::error(s.name_span, "static stored properties not supported in generic types"))
@@ -75,25 +94,47 @@ fn in_library(p: &str) -> bool {
 }
 
 /// Checks that what the parameters must conform to is there.
-fn constraints(cx: &Checker, generics: &[GenericParam]) -> Result<()> {
+fn constraints(cx: &Checker, items: &[Item], generics: &[GenericParam]) -> Result<()> {
     for (g, (p, span)) in generics.iter().flat_map(|g| g.constraints.iter().map(move |c| (g, c))) {
         if !cx.is_constraint(p) && !in_library(p) && !stdlib::is_library(*span) {
             return Err(Diagnostic::error(*span, cx.not_constraint(&g.name, p)));
         }
     }
+    // `T: Base<Int>`
+    for (g, r) in generics.iter().flat_map(|g| g.assoc_reqs.iter().map(move |r| (g, r))) {
+        let AssocReq::Inherits(m, at, t) = r else { continue };
+        let TypeRefKind::Generic(name, _) = &t.kind else { continue };
+        let declared = items.iter().find_map(|i| match i {
+            Item::Struct(s) if s.name == *name && !s.generics.is_empty() => Some(s.is_class),
+            Item::Enum(e) if e.name == *name && !e.generics.is_empty() => Some(false),
+            _ => None,
+        });
+        let message = match declared {
+            Some(true) => continue,
+            Some(false) => {
+                let subject = if m.is_empty() { g.name.clone() } else { format!("{}.{m}", g.name) };
+                let t = super::constraints::text(t);
+                format!("type '{subject}' constrained to non-protocol, non-class type '{t}'")
+            }
+            None if in_library(name) => format!("'{name}<...>' is not supported as a constraint yet"),
+            None if cx.user_types.contains(name) => format!("cannot specialize non-generic type '{name}'"),
+            None => cx.not_constraint(&g.name, name),
+        };
+        return Err(Diagnostic::error(*at, message));
+    }
     Ok(())
 }
 
-fn function(cx: &Checker, f: &FuncDecl, outer: &[GenericParam], aliases: &HashSet<&str>) -> Result<()> {
+fn function(cx: &Checker, items: &[Item], f: &FuncDecl, outer: &[GenericParam], aliases: &HashSet<&str>) -> Result<()> {
     if stdlib::is_library(f.name_span) {
         return Ok(());
     }
-    constraints(cx, &f.generics)?;
+    constraints(cx, items, &f.generics)?;
     // A parameter is found from the arguments or the result, or from what
     // others' associated types are the same as.
     let types: Vec<&TypeRef> = standins::signature(f);
     let same = f.generics.iter().flat_map(|g| &g.assoc_reqs).filter_map(|r| match r {
-        AssocReq::Same(_, _, t) => Some(t),
+        AssocReq::Same(_, _, t) | AssocReq::Inherits(_, _, t) => Some(t),
         AssocReq::Conforms(..) => None,
     });
     let known: Vec<&TypeRef> = types.into_iter().chain(same).collect();

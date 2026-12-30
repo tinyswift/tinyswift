@@ -775,10 +775,14 @@ extension Checker {
     // Notes the use of the member `sig` in the expression being checked, at
     // its name, or at `at`.
     func use(_ sig: Sig, _ at: Int? = nil) {
-        if !access.checks || !access.recording {
+        if !access.recording {
             return
         }
         let place = at ?? access.nameAt
+        choice.note(sig.name, place, sig.decl)
+        if !access.checks {
+            return
+        }
         guard let level = hiddenMember(sig, place) else {
             return
         }

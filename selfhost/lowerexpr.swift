@@ -145,9 +145,7 @@ extension Lower {
         if c.callableTypes {
             e = c.calledValue(e)
         }
-        if !c.access.shared.isEmpty {
-            e = c.renamed(e)
-        }
+        e = c.intended(e)
         if !c.implicitNames.isEmpty {
             e = c.withForced(e)
         }

@@ -164,6 +164,10 @@ impl Checker {
                 if matches!(&base.kind, ExprKind::Name(n) if self.lookup(n).is_none()) {
                     return Ok(());
                 }
+                // (`self` in a static method, which may be a subclass, is `Self`.)
+                if matches!(base.kind, ExprKind::SelfRef) && self.self_ctx.is_none() {
+                    return Ok(());
+                }
                 let Ok(bt) = self.expr(&mut (**base).clone(), None) else { return Ok(()) };
                 let Some(t) = self.metatype_of(bt) else { return Ok(()) };
                 self.instantiate_extended(t)?;

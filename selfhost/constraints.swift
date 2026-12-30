@@ -110,6 +110,9 @@ func requirementTexts(_ all: [TypeRequirement]) -> [String] {
         if let t = r.same {
             out.append("\(r.subject) == \(writtenText(t))")
         }
+        if let t = r.base {
+            out.append("\(r.subject): \(writtenText(t))")
+        }
         for p in r.protocols {
             out.append("\(r.subject): \(p)")
         }
@@ -312,7 +315,7 @@ extension Checker {
                 let p = all[k].protocols[i]
                 throw CheckError(message: "cannot find type '\(p)' in scope", at: placeAt(all[k].protocolsAt, i))
             }
-            if let t = all[k].same {
+            if let t = all[k].same ?? all[k].base {
                 names.append("Self")
                 constraints.types.append((names, associated, t))
             }
@@ -531,6 +534,15 @@ extension Checker {
             for p in r.protocols where !conforms(t, p) {
                 return ("requires that '\(display(t))' conform to '\(p == "__Integer" ? "BinaryInteger" : p)'", note)
             }
+            if let written = r.base {
+                let saved = resolveSelf
+                resolveSelf = n
+                defer { resolveSelf = saved }
+                let parent = try superclassConstraint(r.subject, written)
+                if !ancestors(t).contains(parent) {
+                    return ("requires that '\(display(t))' inherit from '\(display(.named(parent)))'", note)
+                }
+            }
             if let written = r.same {
                 let saved = resolveSelf
                 resolveSelf = n
@@ -542,6 +554,52 @@ extension Checker {
             }
         }
         return nil
+    }
+
+    // The class `t` and those it inherits from; nothing for other types.
+    func ancestors(_ t: Ty) -> [String] {
+        var out: [String] = []
+        guard case .named(let n) = t, isClass(t) else {
+            return out
+        }
+        var next: String? = n
+        while let c = next {
+            out.append(c)
+            next = structs[c]!.superclass
+        }
+        return out
+    }
+
+    // The class `written`, from which `subject` must inherit.
+    mutating func superclassConstraint(_ subject: String, _ written: TypeRef) throws -> String {
+        let t = try resolve(written)
+        guard case .named(let n) = t, isClass(t) else {
+            throw CheckError(
+                message: "type '\(subject)' constrained to non-protocol, non-class type '\(display(t))'", at: written.at,
+                end: written.end)
+        }
+        return n
+    }
+
+    // The type written in the requirement `r` on `base`, and what it is:
+    // the same as an associated type, or a class that `base` inherits from.
+    mutating func toldType(_ r: AssocReq, _ base: Ty) -> (TypeRef, Ty)? {
+        switch r {
+        case .conforms:
+            return nil
+        case .same(let m, _, let written):
+            guard let t = try? memberType(base, m) else {
+                return nil
+            }
+            return (written, t)
+        case .inherits(let m, _, let written):
+            guard let t = try? memberType(base, m), case .generic(let name, _) = written.kind,
+                let c = ancestors(t).first(where: { genericBase($0) == name })
+            else {
+                return nil
+            }
+            return (written, .named(c))
+        }
     }
 
     // The protocols that the instance `inst` of the generic type `name`
@@ -579,6 +637,9 @@ extension Checker {
         }
         if let want = r.same {
             return isWritten(t, want, args)
+        }
+        if let parent = r.base {
+            return ancestors(t).contains { isWritten(.named($0), parent, args) }
         }
         return r.protocols.allSatisfy { conforms(t, $0) }
     }

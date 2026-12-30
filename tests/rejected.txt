@@ -2290,6 +2290,52 @@ struct S: Decodable {
 class A: Codable { var a = 1 }
 class B: A { var b = 2 }
 
+// a property that is unavailable: 3:11 'old' is unavailable: use x
+struct S { @available(*, unavailable, message: "use x") var old: Int { 1 } }
+print(S().old)
+
+// a function that is unavailable: 4:1 'f' is unavailable
+@available(*, unavailable)
+func f() {}
+f()
+
+// a type that is unavailable: 4:8 'A' is unavailable
+@available(*, unavailable, renamed: "B") struct A {}
+struct B {}
+let a: A? = nil
+
+// a conformance that is unavailable: 7:1 global function 'f' requires that 'S' conform to 'P'
+protocol P {}
+struct S {}
+@available(*, unavailable)
+extension S: P {}
+func f<T: P>(_ x: T) {}
+f(S())
+
+// hashing a value that cannot be: 3:22 cannot convert value of type 'N' to specified type 'AnyHashable'
+struct N {}
+let h: AnyHashable = N()
+
+// a tuple element with a label for a pack: 2:49 cannot use label with pack expansion tuple element
+func f<each T>(_ x: repeat each T) -> (Int, xs: repeat each T) { fatalError() }
+
+// an enum with a type pack: 2:6 enums cannot declare a type pack
+enum E<each T> { case a }
+
+// packs that may have different numbers of elements: 3:10 pack expansion requires that 'each T' and 'each U' have the same shape
+func f<each T, each U>(_ t: repeat each T, _ u: repeat each U) {
+    _ = (repeat (each t, each u))
+}
+
+// a pack expansion as a value: 3:9 value pack expansion can only appear inside a function argument list, tuple element, or as the expression of a for-in loop
+func f<each T>(_ t: repeat each T) {
+    _ = repeat each t
+}
+
+// a pack with a value that does not conform: 4:1 global function 'show' requires that 'N' conform to 'Equatable'
+func show<each T: Equatable>(_ x: repeat each T) {}
+struct N {}
+show(1, N())
 // an empty enum cannot be Encodable: 2:6 cannot automatically synthesize 'Encodable' conformance for empty enum 'E'
 enum E: Encodable {}
 
@@ -2311,3 +2357,18 @@ class B: A, Decodable {}
 // a superclass with a failable initializer when decoding: 3:7 type 'B' does not conform to protocol 'Decodable'
 class A { init?() {} }
 class B: A, Decodable {}
+
+// a type that inherits from another instance of a class: 4:1 global function 'f' requires that 'D' inherit from 'Base<Int>'
+class Base<T> { var v: T; init(_ v: T) { self.v = v } }
+func f<T: Base<Int>>(_ t: T) { }
+f(D("a"))
+class D: Base<String> {}
+
+// a generic struct as a constraint: 3:11 type 'T' constrained to non-protocol, non-class type 'Base<Int>'
+struct Base<T> { var v: T }
+func f<T: Base<Int>>(_ t: T) {}
+
+// an associated type that inherits from another instance: 4:8 'P' requires that 'Base<String>' inherit from 'Base<Int>'
+class Base<T> { init() {} }
+protocol P { associatedtype Box: Base<Int> }
+struct S: P { typealias Box = Base<String> }

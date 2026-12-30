@@ -159,6 +159,10 @@ extension Checker {
                 if let t = typeParams["T"] {
                     return Expr(kind: .str([.lit(printedName(t))])).placed(like: e)
                 }
+            case .name(let n) where args.isEmpty && n.hasPrefix("__ts"):
+                if let number = try layoutNumber(n, e) {
+                    return Expr(kind: .int(number)).placed(like: e)
+                }
             case .method(let recv, let m):
                 let base = try typeBase(recv, e) ?? recv
                 // `Int.init(x)` is `Int(x)`.
