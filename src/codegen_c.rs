@@ -2852,6 +2852,13 @@ impl<'a> Gen<'a> {
         } else if let Some(t) = self.throws_ret {
             let fidx = self.scope_index(|k| matches!(k, ScopeKind::Function));
             self.cleanup_error(fidx);
+            // An initializer that fails lets go of the properties it has set.
+            if self.in_init
+                && self.init_ret == "self_storage"
+                && let Some(r) = self.release_s(t, "self_storage")
+            {
+                self.line(&r);
+            }
             if t == Type::Void {
                 self.line("return;");
             } else {

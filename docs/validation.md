@@ -76,3 +76,18 @@ The features that Swift's tests use most and tinyswift lacks:
 * **Unsafe memory:** `withUnsafeBufferPointer` and its relatives.
 
 Each gives an error at compile time.
+
+One difference gives no error. Swift chooses among overloads, and among the
+members of protocol extensions, once for a generic function, by what its
+constraints promise. tinyswift compiles the function for each type, and
+chooses by that type:
+
+```swift
+func kind<T>(_ x: T) -> String { "anything" }
+func kind(_ x: Int) -> String { "an integer" }
+func ask<T>(_ x: T) -> String { kind(x) }
+
+print(ask(1)) // Swift: anything, tinyswift: an integer
+```
+
+Methods that a protocol requires are not affected. This is to be fixed.

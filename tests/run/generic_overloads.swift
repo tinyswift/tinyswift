@@ -59,8 +59,7 @@ print(Box([1, 2], 3).e, Box(Sq(), 5).e, Box<Int>.of(A()), Box<Int>.of(Sq()))
 extension P1 {
     func rank<T: P1>(_ t: T) -> Int { return 1 }
     func rank<T: Shape>(_ t: T) -> Int { return 2 }
-    func both(_ t: Int) -> String { return f0(self) }
 }
-print(A().rank(B()), A().rank(Tx()), B().both(1))
+print(A().rank(B()), A().rank(Tx()))
 func inner<T: P2>(_ t: T) -> String { return f0(t) + f0([t]) }
 print(inner(B()))

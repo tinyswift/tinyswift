@@ -463,9 +463,9 @@ extension Checker {
             }
             members += keyMembers(e.body.cases.map { $0.name }, raw, k.members)
         }
-        if here["Encodable"] != nil || here["Decodable"] != nil {
-            let encodes = here["Encodable"] != nil && !k.encodes
-            let decodes = here["Decodable"] != nil && !k.decodes
+        let encodes = here["Encodable"] != nil && !k.encodes
+        let decodes = here["Decodable"] != nil && !k.decodes
+        if encodes || decodes {
             if let d = world.types[name] {
                 if k.has("RawRepresentable") {
                     members += rawCoding(d.kind == "class", encodes, decodes)
@@ -476,16 +476,15 @@ extension Checker {
                 if world.isRaw(d) || k.has("RawRepresentable") {
                     members += rawCoding(false, encodes, decodes)
                 } else {
-                    let codes = encodes || decodes
                     let what = encodes ? "Encodable" : "Decodable"
-                    if codes && d.body.cases.isEmpty {
+                    if d.body.cases.isEmpty {
                         throw CheckError(
                             message: "cannot automatically synthesize '\(what)' conformance for empty enum '\(name)'",
                             at: d.nameAt)
                     }
                     var own = d.body.cases.map { $0.name }
                     let keys = world.keys(name, "CodingKeys")
-                    if codes && keys.found && keys.cases == nil {
+                    if keys.found && keys.cases == nil {
                         let fails = CheckError(
                             message: "type '\(name)' does not conform to protocol '\(what)'", at: d.nameAt)
                         throw fails.noted("'CodingKeys' is not an enum")
@@ -559,11 +558,10 @@ extension Checker {
         let fails = CheckError(
             message: "type '\(d.name)' does not conform to protocol '\(encodes ? "Encodable" : "Decodable")'",
             at: d.nameAt)
-        let codes = encodes || decodes
-        if codes && d.body.fields.contains(where: { $0.wrapped }) {
+        if d.body.fields.contains(where: { $0.wrapped }) {
             throw CheckError(message: "Codable types with property wrappers are not supported yet", at: d.nameAt)
         }
-        if codes && fieldOf(d.body.fields, "CodingKeys") != nil {
+        if fieldOf(d.body.fields, "CodingKeys") != nil {
             throw fails.noted("'CodingKeys' is not an enum")
         }
         if decodes, let p = d.superclass, let above = world.types[p], !(world.known[p]?.has("Decodable") ?? false),
@@ -578,10 +576,10 @@ extension Checker {
             types.append(keysEnum("CodingKeys", keys))
         } else if let cases = declared.cases {
             keys = cases
-        } else if codes {
+        } else {
             throw fails.noted("'CodingKeys' is not an enum")
         }
-        if codes && keys.contains(where: { fieldOf(fields, $0) == nil }) {
+        if keys.contains(where: { fieldOf(fields, $0) == nil }) {
             throw fails
         }
         if decodes {

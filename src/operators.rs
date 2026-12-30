@@ -303,7 +303,8 @@ impl Table {
         let limit = below.iter().map(|g| self.groups[*g].level).min().unwrap_or(u32::MAX);
         let next = self.groups.iter().map(|g| g.level).filter(|l| *l > from).min();
         let to = limit.min(next.unwrap_or(from + 2 * STEP));
-        let level = if from == 0 { limit - 1 } else { from + (to.max(from) - from) / 2 };
+        // A group without relations leaves room for groups above it.
+        let level = if from == 0 { limit.min(u32::MAX / 2) - 1 } else { from + (to.max(from) - from) / 2 };
         self.groups.push(Group { name: d.name, assoc: d.assoc, level, above });
         Ok(())
     }

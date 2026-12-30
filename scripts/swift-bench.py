@@ -96,8 +96,11 @@ def run_file(name, options):
     os.makedirs(path)
     with open(os.path.join(options.swift, "benchmark", "single-source", name + ".swift")) as f:
         source = f.read()
-    # A module of several files is called `main` here.
-    source = re.sub(r"(?m)^import TestsUtils\b", "", source).replace(name + ".", "main.")
+    source = re.sub(r"(?m)^import TestsUtils\b", "", source)
+    # A module of several files is called `main` here. Some have a type with
+    # the module's name.
+    if not re.search(rf"\b(class|struct|enum) {name}\b", source):
+        source = source.replace(name + ".", "main.")
     with open(os.path.join(path, name + ".swift"), "w") as f:
         f.write(source)
     shutil.copy(os.path.join(SUITE, "TestsUtils.swift"), path)

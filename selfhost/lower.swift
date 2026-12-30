@@ -149,6 +149,8 @@ struct Frame {
     // The result's type, and the variables returned after it.
     var ret = Ty.void
     var finals: [Int] = []
+    // Whether the first of them is the value an initializer makes.
+    var makesSelf = false
     var isMain = false
     // The error type of `throws(E)`.
     var errorType: Ty? = nil
@@ -1189,6 +1191,7 @@ final class Lower {
         if isInit, let o = b.owner, !info(o).isClass {
             // Another initializer gives the defaults if this one calls it.
             finals.append(local("self", delegates ? unset(o) : try blank(o), true))
+            f.makesSelf = true
         }
         for k in 0..<d.params.count {
             let p = d.params[k]
@@ -1250,8 +1253,9 @@ final class Lower {
         try statements(same(f.ret, .void) ? stmts : returningBranches(stmts))
     }
 
-    // Returns `v` (an owned value, or nothing), or throws `error`.
-    func leave(_ v: Val, _ error: Int = -1) throws {
+    // Returns `v` (an owned value, or nothing), or throws `error`. An
+    // initializer that `failed` lets go of the properties it has set.
+    func leave(_ v: Val, _ error: Int = -1, failed: Bool = false) throws {
         if f.dead {
             terminate("unreachable")
             return
@@ -1275,6 +1279,11 @@ final class Lower {
             if l.cell {
                 store(raw(uid), 16, zero(l.ty))
                 release(raw(uid))
+            }
+            if failed && f.makesSelf && uid == f.finals[0] {
+                drop(Val(id: x.id, ty: l.ty, owned: true))
+                results.append(zero(l.ty))
+                continue
             }
             results.append(x.id)
         }
@@ -1427,7 +1436,7 @@ final class Lower {
         } else if f.isMain {
             trap("Error raised at top level")
         } else {
-            try leave(voidVal, defers ? takeError().id : -1)
+            try leave(voidVal, defers ? takeError().id : -1, failed: true)
         }
     }
 

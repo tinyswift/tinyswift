@@ -54,7 +54,9 @@ null Int Cannot get value of type Int -- found null value instead
 corrupted The given data was not valid JSON.
 corrupted Cannot initialize Tag from invalid String value huge
 mismatch Dictionary<String, Any> [] Expected to decode Dictionary<String, Any> but found an array instead.
-"top" 5 [] [
+"top" 5 [
+
+] [
   1,
   2.5,
   1e+100

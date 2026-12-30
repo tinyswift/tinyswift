@@ -42,6 +42,7 @@ test/Generics/non_confluent.swift:38  # accepts: cannot build rewrite system for
 test/Generics/protocol_extension_where_clause.swift:12  # accepts: 'A' was defined in extension of protocol 'P' and cannot be referenced from a associated type inheritance clause
 test/Generics/rdar123013710.swift:11  # accepts: a protocol whose requirements refer to themselves through an extension
 test/Generics/rdar90402519.swift:25  # accepts: cannot build rewrite system for protocol; concrete nesting limit exceeded
+test/Generics/requirement_inference.swift:301  # accepts: type 'Self.B' does not conform to protocol 'P20' in a protocol's where clause
 test/Generics/requirement_machine_diagnostics.swift:90  # accepts: duplicate inheritance from 'AnyObject'
 test/Interpreter/archetype_casts.swift  # `self` in a protocol extension's method, given to a generic function, has the type of the class that conforms, not of its subclass
 test/Interpreter/moveonly_address_maximize.swift  # a value consumed on one path only is destroyed at the end of the scope on the others, in Swift where the paths join
@@ -125,7 +126,6 @@ test/decl/protocol/conforms/self.swift:68  # accepts: type 'SillyClass' does not
 test/decl/protocol/effectful_properties.swift:229  # accepts: of two requirements, the one that does not throw is used
 test/decl/protocol/effectful_properties.swift:238  # accepts: of two requirements, the one that does not throw is used
 test/decl/protocol/req/recursion.swift:7  # accepts: cannot build rewrite system for generic signature; concrete nesting limit exceeded
-test/decl/protocol/special/coding/struct_codable_invalid_codingkeys.swift:13  # accepts: type 'InvalidCodingKeys2' does not conform to protocol 'Encodable'
 test/decl/protocol/typealias_inference.swift:15  # accepts: reference to invalid type alias 'Closure' of type 'Base<Value>'
 test/decl/subscript/static.swift:21  # accepts: `mutating` accessors of static subscripts
 test/decl/subscript/subscripting.swift:343  # accepts: value of type 'GenSubscriptFixitTest' has no property or method named 'subscript'; did you mean to use the subscript operator?

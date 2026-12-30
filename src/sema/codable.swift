@@ -152,10 +152,23 @@ struct __CodingIndex: CodingKey {
     }
 }
 
+// Where a value is: its key, and where what it is in is. (Not the node of
+// that, which owns the ones in it.)
+final class __CodingPlace {
+    let outer: __CodingPlace?
+    let key: any CodingKey
+    init(_ outer: __CodingPlace?, _ key: any CodingKey) {
+        self.outer = outer
+        self.key = key
+    }
+}
+
 // A JSON value that is being made, and the encoder that makes it.
 final class __JSONNode: Encoder {
-    let parent: __JSONNode?
+    let outer: __CodingPlace?
     let key: (any CodingKey)?
+    // Its own place, once something in it needs that.
+    var place: __CodingPlace? = nil
     let snakeCase: Bool
     // 0: nothing yet, 1: `text`, 2: an object, 3: an array, 4: the string
     // `text`.
@@ -164,20 +177,30 @@ final class __JSONNode: Encoder {
     var keys: [String] = []
     var kids: [__JSONNode] = []
 
-    init(_ parent: __JSONNode?, _ key: (any CodingKey)?, snakeCase: Bool) {
-        self.parent = parent
+    init(_ outer: __CodingPlace?, _ key: (any CodingKey)?, snakeCase: Bool) {
+        self.outer = outer
         self.key = key
         self.snakeCase = snakeCase
     }
     var codingPath: [any CodingKey] {
         var path: [any CodingKey] = []
-        var node = self
-        while let p = node.parent {
-            path.append(node.key!)
-            node = p
+        if let k = key {
+            path.append(k)
+        }
+        var next = outer
+        while let p = next {
+            path.append(p.key)
+            next = p.outer
         }
         path.reverse()
         return path
+    }
+    // The value of `key` in this one.
+    func inside(_ key: any CodingKey) -> __JSONNode {
+        if place == nil, let own = self.key {
+            place = __CodingPlace(outer, own)
+        }
+        return __JSONNode(place, key, snakeCase: snakeCase)
     }
     func set(_ text: String) {
         kind = 1
@@ -191,7 +214,7 @@ final class __JSONNode: Encoder {
     }
     // The value for `key`, which replaces another.
     func child(_ key: any CodingKey) -> __JSONNode {
-        let node = __JSONNode(self, key, snakeCase: snakeCase)
+        let node = inside(key)
         let name = snakeCase ? __jsonSnakeCase(key.stringValue) : key.stringValue
         for i in 0..<keys.count {
             if keys[i] == name {
@@ -205,13 +228,13 @@ final class __JSONNode: Encoder {
     }
     // One more value of a dictionary, whose keys differ.
     func entry(_ name: String) -> __JSONNode {
-        let node = __JSONNode(self, __CodingIndex(name: name), snakeCase: snakeCase)
+        let node = inside(__CodingIndex(name: name))
         keys.append(name)
         kids.append(node)
         return node
     }
     func element() -> __JSONNode {
-        let node = __JSONNode(self, __CodingIndex(index: kids.count), snakeCase: snakeCase)
+        let node = inside(__CodingIndex(index: kids.count))
         kids.append(node)
         return node
     }
@@ -259,7 +282,11 @@ final class __JSONNode: Encoder {
             }
             kids[i].write(&out, format, depth + 1)
         }
-        if pretty && !kids.isEmpty {
+        if pretty {
+            if kids.isEmpty {
+                // (As Foundation: `[`, an empty line and `]`.)
+                out += "\n"
+            }
             __jsonLine(&out, depth)
         }
         out += kind == 3 ? "]" : "}"

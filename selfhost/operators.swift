@@ -276,7 +276,8 @@ struct OperatorTable {
             found = true
         }
         let to = min(limit, next)
-        let level = from == 0 ? min(limit, 4294967295) - 1 : from + (max(to, from) - from) / 2
+        // A group without relations leaves room for groups above it.
+        let level = from == 0 ? min(limit, 2147483647) - 1 : from + (max(to, from) - from) / 2
         groups.append(PrecedenceGroup(name: d.name, assoc: d.assoc, level: level, above: above))
     }
 

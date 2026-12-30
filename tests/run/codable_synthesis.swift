@@ -8,7 +8,7 @@ final class D: C { var extra = 3 }
 struct K: Codable { var x: Int; var y = 2; var z: Double
     enum CodingKeys: String, CodingKey { case x = "ex", z } }
 struct Opt: OptionSet, Codable { let rawValue: Int }
-struct Half: Encodable { var a: Int; func encode(to e: any Encoder) throws { var c = e.container(keyedBy: CodingKeys.self); try c.encode(a + 1, forKey: .a) } }
+struct Half: Encodable { var a: Int; enum CodingKeys: CodingKey { case a }; func encode(to e: any Encoder) throws { var c = e.container(keyedBy: CodingKeys.self); try c.encode(a + 1, forKey: .a) } }
 struct Pair<A, B> { var a: A; var b: B }
 extension Pair: Codable where A: Codable, B: Codable {}
 let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]

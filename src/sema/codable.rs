@@ -443,8 +443,7 @@ pub(super) fn synthesize(program: &mut Program, access: &access::Access) -> Resu
         }
         let encodes = here.contains("Encodable") && !k.encodes;
         let decodes = here.contains("Decodable") && !k.decodes;
-        let generates = here.contains("Encodable") || here.contains("Decodable");
-        if generates {
+        if encodes || decodes {
             let fails = |note: Option<&str>| {
                 let place = match decl {
                     Item::Struct(s) => s.name_span,
@@ -472,11 +471,11 @@ pub(super) fn synthesize(program: &mut Program, access: &access::Access) -> Resu
                     add.members += &raw_members(s.is_class, encodes, decodes);
                 }
                 Item::Struct(s) => {
-                    if (encodes || decodes) && s.fields.iter().any(|f| program.wrapped.contains(&f.name_span.start)) {
+                    if s.fields.iter().any(|f| program.wrapped.contains(&f.name_span.start)) {
                         let message = "Codable types with property wrappers are not supported yet";
                         return Err(Diagnostic::error(s.name_span, message));
                     }
-                    if (encodes || decodes) && s.fields.iter().any(|f| f.name == "CodingKeys") {
+                    if s.fields.iter().any(|f| f.name == "CodingKeys") {
                         return Err(fails(Some("'CodingKeys' is not an enum")));
                     }
                     if decodes
@@ -496,19 +495,15 @@ pub(super) fn synthesize(program: &mut Program, access: &access::Access) -> Resu
                             all
                         }
                         Some(Some(keys)) => keys,
-                        Some(None) if encodes || decodes => return Err(fails(Some("'CodingKeys' is not an enum"))),
-                        Some(None) => Vec::new(),
+                        Some(None) => return Err(fails(Some("'CodingKeys' is not an enum"))),
                     };
-                    if encodes || decodes {
-                        if keys.iter().any(|k| !fields.iter().any(|f| f.name == *k)) {
-                            return Err(fails(None));
-                        }
-                        let given = |f: &FieldDecl| {
-                            keys.contains(&f.name) || f.default.is_some() || (f.mutable && is_optional(f))
-                        };
-                        if decodes && !fields.iter().all(given) {
-                            return Err(fails(None));
-                        }
+                    if keys.iter().any(|k| !fields.iter().any(|f| f.name == *k)) {
+                        return Err(fails(None));
+                    }
+                    let given =
+                        |f: &FieldDecl| keys.contains(&f.name) || f.default.is_some() || (f.mutable && is_optional(f));
+                    if decodes && !fields.iter().all(given) {
+                        return Err(fails(None));
                     }
                     note(&mut coded, keys.clone(), &|n| {
                         fields.iter().any(|f| f.name == n && (f.mutable || f.default.is_none()))
@@ -523,20 +518,20 @@ pub(super) fn synthesize(program: &mut Program, access: &access::Access) -> Resu
                     if is_raw || k.all.contains("RawRepresentable") {
                         add.members += &raw_members(false, encodes, decodes);
                     } else {
-                        if (encodes || decodes) && e.cases.is_empty() {
+                        if e.cases.is_empty() {
                             let what = if encodes { "Encodable" } else { "Decodable" };
                             let message =
                                 format!("cannot automatically synthesize '{what}' conformance for empty enum '{name}'");
                             return Err(Diagnostic::error(e.name_span, message));
                         }
                         let keys = match keys_of(name, "CodingKeys") {
-                            Some(None) if encodes || decodes => return Err(fails(Some("'CodingKeys' is not an enum"))),
+                            Some(None) => return Err(fails(Some("'CodingKeys' is not an enum"))),
                             None => {
                                 let names: Vec<&str> = e.cases.iter().map(|c| c.name.as_str()).collect();
                                 add.types.push(keys_enum("CodingKeys", &names));
                                 e.cases.iter().map(|c| c.name.clone()).collect()
                             }
-                            Some(keys) => keys.unwrap_or_default(),
+                            Some(Some(keys)) => keys,
                         };
                         for c in e.cases.iter().filter(|c| keys.contains(&c.name)) {
                             if keys_of(name, &case_keys(&c.name)).is_none() {
