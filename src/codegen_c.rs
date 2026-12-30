@@ -294,13 +294,14 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         }
     }
     g.dispatchers();
-    for (id, d) in &checked.descriptions {
+    let plain = checked.descriptions.iter().map(|(id, d)| (id, d, "description"));
+    for (id, d, name) in plain.chain(checked.debug_descriptions.iter().map(|(id, d)| (id, d, "debugDescription"))) {
         let n = struct_c_name(*id);
         let info = &checked.structs[id.0 as usize];
         let body = match d {
             Description::Field => {
                 let acc = if info.is_class { "->" } else { "." };
-                format!("ts_str s = v{acc}{}; ts_retain(s); return s;", field("description"))
+                format!("ts_str s = v{acc}{}; ts_retain(s); return s;", field(name))
             }
             Description::Getter(sym) => {
                 let owner = checked.funcs[sym].owner.map(|o| o.0).unwrap_or(*id);
@@ -310,7 +311,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
                 format!("return {f}({cast}v);")
             }
         };
-        writeln!(g.out, "static ts_str ts_desc_{n}({n} v) {{ {body} }}").unwrap();
+        writeln!(g.out, "static ts_str ts_{name}_{n}({n} v) {{ {body} }}").unwrap();
     }
     for (id, (eq, lt)) in &checked.operators {
         let ct = struct_c_name(*id);
@@ -3688,37 +3689,45 @@ impl<'a> Gen<'a> {
         self.out.push_str(&out);
     }
 
-    /// Emits the C definition of `t` (and everything it contains) once.
-    /// The prototype of `ts_desc_T`, which returns a
-    /// `CustomStringConvertible` value's description (+1).
+    /// The prototypes of the functions that return the description and the
+    /// `debugDescription` of a value (+1).
     fn description_proto(&self, id: StructId) -> String {
-        if !self.checked.descriptions.contains_key(&id) {
-            return String::new();
-        }
         let n = struct_c_name(id);
-        format!("static ts_str ts_desc_{n}({n} v);\n")
+        let mut out = String::new();
+        for (from, name) in
+            [(&self.checked.descriptions, "description"), (&self.checked.debug_descriptions, "debugDescription")]
+        {
+            if from.contains_key(&id) {
+                out.push_str(&format!("static ts_str ts_{name}_{n}({n} v);\n"));
+            }
+        }
+        out
     }
 
     /// The start of a print function that prints the description instead.
     fn description_print(&self, id: StructId, module: &str) -> String {
-        if !self.checked.descriptions.contains_key(&id) {
-            return String::new();
-        }
         let n = struct_c_name(id);
-        let print = match self.checked.nested_description(id) {
-            Nested::Plain => "ts_print_str(d_);".to_string(),
-            Nested::Type(t) => format!(
-                "if (qualified) ts_print_cstr({}); else ts_print_str(d_);",
-                c_string(&qualified_name(self.checked, module, t))
-            ),
-            Nested::Quoted => "if (qualified) ts_print_quoted(d_); else ts_print_str(d_);".to_string(),
-            Nested::Named(name) => format!(
-                "if (qualified) ts_print_cstr(\"{name}(\"); ts_print_str(d_); if (qualified) ts_print_cstr(\")\");"
-            ),
+        let print = |nested: bool| {
+            let (name, _, shown) = self.checked.shown(id, nested)?;
+            let get = format!("ts_str d_ = ts_{name}_{n}(v);");
+            let print = match shown {
+                Nested::Plain => "ts_print_str(d_);".to_string(),
+                Nested::Type(t) => format!("ts_print_cstr({});", c_string(&qualified_name(self.checked, module, t))),
+                Nested::Quoted => "ts_print_quoted(d_);".to_string(),
+                Nested::Named(name) => {
+                    format!("ts_print_cstr(\"{name}(\"); ts_print_str(d_); ts_print_cstr(\")\");")
+                }
+            };
+            Some(format!("{{ {get} {print} ts_release(d_); return; }}"))
         };
-        format!("    {{ ts_str d_ = ts_desc_{n}(v); {print} ts_release(d_); return; }}\n")
+        match (print(false), print(true)) {
+            (Some(a), Some(b)) if a == b => format!("    {a}\n"),
+            (Some(a), Some(b)) => format!("    if (qualified) {b}\n    {a}\n"),
+            _ => String::new(),
+        }
     }
 
+    /// Emits the C definition of `t` (and everything it contains) once.
     fn ensure_type(&mut self, t: Type) {
         if let Some(et) = t.array_elem() {
             // Declared up front; only the element type must be defined.
@@ -5400,12 +5409,18 @@ static void ts_print_quoted(ts_str s) {
         char c = s->data[i];
         switch (c) {
         case '"': ts_print_cstr("\\\""); break;
+        case '\'': ts_print_cstr("\\'"); break;
         case '\\': ts_print_cstr("\\\\"); break;
         case '\n': ts_print_cstr("\\n"); break;
         case '\t': ts_print_cstr("\\t"); break;
         case '\r': ts_print_cstr("\\r"); break;
         case 0: ts_print_cstr("\\0"); break;
-        default: ts_putc(c);
+        default:
+            if ((unsigned char)c >= 32 && c != 127) { ts_putc(c); break; }
+            ts_print_cstr("\\u{");
+            ts_putc((char)('0' + c / 16));
+            ts_putc("0123456789ABCDEF"[c % 16]);
+            ts_putc('}');
         }
     }
     ts_putc('"');

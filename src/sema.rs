@@ -14,10 +14,13 @@ use std::collections::{HashMap, HashSet};
 mod access;
 mod assoc;
 mod builtin_extensions;
+mod callable;
 mod concurrency;
 mod constraints;
+mod debugging;
 pub(crate) mod definite;
 mod dynamic_self;
+mod effects;
 mod exclusivity;
 mod existentials;
 mod generic_rules;
@@ -272,6 +275,8 @@ pub struct Checked {
     pub hashers: Vec<(Type, String)>,
     /// `CustomStringConvertible` types: how to get their description.
     pub descriptions: HashMap<StructId, Description>,
+    /// The same for `CustomDebugStringConvertible` and `debugDescription`.
+    pub debug_descriptions: HashMap<StructId, Description>,
     /// Unique names of `inout` parameters (pointers to the caller's storage).
     pub inout_vars: HashSet<String>,
     /// Variables some `consume` moves out of (`self` for a consuming
@@ -301,6 +306,17 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// Where the text of a value of type `id` comes from, inside another
+    /// value if `nested`: the name of the property, how to get it, and how it
+    /// shows. `None` if the value shows its members.
+    pub(crate) fn shown(&self, id: StructId, nested: bool) -> Option<(&'static str, &Description, Nested)> {
+        let plain = self.descriptions.get(&id).map(|d| ("description", d));
+        let debug = self.debug_descriptions.get(&id).map(|d| ("debugDescription", d));
+        let (name, d) = if nested { debug.or(plain) } else { plain.or(debug) }?;
+        let how = if nested && name == "description" { self.nested_description(id) } else { Nested::Plain };
+        Some((name, d, how))
+    }
+
     /// How the description of `id` shows inside another value.
     pub(crate) fn nested_description(&self, id: StructId) -> Nested {
         let Some(Description::Getter(sym)) = self.descriptions.get(&id) else { return Nested::Plain };
@@ -710,6 +726,8 @@ fn check_program(
         write_back: write_back::WriteBack::default(),
         any_setter: false,
         function_subscripts: false,
+        getter_methods: false,
+        callable_types: false,
         observed: HashSet::new(),
         direct: Direct::No,
         let_keywords: HashMap::new(),
@@ -1669,13 +1687,22 @@ fn check_program(
         }
     }
     let mut descriptions = HashMap::new();
+    let mut debug_descriptions = HashMap::new();
     for i in 0..cx.structs.len() {
         let id = StructId(i as u32);
-        if cx.struct_info(id).builtin.is_none()
-            && cx.conforms_to(cx.nominal_type(id), "CustomStringConvertible")
-            && let Some(d) = cx.description_of(id)
+        if cx.struct_info(id).builtin.is_some() {
+            continue;
+        }
+        let t = cx.nominal_type(id);
+        if cx.conforms_to(t, "CustomStringConvertible")
+            && let Some(d) = cx.description_of(id, "description")
         {
             descriptions.insert(id, d);
+        }
+        if cx.conforms_to(t, "CustomDebugStringConvertible")
+            && let Some(d) = cx.description_of(id, "debugDescription")
+        {
+            debug_descriptions.insert(id, d);
         }
     }
 
@@ -1709,7 +1736,7 @@ fn check_program(
     let implicit: Vec<String> = operators
         .values()
         .flat_map(|(eq, lt)| eq.iter().chain(lt))
-        .chain(descriptions.values().filter_map(|d| match d {
+        .chain(descriptions.values().chain(debug_descriptions.values()).filter_map(|d| match d {
             Description::Getter(s) => Some(s),
             Description::Field => None,
         }))
@@ -1742,6 +1769,7 @@ fn check_program(
         hashable,
         hashers: cx.hashers,
         descriptions,
+        debug_descriptions,
         existentials: cx.existentials,
         witnesses: cx.witnesses,
         inout_vars: cx.inout_vars,
@@ -1951,12 +1979,15 @@ fn synthesize_class_inits(s: &mut StructDecl, parent_inits: Option<Vec<FuncDecl>
             target: CallTarget::Unresolved,
         };
         let mut call = Expr::new(call, span);
+        if p.is_async {
+            call = Expr::new(ExprKind::Await(Box::new(call)), span);
+        }
         if p.throws.is_some() {
             call = Expr::new(ExprKind::Try(TryKind::Plain, Box::new(call)), span);
         }
         let body = Block { stmts: vec![Stmt { kind: StmtKind::Expr(call), span }] };
-        let (throws, generics) = (p.throws, p.generics);
-        s.methods.push(FuncDecl { throws, generics, ..synthesized(&p.name, p.params, body, true) });
+        let (throws, generics, is_async) = (p.throws, p.generics, p.is_async);
+        s.methods.push(FuncDecl { throws, generics, is_async, ..synthesized(&p.name, p.params, body, true) });
     }
     Ok(())
 }
@@ -2154,6 +2185,10 @@ struct Checker {
     any_setter: bool,
     /// Whether some subscript is a function (see `subscripts`).
     function_subscripts: bool,
+    /// Whether a property's getter is a method (effects.rs).
+    getter_methods: bool,
+    /// Whether a type has a method `callAsFunction` (callable.rs).
+    callable_types: bool,
     /// The stored properties with observers.
     observed: HashSet<(StructId, String)>,
     /// Which of them the function being checked uses without those.
@@ -2997,6 +3032,8 @@ impl Checker {
         self.any_setter |=
             (f.kind == FuncKind::Setter || f.name.starts_with(STATIC_SETTER)) && !stdlib::is_library(f.name_span);
         self.function_subscripts |= f.name == "subscript" && matches!(f.kind, FuncKind::Normal | FuncKind::Static);
+        self.getter_methods |= f.name.starts_with(crate::parser::GETTER);
+        self.callable_types |= owner.is_some() && is_named(&f.name, callable::CALL_AS_FUNCTION);
         let defaults = f.params.iter().map(|p| p.default.clone()).collect();
         if let Some(p) = f.params.iter().find(|p| p.inout && p.default.is_some()) {
             return Err(Diagnostic::error(p.span, "cannot provide default value to inout parameter"));
@@ -4638,6 +4675,12 @@ impl Checker {
                     "'super.init' isn't called on all paths before returning from initializer",
                 ));
             };
+            if parent.is_async {
+                return Err(Diagnostic::error(
+                    f.name_span,
+                    "missing call to superclass's initializer; 'super.init' is 'async' and requires an explicit call",
+                ));
+            }
             let throws = parent.throws.is_some();
             if throws && (sig.throws.is_none() || sig.rethrows) {
                 return Err(Diagnostic::error(
@@ -4967,6 +5010,12 @@ impl Checker {
                 if copy {
                     self.inout_copies.insert(name.clone());
                 }
+            }
+            StmtKind::Assign { target, op, value }
+                if let Some(call) = self.set_computed_local(target, *op, value)? =>
+            {
+                s.kind = StmtKind::Expr(call);
+                return self.stmt(s);
             }
             StmtKind::Assign { target, op: AssignOp::Compound(op), value }
                 if let Some(call) = self.own_assignment(target, *op, value)? =>
@@ -5299,12 +5348,21 @@ impl Checker {
                 // (In a class, the other one is called with this object.)
                 let own_class = |id: StructId| self.struct_info(id).is_class && !self.struct_info(id).noncopyable;
                 let object = self.in_init && self.self_ctx.is_some_and(|(id, _)| own_class(id));
+                // (With `try` and `await` around it.)
                 let mut tried = None;
-                if !object
-                    && initializers::is_self_init_call(e)
-                    && let ExprKind::Try(kind, inner) = &mut e.kind
-                {
-                    tried = Some(*kind);
+                let mut awaited = false;
+                while !object && initializers::is_self_init_call(e) {
+                    let inner = match &mut e.kind {
+                        ExprKind::Try(kind, inner) => {
+                            tried = Some(*kind);
+                            inner
+                        }
+                        ExprKind::Await(inner) => {
+                            awaited = true;
+                            inner
+                        }
+                        _ => break,
+                    };
                     *e = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
                 }
                 if let ExprKind::Call { callee: Callee::Method(recv, name, nspan), args, .. } = &mut e.kind
@@ -5325,6 +5383,7 @@ impl Checker {
                         ExprKind::Call { callee, args: std::mem::take(args), target: CallTarget::Unresolved },
                         e.span,
                     );
+                    let value = if awaited { Expr::new(ExprKind::Await(Box::new(value)), e.span) } else { value };
                     let value = match tried {
                         Some(kind) => Expr::new(ExprKind::Try(kind, Box::new(value)), e.span),
                         None => value,
@@ -6039,9 +6098,16 @@ impl Checker {
 
     /// The element type of a non-empty array literal without context.
     fn unify_elements(&mut self, elems: &mut [Expr], span: Span) -> Result<Type> {
+        // `.a` has the type of the others: `[E.b, .a]`.
+        let own = elems.iter().any(|x| !is_implicit_member(x) && !matches!(x.kind, ExprKind::Nil));
         let mut types = Vec::new();
         for x in elems.iter_mut() {
-            types.push(self.value(x, None)?);
+            let later = own && is_implicit_member(x);
+            types.push(if later { Type::Unknown } else { self.value(x, None)? });
+        }
+        let first = types.iter().copied().find(|t| !matches!(t, Type::Nil | Type::Unknown));
+        for (x, t) in elems.iter_mut().zip(&mut types).filter(|(_, t)| **t == Type::Unknown) {
+            *t = self.value(x, first)?;
         }
         let Some(mut t) = types.iter().copied().find(|t| *t != Type::Nil) else {
             return Err(Diagnostic::error(span, "'nil' requires a contextual type"));
@@ -6222,6 +6288,9 @@ impl Checker {
         self.rewrite_continuation(e, expected)?;
         self.rewrite_random(e);
         self.rewrite_hash(e);
+        self.rewrite_debug(e);
+        self.rewrite_getter(e);
+        self.rewrite_callable(e);
         if matches!(&e.kind, ExprKind::Member(_, n, _) if n == "value") {
             self.throwing_task_value(e)?;
         }
@@ -11364,9 +11433,10 @@ fn fill_defaults(
         } else if next < args.len() && args[next].label == *l {
             plan.push(Some(next));
             next += 1;
-        } else if next + 1 == args.len()
+        } else if next < args.len()
             && is_trailing_closure(&args[next])
-            && defaults[i + 1..].iter().all(Option::is_some)
+            && (i + 1..labels.len())
+                .all(|j| defaults[j].is_some() || args[next + 1..].iter().any(|a| a.label == labels[j]))
         {
             // `t.keep { ... }` for `keep(where:)`.
             args[next].label.clone_from(l);

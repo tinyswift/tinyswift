@@ -266,6 +266,9 @@ extension Checker {
 
     // `a += b` where the program has a function `+=` that suits.
     mutating func ownAssignment(_ target: Expr, _ op: String, _ value: Expr) throws -> Expr? {
+        if getterMethods, let call = try setComputedLocal(target, op, value) {
+            return call
+        }
         if functionSubscripts, let call = try setFunctionSubscript(target, op, value) {
             return call
         }

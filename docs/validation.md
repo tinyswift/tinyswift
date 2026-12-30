@@ -5,7 +5,7 @@ Swift. These checks run in CI on every pull request.
 
 | Check | What it compares with |
 | --- | --- |
-| Swift's own tests | The Swift 6.2 compiler's test suite, cut into 17,195 pieces |
+| Swift's own tests | The Swift 6.2 compiler's test suite, cut into 17,185 pieces |
 | Swift's own benchmarks | The 182 files of Swift's `benchmark/single-source`, which check their own results |
 | Swift compatibility | Every program of `tests/run` and `examples`, and hundreds of invalid ones, compiled by Swift 6.2 |
 | Differential testing | Random programs, on every back end and with Swift 6.2 |
@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 10,083 | 5,826 | 113 |
-| Unit tests of the standard library | 142 | 788 | 0 |
-| Programs whose output is checked | 55 | 176 | 2 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 10,507 | 5,387 | 128 |
+| Unit tests of the standard library | 143 | 786 | 1 |
+| Programs whose output is checked | 60 | 171 | 2 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -66,13 +66,12 @@ The features that Swift's tests use most and tinyswift lacks:
 * **Types:** optionals, tuples and functions as an `Any`, `AnyHashable`,
   `AnyObject` values, types of protocols (`P.Type`) and of objects whose
   class has subclasses as values, key paths, `Substring`,
-  `ContiguousArray`, `StaticString`, generic types nested in generic ones,
+  `ContiguousArray`, generic types nested in generic ones,
   parameter packs.
 * **Protocols:** the `Collection` family, extensions of `Sequence`,
   `CodingKey` and hand-written `Codable`, custom `StringInterpolation` types.
 * **Declarations:** `willSet` and `didSet` of variables and static
-  properties, property wrappers, result builders, macros,
-  `callAsFunction`.
+  properties, property wrappers, result builders, macros.
 * **Expressions:** `inout` in function types (so no
   `reduce(into:)`), names of types used as functions (`map(String.init)`).
 * **Patterns:** one-sided ranges (`case 1...:`), loops over `1...`.

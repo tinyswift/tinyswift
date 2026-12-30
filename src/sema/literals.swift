@@ -246,3 +246,38 @@ func __tsHashedDictionary<K: Hashable, V: Hashable>(_ values: [K: V]) -> Int {
     }
     return sum
 }
+protocol CustomDebugStringConvertible {
+    var debugDescription: String { get }
+}
+// `String(reflecting:)`, `debugPrint` and `debugDescription` of built-in
+// types call this (debugging.rs, selfhost/debugging.swift): an array shows
+// its elements that way.
+func __tsReflect<T>(_ value: T) -> String {
+    let s = "\([value])"
+    return _tsSubstring(s, 1, _tsStrCount(s) - 1)
+}
+// `Optional(x)`.
+func __tsOptional<T>(_ value: T) -> T? {
+    return value
+}
+struct StaticString: _ExpressibleByBuiltinLiteral, ExpressibleByStringLiteral, CustomStringConvertible, CustomDebugStringConvertible {
+    let __text: String
+    init(stringLiteral value: String) {
+        __text = value
+    }
+    var description: String {
+        return __text
+    }
+    var debugDescription: String {
+        return __tsReflect(__text)
+    }
+    var utf8CodeUnitCount: Int {
+        return __text.utf8.count
+    }
+    var isASCII: Bool {
+        return __text.utf8.allSatisfy { $0 < 128 }
+    }
+    var hasPointerRepresentation: Bool {
+        return true
+    }
+}

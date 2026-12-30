@@ -1,0 +1,6 @@
+true none static_string/static_string.swift 5 f()
+false é static_string/static_string.swift 6 f()
+"héllo"
+héllo héllo 6 false ["héllo"]
+true x
+abc

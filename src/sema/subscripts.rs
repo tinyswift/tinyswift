@@ -10,7 +10,7 @@ use crate::parser::SUBSCRIPT_SETTER;
 
 impl Checker {
     /// Whether the type `id` has a subscript that is a function.
-    fn has_function_subscript(&self, id: StructId, name: &str, is_static: bool) -> bool {
+    pub(super) fn has_function_subscript(&self, id: StructId, name: &str, is_static: bool) -> bool {
         let key = member_key(if is_static { FuncKind::Static } else { FuncKind::Normal }, name);
         let mut from = Some(id);
         while let Some(t) = from {
@@ -143,6 +143,6 @@ fn arguments(index: &Expr) -> Vec<Arg> {
     }
 }
 
-fn call_of(base: Expr, name: &str, args: Vec<Arg>, span: Span) -> ExprKind {
+pub(super) fn call_of(base: Expr, name: &str, args: Vec<Arg>, span: Span) -> ExprKind {
     ExprKind::Call { callee: Callee::Method(Box::new(base), name.into(), span), args, target: CallTarget::Unresolved }
 }

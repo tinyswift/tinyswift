@@ -1741,6 +1741,94 @@ var h = Hasher()
 h.combine(1)
 h.combine(Plain())
 
+// `debugDescription` of an integer: 3:9 value of type 'Int' has no member 'debugDescription'
+let n = 3
+print(n.debugDescription)
+
+// text with a value in it as a `StaticString`: 2:23 cannot convert value of type 'String' to specified type 'StaticString'
+let s: StaticString = "a\(1)"
+
+// a type without the `debugDescription` it promises: 2:8 type 'S' does not conform to protocol 'CustomDebugStringConvertible'
+struct S: CustomDebugStringConvertible {}
+
+// an async initializer called without `await`: 3:22 expression is 'async' but is not marked with 'await'
+struct S { init() async {} }
+func f() async { _ = S() }
+
+// an async initializer in a function that is not async: 3:22 'async' call in a function that does not support concurrency
+struct S { init() async {} }
+func f() { _ = await S() }
+
+// an async initializer of the superclass that is not called: 4:23 missing call to superclass's initializer; 'super.init' is 'async' and requires an explicit call
+struct S { init() async {} }
+class C { init() async {} }
+class D: C { override init() async { } }
+
+// a delegating initializer without `await`: 3:36 expression is 'async' but is not marked with 'await'
+struct S { init() async {} }
+extension S { init(a: Int) async { self.init() } }
+
+// an async initializer that another one calls: 3:30 'async' call in a function that does not support concurrency
+struct S { init() async {} }
+extension S { init(a: Int) { self.init() } }
+
+// read-only local variable: 5:5 cannot assign to value: 'x' is a get-only property
+func f() {
+    var x: Int { 1 }
+    print(x)
+    x = 2
+}
+
+// a getter that throws without try: 5:13 call can throw but is not marked with 'try'
+struct Bad: Error {}
+struct S { var v: Int { get throws { throw Bad() } } }
+func f(_ s: S) {
+    let _ = s.v
+}
+
+// an async getter without await: 4:13 expression is 'async' but is not marked with 'await'
+struct S { var v: Int { get async { 1 } } }
+func f(_ s: S) async {
+    let x = s.v
+    print(x)
+}
+
+// a mutating getter on a constant: 4:7 cannot use mutating member on immutable value: 's' is a 'let' constant
+struct S { var n = 0; var v: Int { mutating get { n += 1; return n } } }
+let s = S()
+print(s.v)
+
+// a nonmutating setter changes self: 7:13 cannot assign to property: 'self' is immutable
+struct S {
+    var n = 0
+    var v: Int {
+        get { n }
+        nonmutating set {
+            n = newValue
+        }
+    }
+}
+
+// a tuple condition that is not optional: 2:8 '?' pattern cannot match values of non-optional type '(Int, Int)'
+if let (a, b) = (1, 2) { print(a, b) }
+
+// compile-time error: 2:1 not today
+#error("not today")
+
+// an implicit member with nothing beside it: 2:12 cannot infer contextual base in reference to member 'a'
+let xs = [.a, .b]
+
+// an effectful setter: 5:9 'set' accessor is not allowed on property with 'get' accessor that is 'async' or 'throws'
+struct S {
+    var v: Int {
+        get throws { 1 }
+        set {}
+    }
+}
+
+// trailing closure with a wrong label: 3:1 no 'f' accepts the argument labels '(_:c:)'
+func f(a: () -> Void, b: () -> Void) {}
+f {} c: {}
 // a literal made from the type itself: 2:13 type 'K' does not conform to protocol 'ExpressibleByIntegerLiteral'
 final class K: ExpressibleByIntegerLiteral {
     init(integerLiteral value: K) {}

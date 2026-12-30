@@ -72,6 +72,6 @@ extension Checker {
         if own.value {
             recv = Expr.member(recv, "hashValue").placed(recv.at, end: recv.end)
         }
-        return try redirect(.method(h, "__combine"), [unlabeled(recv)], nil)
+        return try redirectValue(.method(h, "__combine"), [unlabeled(recv)], nil)
     }
 }

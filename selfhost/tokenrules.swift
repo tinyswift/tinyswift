@@ -109,6 +109,17 @@ struct TokenRules {
 
     func wordAt(_ i: Int, _ w: String) throws {
         switch w {
+        case "#error":
+            if isPunct(i + 1, "(") {
+                var message = "expected a string"
+                if case .str(let parts) = tokens[i + 2].tok {
+                    message = "expected a string without interpolation"
+                    if parts.count == 1, case .lit(let s) = parts[0] {
+                        message = s
+                    }
+                }
+                throw error(i, message)
+            }
         case "protocol", "typealias", "associatedtype":
             if !isPunct(i - 1, ".") {
                 try name(i + 1)

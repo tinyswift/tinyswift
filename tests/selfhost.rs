@@ -815,7 +815,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 36] = [
+const CHECKER: [&str; 39] = [
     "lexer.swift",
     "localtypes.swift",
     "anyvalues.swift",
@@ -826,6 +826,9 @@ const CHECKER: [&str; 36] = [
     "magic.swift",
     "literals.swift",
     "hashing.swift",
+    "debugging.swift",
+    "effects.swift",
+    "callable.swift",
     "subscripts.swift",
     "diagnostics.swift",
     "conditional.swift",
@@ -2109,6 +2112,18 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
     String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
 }
 
+/// `text` without the positions in the names that the parsers make up
+/// (`$element12`): a snippet is read as a part of different texts.
+fn without_places(text: &str) -> String {
+    let mut parts = text.split("$element");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for p in parts {
+        out.push_str("$element");
+        out.push_str(p.trim_start_matches(|c: char| c.is_ascii_digit()));
+    }
+    out
+}
+
 /// Compares the port's output with the compiler's reading of each
 /// snippet, returning how many were compared (not skipped).
 fn compare(want: &[(String, Option<String>)], got: &[String]) -> usize {
@@ -2116,7 +2131,7 @@ fn compare(want: &[(String, Option<String>)], got: &[String]) -> usize {
     let mut compared = 0;
     for ((s, want), got) in want.iter().zip(got) {
         let want = want.as_deref().unwrap_or("skip");
-        assert_eq!(got, want, "the ported parser differs on:\n{s}");
+        assert_eq!(without_places(got), without_places(want), "the ported parser differs on:\n{s}");
         compared += usize::from(want != "skip");
     }
     compared

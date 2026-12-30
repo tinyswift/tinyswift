@@ -274,6 +274,10 @@ def needed(roots, pool, everything=False):
     return [c for c in pool if id(c) in chosen]
 
 
+# An empty body of a function or getter that gives a value.
+STUB = re.compile(r"^((?!\s*protocol\b).*(?:->(?:==|[^={}\n])*|\bget\s*(?:async\s*)?(?:throws\s*)?))\{\s*\}", re.M)
+
+
 def run_lines(src):
     text = re.sub(r"\\\n\s*//\s*RUN:", " ", src)
     return re.findall(r"//\s*RUN:\s*(.*)", text)
@@ -371,6 +375,7 @@ def pieces(path, name, shim):
         if SKIPPED_OPTIONS.search(joined) or "in reasonable time" in src:
             return
         defines = re.findall(r"-D\s*(\w+)", joined)
+        types_only = "-typecheck" in joined and not re.search(r"-emit-|-c ", joined)
         errors = expected_errors(src)
         decls = [c for c in body if c.is_decl]
         for c in body:
@@ -385,6 +390,10 @@ def pieces(path, name, shim):
                     lines = {l - c.line + at for l in mine}
                 text += d.text + "\n"
                 at += d.text.count("\n") + 1
+            if types_only:
+                # Swift's type checker does not mind a missing `return`.
+                while STUB.search(text):
+                    text = STUB.sub(r"\1{ fatalError() }", text)
             yield Piece(f"{name}:{c.line}", "verify", text, lines=lines, defines=defines)
     elif m := re.search(
         r"%target-(?:run-simple-swift\S*|run-stdlib-swift\S*|run|jit-run)\b[^|&]*(?:2>&1)?\s*\|\s*%?FileCheck(.*)", joined

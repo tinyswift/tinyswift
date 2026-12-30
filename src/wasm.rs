@@ -534,9 +534,14 @@ fn core_module(m: &ir::Module, component: bool) -> Result<encode::Module, String
         ..Default::default()
     };
     // Function addresses are table indices: every module function, in
-    // order, when any address is taken.
-    let addressed =
-        m.funcs.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::FuncAddr(_)));
+    // order, when any address is taken. (A call that never happens may be
+    // left over with no address that it could use.)
+    let addressed = m
+        .funcs
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.op, Op::FuncAddr(_) | Op::CallIndirect(..)));
     if addressed {
         module.table = (0..m.funcs.len() as u32).map(|i| FIRST_USER + i).collect();
     }
