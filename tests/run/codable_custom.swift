@@ -94,7 +94,7 @@ print(dog.name, dog.breed, try text(dog))
 print(try text([1, 2] as [Wrapper]), try read([Wrapper].self, "[4]")[0])
 let bag = try read(Bag.self, "{\"q\": 1, \"r\": 2}")
 print(bag.items.sorted { $0.key < $1.key })
-let e2 = JSONEncoder(); e2.keyEncodingStrategy = .convertToSnakeCase
+let e2 = JSONEncoder(); e2.keyEncodingStrategy = .convertToSnakeCase; e2.outputFormatting = .sortedKeys
 struct Sn: Codable, Equatable { var firstName: String; var myURLValue: Int }
 let sn = Sn(firstName: "a", myURLValue: 2)
 print(String(data: try e2.encode(["k": sn]), encoding: .utf8)!)
