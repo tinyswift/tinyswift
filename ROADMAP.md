@@ -328,6 +328,12 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ `@main`, `#line`, `#function`, `#file`, `#fileID`, `#filePath` and
   `#column` (as a default argument, the caller's), `()` as a value of type
   `Void`, and Swift's rules for what a `rethrows` function may throw.
+* ✅ `debugPrint`, `debugDescription` and `String(reflecting:)`,
+  `StaticString`, `Optional(x)`, `callAsFunction`.
+* ✅ Getters that are `async`, `throws` or `mutating`, `nonmutating set`,
+  computed local variables, `async` initializers, several trailing closures.
+* ✅ `if let (a, b) = x`, `for case`, `for x: T in` and nested patterns in
+  loops; `copy x`, `Swift.Int`, `#warning` and `#error`.
 * ✅ `Set<Element: Hashable>` (a library struct over a dictionary): literals
   (`let s: Set = [1, 2]`), `Set(sequence)`, `insert`/`remove`/`contains`,
   union/intersection/subtracting/symmetricDifference (and the `form`

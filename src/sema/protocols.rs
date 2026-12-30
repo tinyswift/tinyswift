@@ -380,6 +380,13 @@ impl Checker {
                     _ => {}
                 }
             }
+            let stored: Vec<String> = match item {
+                Item::Struct(s) => {
+                    s.fields.iter().map(|f| f.name.clone()).chain(s.statics.iter().map(|f| f.name.clone())).collect()
+                }
+                Item::Enum(e) => e.statics.iter().map(|f| f.name.clone()).collect(),
+                _ => Vec::new(),
+            };
             let (name, methods, conforms, generics, fields) = match item {
                 Item::Struct(s) => {
                     let memberwise = !s.is_class && !s.noncopyable && !self.own_init.contains(&s.name);
@@ -405,6 +412,7 @@ impl Checker {
             self.check_conditions(name, generics)?;
             if let Some((_, span)) = conforms.first() {
                 self.forward_failable(name, methods, fields, &all, *span)?;
+                self.forward_getters(methods, &stored, &all, *span);
             }
             if self.extended_builtins.contains(name)
                 && let Some((_, span)) = conforms.first()
@@ -581,7 +589,7 @@ impl Checker {
             "Sequence" if self.sequence_iterator(id).is_none() => Err(fail(
                 "protocol requires function 'makeIterator()' returning an 'IteratorProtocol' type".to_string(),
             )),
-            "CustomStringConvertible" if self.description_of(id).is_none() => {
+            "CustomStringConvertible" if self.description_of(id, "description").is_none() => {
                 Err(fail("protocol requires property 'description' with type 'String'".to_string()))
             }
             "Sendable" => self.check_sendable(id, decl_name, span),
@@ -952,6 +960,7 @@ impl Checker {
         }
         let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
             return self.builtin_literal(t, p)
+                || (p == "CustomDebugStringConvertible" && self.is_library_protocol(p) && self.builtin_debug(t))
                 || match p {
                     "Equatable" => self.is_equatable(t),
                     "Hashable" => self.is_hashable(t),
@@ -1109,14 +1118,15 @@ impl Checker {
         self.stmt(s)
     }
 
-    /// How a value of type `id` produces its `description`, if it has one.
-    pub(super) fn description_of(&self, id: StructId) -> Option<Description> {
-        if let Some(g) = self.methods.get(&(id, member_key(FuncKind::Getter, "description"), vec![]))
+    /// How a value of type `id` produces its `name`, `description` or
+    /// `debugDescription`, if it has one.
+    pub(super) fn description_of(&self, id: StructId, name: &str) -> Option<Description> {
+        if let Some(g) = self.methods.get(&(id, member_key(FuncKind::Getter, name), vec![]))
             && g.ret == Type::String
         {
             return Some(Description::Getter(g.symbol.clone()));
         }
-        match self.struct_info(id).field("description") {
+        match self.struct_info(id).field(name) {
             Some((_, f)) if f.ty == Type::String => Some(Description::Field),
             _ => None,
         }

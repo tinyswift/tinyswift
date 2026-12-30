@@ -1193,28 +1193,22 @@ func _tsStrAppendFloat(_ b: Int, _ v: Float) -> Int {
 func _escape(_ c: Int) -> Int {
     let t = _intText()
     var e = 0
-    if c == 34 { e = 34 } else if c == 92 { e = 92 } else if c == 10 { e = 110 } else if c == 9 { e = 116 } else if c == 13 { e = 114 } else if c == 0 { e = 48 }
+    if c == 34 || c == 39 { e = c } else if c == 92 { e = 92 } else if c == 10 { e = 110 } else if c == 9 { e = 116 } else if c == 13 { e = 114 } else if c == 0 { e = 48 }
     if e != 0 {
         _tsStore8(t, 92)
         _tsStore8(t + 1, UInt8(e))
         return 2
     }
     if c < 32 || c == 127 {
-        // \u{1b}
-        let hex = 48
+        // \u{1B}
         _tsStore8(t, 92)
         _tsStore8(t + 1, 117)
         _tsStore8(t + 2, 123)
-        var n = 3
-        if c >= 16 {
-            let d = c / 16
-            _tsStore8(t + n, UInt8(d < 10 ? hex + d : 87 + d))
-            n += 1
-        }
-        let d = c % 16
-        _tsStore8(t + n, UInt8(d < 10 ? hex + d : 87 + d))
-        _tsStore8(t + n + 1, 125)
-        return n + 2
+        let low = c % 16
+        _tsStore8(t + 3, UInt8(48 + c / 16))
+        _tsStore8(t + 4, UInt8(low < 10 ? 48 + low : 55 + low))
+        _tsStore8(t + 5, 125)
+        return 6
     }
     return 0
 }

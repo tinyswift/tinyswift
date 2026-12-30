@@ -438,9 +438,12 @@ extension Lower {
             if nested, let t = c.metatypeOf(v.ty) {
                 return append(buffer, text(qualifiedName(t)))
             }
-            if c.conformsTo(n, "CustomStringConvertible") {
-                let s = try property(v, n, "description", .string)
-                let kind = nested ? nestedDescription(n) : ""
+            let plain = c.conformsTo(n, "CustomStringConvertible")
+            let debug = c.conformsTo(n, "CustomDebugStringConvertible")
+            if plain || debug {
+                let usesDebug = debug && (nested || !plain)
+                let s = try property(v, n, usesDebug ? "debugDescription" : "description", .string)
+                let kind = nested && !usesDebug ? nestedDescription(n) : ""
                 var r = buffer
                 if kind == "quoted" {
                     r = callRaw("rt:_tsStrAppendEscaped", [r, s.id], ["Int"])[0]

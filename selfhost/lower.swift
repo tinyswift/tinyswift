@@ -1149,7 +1149,7 @@ final class Lower {
                 c.selfType = o
                 c.inInit = isInit
                 c.direct = c.directIn(d)
-                let changes = !isClass && (sig.isMutating || isInit || d.kind == "setter")
+                let changes = !isClass && (sig.isMutating || isInit || (d.kind == "setter" && info(o).noncopyable))
                 c.selfMutating = sig.isMutating || changes
                 if isInit && !isClass {
                     // Filled in below, once the parameters have their numbers.

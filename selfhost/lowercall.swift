@@ -267,8 +267,13 @@ extension Lower {
             return p
         case .named(let n):
             let isClass = info(n).isClass
+            let getter = c.getterNamed(n, field, on: base)
+            var set = getter
+            if getter != nil {
+                set = info(n).setters.first(where: { $0.name == field }) ?? getter
+            }
             var p: Place
-            if isClass {
+            if isClass || (set != nil && c.setsElsewhere(n, set!)) {
                 let v = own(try lower(base, nil))
                 p = Place(root: .value(v), ty: bt, holds: [v])
                 if isActor(n) {
@@ -282,11 +287,7 @@ extension Lower {
             } else {
                 p = try place(base)
             }
-            if let g = c.getterNamed(n, field, on: base) {
-                var set = g
-                for s in info(n).setters where s.name == field {
-                    set = s
-                }
+            if let g = getter, let set {
                 p.steps.append(.computed(g, set, [], n, bt))
                 p.ty = g.ret
                 return p
@@ -361,8 +362,16 @@ extension Lower {
         let user = c.lastSubscript
         let bt = try typeOf(base, nil)
         if let n = c.memberOwner(bt), let r = user, let get = r.sig {
+            var set = get
+            for s in info(n).setters where s.name == get.name && s.params.count == get.params.count + 1 {
+                if sameTypes(Array(s.params[..<get.params.count]), get.params)
+                    && Array(s.labels[..<get.params.count]) == get.labels
+                {
+                    set = s
+                }
+            }
             var p: Place
-            if info(n).isClass {
+            if c.setsElsewhere(n, set) {
                 let v = own(try lower(base, nil))
                 p = Place(root: .value(v), ty: bt, holds: [v])
             } else {
@@ -373,14 +382,6 @@ extension Lower {
                 let v = own(try value(r.args[k].value, get.params[k], after: p.holds))
                 vals.append(v)
                 p.holds.append(v)
-            }
-            var set = get
-            for s in info(n).setters where s.name == get.name && s.params.count == get.params.count + 1 {
-                if sameTypes(Array(s.params[..<get.params.count]), get.params)
-                    && Array(s.labels[..<get.params.count]) == get.labels
-                {
-                    set = s
-                }
             }
             p.steps.append(.computed(get, set, vals, n, bt))
             p.ty = t
@@ -470,11 +471,18 @@ extension Lower {
                 }
             case .computed(let get, let set, let args, let n, let whole):
                 let holder = readSlot(o.slot, whole)
-                var ids = [holder.id]
+                // A `mutating get` gives the value back too.
+                let changes = get.isMutating && !info(n).isClass
+                var ids = [changes ? handOver(holder.id, holder.ty) : holder.id]
                 for a in args {
                     ids.append(a.id)
                 }
-                let r = callRaw(method(get, get.kind == "normal" ? "normal" : "getter", n), ids, [irType(get.ret)])[0]
+                let results = changes ? [irType(get.ret), irType(holder.ty)] : [irType(get.ret)]
+                let rs = callRaw(method(get, get.kind == "normal" ? "normal" : "getter", n), ids, results)
+                let r = rs[0]
+                if changes {
+                    writeSlot(o.slot, rs[1])
+                }
                 if case .foreign = o.slot {
                     drop(holder)
                 }
@@ -506,13 +514,14 @@ extension Lower {
 
     func callSetter(_ slot: Slot, _ set: Sig, _ args: [Val], _ n: String, _ v: Val) throws {
         let holder = readSlot(slot, c.selfTypeOf(n))
-        var ids = [info(n).isClass ? holder.id : handOver(holder.id, holder.ty)]
+        let elsewhere = c.setsElsewhere(n, set)
+        var ids = [elsewhere ? holder.id : handOver(holder.id, holder.ty)]
         for a in args {
             ids.append(a.id)
         }
         ids.append(v.id)
         let target = method(set, set.kind == "normal" ? "normal" : "setter", n)
-        if info(n).isClass {
+        if elsewhere {
             _ = callRaw(target, ids, [])
         } else {
             writeSlot(slot, callRaw(target, ids, [irType(holder.ty)])[0])

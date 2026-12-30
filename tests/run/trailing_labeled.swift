@@ -41,3 +41,17 @@ print(t.ticks)
 let m = Timer.make(count: 1) { print("label", $0) }
 print(m.ticks)
 print(pick(["a", "bb", "ccc"]) { $0.count > 1 })
+
+// Those between may be left out, and each may start on a line of its own.
+func three(_ x: Int = 1, a: () -> Void, b: () -> Void = {}, c: (Int) -> Int = { $0 }) {
+    a()
+    b()
+    print(c(x))
+}
+three { print("a") } b: { print("b") }
+three(5) { print("a") } c: { $0 * 2 }
+three {
+    print("q")
+}
+b: { print("z") }
+c: { $0 + 1 }

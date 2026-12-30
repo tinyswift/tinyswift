@@ -1040,7 +1040,7 @@ func withDefaults(_ cands: [Sig], _ args: [Arg], _ labels: [String]) -> ([Arg], 
                 let given = args[next]
                 out.append(passing == .autoclosure ? Arg(label: given.label, value: delayed(given.value)) : given)
                 next += 1
-            } else if next + 1 == args.count && isTrailingClosure(args[next]) && restDefaulted(c, i + 1) {
+            } else if next < args.count && isTrailingClosure(args[next]) && restGiven(c, i + 1, args, next + 1) {
                 // `t.keep { ... }` for `keep(where:)`.
                 out.append(Arg(label: c.labels[i], value: args[next].value))
                 next += 1
@@ -1073,11 +1073,12 @@ func tupleBody(_ vars: [String], _ name: String, _ body: [Stmt], _ namesAt: [Int
     return [first] + body
 }
 
-// Whether every parameter of `c` from `start` on has a default value.
-func restDefaulted(_ c: Sig, _ start: Int) -> Bool {
+// Whether every parameter of `c` from `start` on has a default value or an
+// argument with its label, from the one at `next` on.
+func restGiven(_ c: Sig, _ start: Int, _ args: [Arg], _ next: Int) -> Bool {
     var i = start
     while i < c.labels.count {
-        if c.defaults.isEmpty || c.defaults[i] == nil {
+        if (c.defaults.isEmpty || c.defaults[i] == nil) && !args[next...].contains(where: { $0.label == c.labels[i] }) {
             return false
         }
         i += 1
@@ -1374,6 +1375,9 @@ func isSuperInit(_ s: Stmt) -> Bool {
     } else if case .force(let inner) = e.kind {
         e = inner
     }
+    if case .awaitExpr(let inner) = e.kind {
+        e = inner
+    }
     if case .call(.method(let base, "init"), _) = e.kind, case .name("super") = base.kind {
         return true
     }
@@ -1385,6 +1389,9 @@ func isSuperInit(_ s: Stmt) -> Bool {
 func selfInitValue(_ e: Expr, _ t: String) -> Expr? {
     if case .tryExpr(let kind, let inner) = e.kind, kind != "optional", let value = selfInitValue(inner, t) {
         return Expr.tryExpr(kind, value).placed(like: e)
+    }
+    if case .awaitExpr(let inner) = e.kind, let value = selfInitValue(inner, t) {
+        return Expr(kind: .awaitExpr(value)).placed(like: e)
     }
     if case .force(let inner) = e.kind, let value = selfInitValue(inner, t) {
         return Expr(kind: .force(value)).placed(like: e)
@@ -1871,6 +1878,10 @@ struct Checker {
     var resolveSelf: String? = nil
     // Whether some subscript is a function (see subscripts.swift).
     var functionSubscripts = false
+    // Whether a property's getter is a method (see effects.swift).
+    var getterMethods = false
+    // Whether a type has a method `callAsFunction` (see callable.swift).
+    var callableTypes = false
     // Whether the program declares nested types.
     var hasNested = false
     // Whether the program uses `consume`.
@@ -2491,16 +2502,25 @@ struct Checker {
     // The element type of a collection literal without context: the
     // elements' common type.
     mutating func unifyElements(_ elems: [Expr]) throws -> Ty {
+        // `.a` has the type of the others: `[E.b, .a]`.
+        let own = elems.contains { !isImplicitMember($0) && !isNilLiteral($0) }
         var types: [Ty] = []
         for x in elems {
-            types.append(try value(x, nil))
+            types.append(own && isImplicitMember(x) ? .unknown : try value(x, nil))
         }
         var found: Ty? = nil
         for t in types where found == nil {
-            if case .null = t {
+            switch t {
+            case .null, .unknown:
                 continue
+            default:
+                found = t
             }
-            found = t
+        }
+        if own {
+            for k in 0..<elems.count where isImplicitMember(elems[k]) {
+                types[k] = try value(elems[k], found)
+            }
         }
         guard var t = found else {
             throw CheckError(message: "'nil' requires a contextual type")
@@ -3227,6 +3247,10 @@ struct Checker {
             if !cs.isEmpty {
                 let at = placeAt(places[name]!, 0)
                 try forwardFailable(name, &ms, memberwiseFields(item), closure, at, at + cs[0].count)
+            }
+            if !cs.isEmpty {
+                let at = placeAt(places[name]!, 0)
+                forwardGetters(item, &ms, closure, at, at + cs[0].count)
             }
             if builtin && !cs.isEmpty {
                 let at = placeAt(places[name]!, 0)
@@ -4106,6 +4130,12 @@ struct Checker {
     mutating func signature(_ f: FuncDecl, _ owner: String?) throws -> Sig {
         if isNamed(f.name, "subscript") && (f.kind == "normal" || f.kind == "static") {
             functionSubscripts = true
+        }
+        if f.name.hasPrefix(getterPrefix) {
+            getterMethods = true
+        }
+        if owner != nil && isNamed(f.name, callAsFunction) {
+            callableTypes = true
         }
         if !f.generics.isEmpty && !genericsOK {
             throw Unsupported(what: "this function")
@@ -5875,7 +5905,7 @@ struct Checker {
             }
             if m.kind == "getter" || m.kind == "setter" {
                 // A setter changes `self` in a struct or enum, not in a class.
-                sig.isMutating = m.kind == "setter" && !info.isClass
+                sig.isMutating = m.kind == "setter" && m.isMutating && !info.isClass
                 let existing = m.kind == "getter" ? info.getters : info.setters
                 for s in existing where s.name == m.name && s.labels == sig.labels {
                     // Subscripts can be overloaded by parameter type.
@@ -6073,6 +6103,12 @@ struct Checker {
             shown += (l.isEmpty ? "_" : l) + ":"
         }
         throw CheckError(message: "no subscript of '\(n)' accepts the argument labels '(\(shown))'")
+    }
+
+    // Whether `setter` of the type `s` leaves the value it is called on alone:
+    // that of a class, or a `nonmutating` one.
+    func setsElsewhere(_ s: String, _ setter: Sig) -> Bool {
+        return structs[s]!.isClass || (!setter.isMutating && setter.kind == "setter" && !structs[s]!.noncopyable)
     }
 
     func hasSetter(_ s: String, _ name: String) -> Bool {
@@ -6489,6 +6525,12 @@ struct Checker {
             let inits = structs[p]!.inits.filter { !isConvenience($0.decl) }
             for s in inits where s.labels.isEmpty && inits.count == 1 {
                 implicit = true
+                if s.isAsync {
+                    throw CheckError(
+                        message:
+                        "missing call to superclass's initializer; 'super.init' is 'async' and requires an explicit call",
+                        at: f.nameAt)
+                }
                 if s.throwsType != nil && (sig.throwsType == nil || sig.isRethrows) {
                     throw CheckError(
                         message:
@@ -7879,17 +7921,19 @@ struct Checker {
             // Subscripts can be overloaded by parameter type.
             let params = getter?.params ?? []
             var found = false
+            var elsewhere = false
             for g in structs[s]!.setters
             where g.name == name && g.labels == labels && sameTypes(Array(g.params[..<params.count]), params) {
                 if !found {
                     try useSetter(g, getter, access.at, noPlace)
                 }
                 found = true
+                elsewhere = setsElsewhere(s, g)
             }
             if !found {
                 throw CheckError(message: "cannot assign through subscript: subscript is get-only")
             }
-            if structs[s]!.isClass {
+            if elsewhere {
                 return true
             }
             do {
@@ -7935,7 +7979,7 @@ struct Checker {
             throw CheckError(message: "cannot assign to property: '\(field)' is a get-only property", at: namePlace)
         }
         try useSetter(setter, getter, access.nameAt, namePlace)
-        if structs[s]!.isClass {
+        if setsElsewhere(s, setter) {
             return true
         }
         do {
@@ -8412,6 +8456,12 @@ struct Checker {
         if functionSubscripts, let call = staticSubscript(e) {
             e = call
         }
+        if getterMethods {
+            e = calledGetter(e)
+        }
+        if callableTypes {
+            e = calledValue(e)
+        }
         // `Box<Int>.make()`, `Either<Int, String>.left(1)`: the members of
         // a generic type instance.
         switch e.kind {
@@ -8462,6 +8512,9 @@ struct Checker {
             return made
         }
         if let t = try hashing(e) {
+            return t
+        }
+        if let t = try debugging(e, expected) {
             return t
         }
         switch e.kind {
@@ -11420,7 +11473,9 @@ struct Checker {
         if case .named(let n) = t {
             return conformsTo(n, p)
         }
-        if extensionConforms(t, p) || numberConforms(t, p) || builtinLiteral(t, p) {
+        if extensionConforms(t, p) || numberConforms(t, p) || builtinLiteral(t, p)
+            || (p == "CustomDebugStringConvertible" && givenProtocols[p] != nil && builtinDebug(t))
+        {
             return true
         }
         switch p {
@@ -11536,7 +11591,7 @@ struct Checker {
                 if params.map({ $0.label ?? "" }) != labels || same.contains(where: { isNamed($0.name, failableName) }) {
                     continue
                 }
-                var made = try failableFactory(params, false, nil, false, at, end)
+                var made = try failableFactory(params, own?.isAsync ?? false, false, nil, false, at, end)
                 made.requires = own?.requires ?? []
                 forwarded.append("\(n) static \(failableName)(\(labelsText(labels)))")
                 methods.append(made)
@@ -11560,8 +11615,14 @@ struct Checker {
     // another `init?` lets out.
     mutating func chaining(_ e: Expr) throws -> Expr {
         var inner = e
-        while case .tryExpr(_, let x) = inner.kind {
-            inner = x
+        while true {
+            if case .tryExpr(_, let x) = inner.kind {
+                inner = x
+            } else if case .awaitExpr(let x) = inner.kind {
+                inner = x
+            } else {
+                break
+            }
         }
         // `super.init(...)!`: a trap instead of `nil`.
         if case .force(let call) = inner.kind, isSuperInit(.expr(call)) || (initsObject(selfType) && isSelfInit(.expr(call))) {

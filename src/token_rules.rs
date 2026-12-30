@@ -3,7 +3,7 @@
 //! not go with what follows them. The parser is lenient about these.
 
 use crate::diag::{Diagnostic, Result, Span};
-use crate::lexer::{Tok, Token};
+use crate::lexer::{StrPart, Tok, Token};
 
 /// Words that name something only in backquotes. (The others are tokens of
 /// their own.)
@@ -104,6 +104,16 @@ pub fn check(tokens: &[Token]) -> Result<()> {
             Tok::Struct | Tok::Func | Tok::Let | Tok::Var => name(next)?,
             Tok::Case if enums.last() == Some(&true) => name(next)?,
             Tok::Ident(w) => match w.as_str() {
+                "#error" if is(next, &Tok::LParen) => {
+                    let message = match tokens.get(i + 2).map(|t| &t.tok) {
+                        Some(Tok::Str(parts)) => match parts.as_slice() {
+                            [StrPart::Lit(s)] => s.as_str(),
+                            _ => "expected a string without interpolation",
+                        },
+                        _ => "expected a string",
+                    };
+                    return error(t.span, message);
+                }
                 "protocol" | "typealias" | "associatedtype" if !is(before, &Tok::Dot) => name(next)?,
                 "open" => open(tokens, i)?,
                 "final" => final_(tokens, i)?,

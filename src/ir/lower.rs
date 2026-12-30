@@ -3379,19 +3379,19 @@ impl<'a> FnBuilder<'a> {
 
     /// Prints the description of a `CustomStringConvertible` value.
     fn print_description(&mut self, t: Type, id: StructId, v: &[Value], nested: bool) {
-        let shown = if nested { self.cx.checked.nested_description(id) } else { Nested::Plain };
+        let (property, from, shown) = self.cx.checked.shown(id, nested).expect("a description");
         if let Nested::Type(t) = shown {
             let name = crate::codegen_c::qualified_name(self.cx.checked, &self.cx.module, t);
             return self.text(&name);
         }
-        let s = match &self.cx.checked.descriptions[&id] {
+        let s = match from {
             crate::sema::Description::Getter(sym) => {
                 let name = self.cx.callee_name(sym);
                 self.emit_call(&name, v.to_vec(), &[Type::String])[0]
             }
             crate::sema::Description::Field => {
                 let info = self.cx.info(id);
-                let (idx, _) = info.field("description").expect("checked description");
+                let (idx, _) = info.field(property).expect("checked description");
                 let off = self.cx.field_offset(id, idx);
                 let s = if matches!(t, Type::Class(_)) {
                     self.emit(Type::String, Op::Load(v[0], CLASS_HEADER + 8 * off as u32))
@@ -3452,7 +3452,7 @@ impl<'a> FnBuilder<'a> {
         // printed by a function of its own.
         if let Type::Enum(id) = t
             && nested
-            && !self.cx.checked.descriptions.contains_key(&id)
+            && self.cx.checked.shown(id, true).is_none()
             && self.cx.info(id).cases.iter().any(|c| c.boxed.is_some())
         {
             return self.print_by_function(t, v.to_vec(), span);
@@ -3469,7 +3469,7 @@ impl<'a> FnBuilder<'a> {
         match t {
             _ if scalar(t) => self.print_scalar(v[0]),
             Type::String | Type::Character => self.print_string(v[0], nested),
-            Type::Struct(id) | Type::Enum(id) | Type::Class(id) if self.cx.checked.descriptions.contains_key(&id) => {
+            Type::Struct(id) | Type::Enum(id) | Type::Class(id) if self.cx.checked.shown(id, nested).is_some() => {
                 self.print_description(t, id, v, nested);
             }
             Type::Class(id) => self.print_class_name(id, v[0]),

@@ -138,6 +138,12 @@ extension Lower {
         if c.functionSubscripts, let call = c.staticSubscript(e) {
             e = call
         }
+        if c.getterMethods {
+            e = c.calledGetter(e)
+        }
+        if c.callableTypes {
+            e = c.calledValue(e)
+        }
         if !c.access.shared.isEmpty {
             e = c.renamed(e)
         }
