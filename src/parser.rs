@@ -20,6 +20,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         Some(f) => crate::conditional::resolve(tokens, &f.conditions, &f.modules)?,
         None => crate::conditional::resolve(tokens, &Default::default(), &[])?,
     };
+    let (tokens, unavailable) = crate::unavailable::drop(tokens);
+    let tokens = crate::packs::expand(tokens)?;
     let tokens = match &source {
         Some(f) => crate::modules::qualify(tokens, f),
         None => tokens,
@@ -31,7 +33,9 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let builders = builders::find(&mut tokens)?;
     let any = find_any(&tokens);
     let codable = tokens.iter().any(|t| crate::sema::CODABLE.contains(&word_of(t)));
-    let collections = tokens.iter().any(|t| crate::sema::COLLECTIONS.contains(&word_of(t)));
+    let (more, more_collections, buffers) = crate::sema::more::uses(&tokens);
+    let collections =
+        more_collections || buffers || tokens.iter().any(|t| crate::sema::COLLECTIONS.contains(&word_of(t)));
     let (mut access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
@@ -111,13 +115,17 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     program.any = any;
     program.codable = codable;
     program.collections = collections;
+    program.unavailable = unavailable;
+    program.more = more;
+    program.more_collections = more_collections;
+    program.buffers = buffers;
     Ok(program)
 }
 
 /// The first `Any`, or `any P`: what makes a value of any type one.
 fn find_any(tokens: &[Token]) -> Option<Span> {
     tokens.iter().enumerate().find_map(|(i, t)| match &t.tok {
-        Tok::Ident(n) if n == "Any" => Some(t.span),
+        Tok::Ident(n) if n == "Any" || n == "AnyHashable" => Some(t.span),
         Tok::Ident(n) if n == "any" => match tokens.get(i + 1).map(|t| &t.tok) {
             Some(Tok::Ident(p)) if !matches!(p.as_str(), "Error" | "AnyObject") => Some(t.span),
             _ => None,
@@ -605,7 +613,7 @@ fn platform_versions(tokens: &[Token], mut i: usize) -> Option<usize> {
 
 /// The end of the attribute at token `i`, if it has arguments and changes
 /// nothing: `@available` is about other platforms or, with `deprecated`,
-/// about warnings. (What it makes unavailable is not supported.)
+/// about warnings. (See `unavailable.rs` for what it makes unavailable.)
 fn no_op_attribute_end(tokens: &[Token], i: usize) -> Option<usize> {
     let Tok::Ident(name) = &tokens[i].tok else { return None };
     let is = |i: usize, tok: Tok| tokens.get(i).is_some_and(|t| t.tok == tok);
@@ -661,8 +669,10 @@ fn no_op_attribute_end(tokens: &[Token], i: usize) -> Option<usize> {
     while is(at, Tok::Comma) {
         let named = is(at + 2, Tok::Colon);
         at = match word(at + 1) {
-            "introduced" | "deprecated" if named => version_end(tokens, at + 3)?,
+            "introduced" | "deprecated" | "obsoleted" if named => version_end(tokens, at + 3)?,
             "deprecated" => at + 2,
+            // On a system of Apple's.
+            "unavailable" if !is(i + 2, Tok::Star) => at + 2,
             "message" | "renamed" if named && matches!(tokens.get(at + 3).map(|t| &t.tok), Some(Tok::Str(_))) => at + 4,
             _ => return None,
         };
@@ -1438,6 +1448,10 @@ impl Parser {
             inline_arrays,
             codable: false,
             collections: false,
+            unavailable: Default::default(),
+            more: false,
+            more_collections: false,
+            buffers: false,
             library_len: 0,
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
             final_classes: std::mem::take(&mut self.final_classes),
@@ -3809,13 +3823,7 @@ impl Parser {
                         constraints.extend(self.constraints(&aname, &mut same)?);
                     }
                 }
-                for r in same {
-                    if let AssocReq::Same(path, at, t) = r {
-                        let member = Some((path, at));
-                        let kind = RequirementKind::Same(t);
-                        wheres.push(Requirement { name: "Self".into(), span: aspan, member, kind });
-                    }
-                }
+                wheres.extend(same.into_iter().filter_map(|r| r.on("Self", aspan)));
                 let default = if self.eat(&Tok::Assign) { Some(self.type_ref()?) } else { None };
                 let own = self.where_clause(&mut [], true)?;
                 if let Some(r) = own.iter().find(|r| r.name == "Self" && r.member.is_none()) {
@@ -4416,6 +4424,11 @@ impl Parser {
                 let message = "protocols with primary associated types are not supported here yet";
                 Err(Diagnostic::error(*span, message))
             }
+            Some(AssocReq::Inherits(_, span, t)) => {
+                let TypeRefKind::Generic(name, _) = &t.kind else { unreachable!() };
+                let message = format!("'{name}<...>' is not supported as a constraint here yet");
+                Err(Diagnostic::error(*span, message))
+            }
             _ => Ok(out),
         }
     }
@@ -4463,8 +4476,10 @@ impl Parser {
         }
         self.close_angle()?;
         let Some(primary) = self.primaries.get(&name) else {
-            let message = format!("'{name}<...>' is not supported as a constraint yet");
-            return Err(Diagnostic::error(span, message));
+            // A generic class.
+            let t = TypeRef { kind: TypeRefKind::Generic(name, args), span: span.to(self.prev_span()) };
+            same.push(AssocReq::Inherits(subject.to_string(), span, t));
+            return Ok(Vec::new());
         };
         if primary.is_empty() {
             let message = format!("protocol '{name}' does not have primary associated types that can be constrained");
@@ -4518,13 +4533,7 @@ impl Parser {
                     let mut same = Vec::new();
                     let of = assoc.as_ref().map_or("", |a| a.0.as_str());
                     let all = self.constraints(of, &mut same)?;
-                    others.extend(same.into_iter().filter_map(|r| match r {
-                        AssocReq::Same(path, at, t) => {
-                            let member = Some((path, at));
-                            Some(Requirement { name: name.clone(), span, member, kind: RequirementKind::Same(t) })
-                        }
-                        AssocReq::Conforms(..) => None,
-                    }));
+                    others.extend(same.into_iter().filter_map(|r| r.on(&name, span)));
                     RequirementKind::Conforms(all)
                 };
                 others.push(Requirement { name, span, member: assoc, kind });

@@ -1,0 +1,8 @@
+true false true 1 s P(x: 1)
+AnyHashable("s")
+two 1 3
+true none
+1 false
+true false true true
+3 true false
+[AnyHashable(1), AnyHashable(2.5), AnyHashable("x")]

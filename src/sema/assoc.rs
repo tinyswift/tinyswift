@@ -339,6 +339,20 @@ impl Checker {
                             }
                         }
                     }
+                    AssocReq::Inherits(m, mspan, class) => {
+                        let t = self.member_type(base, m, *mspan)?;
+                        let mut scope = outer.clone();
+                        scope.extend(bound.iter().map(|(n, t)| (n.clone(), *t)));
+                        let saved = std::mem::replace(&mut self.type_params, scope);
+                        let subject = if m.is_empty() { g.name.clone() } else { format!("{}.{m}", g.name) };
+                        let class = self.superclass_constraint(&subject, class);
+                        self.type_params = saved;
+                        let class = class?;
+                        if !self.ancestors(t).any(|c| c == class) {
+                            let message = format!("{what} requires that '{t}' inherit from '{class}'");
+                            return Err(Diagnostic::error(span, message));
+                        }
+                    }
                     AssocReq::Same(m, mspan, tr) => {
                         let t = self.member_type(base, m, *mspan)?;
                         let mut scope = outer.clone();

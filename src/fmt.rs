@@ -147,6 +147,7 @@ fn generics(toks: &[Token]) -> Vec<bool> {
                 | Tok::Arrow
                 | Tok::Amp
                 | Tok::Op(BinOp::BitAnd)
+                | Tok::Repeat
                 | Tok::Tilde => {}
                 // `InlineArray<3, Int>`: a count.
                 Tok::Int(_) if k == i + 1 => {}

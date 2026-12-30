@@ -1,0 +1,8 @@
+shape 4 1 fine shape 3 1 square
+["shape 4", "shape 4"]
+4
+shape 4 1
+B req,ext hi,ext p,ext st
+B req,ext hi,ext p
+P2 hi ext hi P2 hi ext hi ext req,ext hi,ext p
+any int

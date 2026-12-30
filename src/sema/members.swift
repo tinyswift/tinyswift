@@ -674,3 +674,123 @@ func preconditionFailure(_ message: @autoclosure () -> String = "") -> Never {
     let text = message()
     fatalError(text)
 }
+// Pointers.
+func __UnsafePointer_successor<T>(_ p: UnsafePointer<T>) -> UnsafePointer<T> {
+    return p + 1
+}
+func __UnsafePointer_predecessor<T>(_ p: UnsafePointer<T>) -> UnsafePointer<T> {
+    return p - 1
+}
+func __UnsafePointer_distance<T>(_ p: UnsafePointer<T>, to end: UnsafePointer<T>) -> Int {
+    return UnsafeRawPointer(p).distance(to: UnsafeRawPointer(end)) / __tsStride(p)
+}
+func __UnsafeMutablePointer_successor<T>(_ p: UnsafeMutablePointer<T>) -> UnsafeMutablePointer<T> {
+    return p + 1
+}
+func __UnsafeMutablePointer_predecessor<T>(_ p: UnsafeMutablePointer<T>) -> UnsafeMutablePointer<T> {
+    return p - 1
+}
+func __UnsafeMutablePointer_move<T>(_ p: UnsafeMutablePointer<T>) -> T {
+    return p.pointee
+}
+func __UnsafeMutablePointer_deinitialize<T>(_ p: UnsafeMutablePointer<T>, count: Int = 1) -> UnsafeMutableRawPointer {
+    return UnsafeMutableRawPointer(p)
+}
+func __UnsafeMutablePointer_update<T>(_ p: UnsafeMutablePointer<T>, repeating value: T, count: Int) {
+    p.initialize(repeating: value, count: count)
+}
+func __UnsafeMutablePointer_update<T>(_ p: UnsafeMutablePointer<T>, from source: UnsafePointer<T>, count: Int) {
+    if Int(bitPattern: UnsafeRawPointer(source)) < Int(bitPattern: UnsafeRawPointer(p)) {
+        for i in (0..<count).reversed() {
+            p[i] = source[i]
+        }
+    } else {
+        for i in 0..<count {
+            p[i] = source[i]
+        }
+    }
+}
+func __UnsafeMutablePointer_initialize<T>(_ p: UnsafeMutablePointer<T>, from source: UnsafePointer<T>, count: Int) {
+    p.update(from: source, count: count)
+}
+func __UnsafeMutablePointer_moveInitialize<T>(
+    _ p: UnsafeMutablePointer<T>, from source: UnsafeMutablePointer<T>, count: Int
+) {
+    p.update(from: source, count: count)
+}
+func __UnsafeMutablePointer_moveUpdate<T>(
+    _ p: UnsafeMutablePointer<T>, from source: UnsafeMutablePointer<T>, count: Int
+) {
+    p.update(from: source, count: count)
+}
+func __UnsafeMutablePointer_withMemoryRebound<T, U, R>(
+    _ p: UnsafeMutablePointer<T>, to type: U.Type, capacity: Int, _ body: (UnsafeMutablePointer<U>) throws -> R
+) rethrows -> R {
+    return try body(UnsafeMutableRawPointer(p).assumingMemoryBound(to: U.self))
+}
+func __UnsafePointer_withMemoryRebound<T, U, R>(
+    _ p: UnsafePointer<T>, to type: U.Type, capacity: Int, _ body: (UnsafePointer<U>) throws -> R
+) rethrows -> R {
+    return try body(UnsafeRawPointer(p).assumingMemoryBound(to: U.self))
+}
+func __UnsafeRawPointer_advanced(_ p: UnsafeRawPointer, by n: Int) -> UnsafeRawPointer {
+    return UnsafeRawPointer(p.assumingMemoryBound(to: UInt8.self) + n)
+}
+func __UnsafeRawPointer_distance(_ p: UnsafeRawPointer, to end: UnsafeRawPointer) -> Int {
+    return Int(bitPattern: end) - Int(bitPattern: p)
+}
+func __UnsafeRawPointer_load<T>(_ p: UnsafeRawPointer, fromByteOffset offset: Int = 0, as type: T.Type) -> T {
+    return p.advanced(by: offset).assumingMemoryBound(to: T.self).pointee
+}
+func __UnsafeRawPointer_loadUnaligned<T>(_ p: UnsafeRawPointer, fromByteOffset offset: Int = 0, as type: T.Type) -> T {
+    let from = p.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
+    let value = UnsafeMutablePointer<T>.allocate(capacity: 1)
+    defer { value.deallocate() }
+    let bytes = UnsafeMutableRawPointer(value).assumingMemoryBound(to: UInt8.self)
+    for i in 0..<__tsStride(UnsafePointer(value)) {
+        bytes[i] = from[i]
+    }
+    return value.pointee
+}
+func __UnsafeMutableRawPointer_advanced(_ p: UnsafeMutableRawPointer, by n: Int) -> UnsafeMutableRawPointer {
+    return UnsafeMutableRawPointer(p.assumingMemoryBound(to: UInt8.self) + n)
+}
+func __UnsafeMutableRawPointer_storeBytes<T>(
+    _ p: UnsafeMutableRawPointer, of value: T, toByteOffset offset: Int = 0, as type: T.Type
+) {
+    let to = p.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
+    let stored = UnsafeMutablePointer<T>.allocate(capacity: 1)
+    defer { stored.deallocate() }
+    stored.pointee = value
+    let bytes = UnsafeMutableRawPointer(stored).assumingMemoryBound(to: UInt8.self)
+    for i in 0..<__tsStride(UnsafePointer(stored)) {
+        to[i] = bytes[i]
+    }
+}
+func __UnsafeMutableRawPointer_copyMemory(_ p: UnsafeMutableRawPointer, from source: UnsafeRawPointer, byteCount: Int) {
+    p.assumingMemoryBound(to: UInt8.self).update(from: source.assumingMemoryBound(to: UInt8.self), count: byteCount)
+}
+func __UnsafeMutableRawPointer_initializeMemory<T>(
+    _ p: UnsafeMutableRawPointer, as type: T.Type, repeating value: T, count: Int
+) -> UnsafeMutablePointer<T> {
+    let typed = p.assumingMemoryBound(to: T.self)
+    typed.initialize(repeating: value, count: count)
+    return typed
+}
+func __UnsafeMutableRawPointer_initializeMemory<T>(
+    _ p: UnsafeMutableRawPointer, as type: T.Type, to value: T
+) -> UnsafeMutablePointer<T> {
+    let typed = p.assumingMemoryBound(to: T.self)
+    typed.initialize(to: value)
+    return typed
+}
+func __UnsafeMutableRawPointer_deallocate(_ p: UnsafeMutableRawPointer) {
+    p.assumingMemoryBound(to: UInt8.self).deallocate()
+}
+func __tsRawAllocate(byteCount: Int, alignment: Int) -> UnsafeMutableRawPointer {
+    precondition(alignment <= 16 || alignment & (alignment - 1) == 0, "alignment is not a power of two")
+    return UnsafeMutableRawPointer(UnsafeMutablePointer<UInt8>.allocate(capacity: byteCount))
+}
+func __tsStride<T>(_ p: UnsafePointer<T>) -> Int {
+    return Int(bitPattern: UnsafeRawPointer(p + 1)) - Int(bitPattern: UnsafeRawPointer(p))
+}

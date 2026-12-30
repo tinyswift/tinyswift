@@ -168,7 +168,7 @@ impl Checker {
 
     /// How a `t` is laid out in memory, if raw spans can tell: numbers,
     /// `Bool`s and structs of those.
-    fn raw_layout(&self, t: Type) -> Option<RawLayout> {
+    pub(super) fn raw_layout(&self, t: Type) -> Option<RawLayout> {
         self.layout_inside(t, &mut Vec::new())
     }
 
@@ -308,10 +308,10 @@ impl Checker {
 
 /// How the values of a type are laid out in memory, in bytes. `stride` is
 /// from one element of an array to the next.
-struct RawLayout {
-    size: u64,
+pub(super) struct RawLayout {
+    pub(super) size: u64,
     stride: u64,
-    alignment: u64,
+    pub(super) alignment: u64,
     scalar: bool,
 }
 

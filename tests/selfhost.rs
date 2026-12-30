@@ -576,6 +576,7 @@ fn func_sexpr(f: &FuncDecl) -> Option<String> {
                     write!(s, " (conforms {m} {})", ps.join(" "))
                 }
                 AssocReq::Same(m, _, t) => write!(s, " (same {m} {})", type_sexpr(t)),
+                AssocReq::Inherits(m, _, t) => write!(s, " (inherits {m} {})", type_sexpr(t)),
             }
             .unwrap();
         }
@@ -753,6 +754,7 @@ fn item_sexpr(item: &Item) -> Option<String> {
                         ps.iter().for_each(|p| write!(s, " {}", p.0).unwrap())
                     }
                     tinyswift::ast::RequirementKind::Same(t) => write!(s, " == {}", type_sexpr(t)).unwrap(),
+                    tinyswift::ast::RequirementKind::Inherits(t) => write!(s, " inherits {}", type_sexpr(t)).unwrap(),
                 }
                 s.push(')');
             }
@@ -815,18 +817,23 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 50] = [
+const CHECKER: [&str; 56] = [
     "lexer.swift",
     "localtypes.swift",
     "fallthrough.swift",
     "observers.swift",
     "wrappers.swift",
     "builders.swift",
+    "unavailable.swift",
+    "packs.swift",
     "anyvalues.swift",
     "opening.swift",
     "genericmembers.swift",
     "metatypes.swift",
+    "memorylayout.swift",
     "superclasses.swift",
+    "unbound.swift",
+    "staticchoice.swift",
     "dynamicself.swift",
     "magic.swift",
     "literals.swift",
@@ -865,6 +872,7 @@ const CHECKER: [&str; 50] = [
     "library.swift",
     "exports.swift",
     "codable.swift",
+    "more.swift",
     "checkdump/main.swift",
 ];
 
@@ -2108,6 +2116,8 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
             "observers.swift",
             "wrappers.swift",
             "builders.swift",
+            "unavailable.swift",
+            "packs.swift",
             "operators.swift",
             "parser.swift",
             "parsedump/main.swift",

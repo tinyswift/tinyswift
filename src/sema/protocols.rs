@@ -424,6 +424,10 @@ impl Checker {
                 Item::Enum(e) => e.statics.iter().map(|f| f.name.clone()).collect(),
                 _ => Vec::new(),
             };
+            let instance = match item {
+                Item::Struct(s) => s.fields.len(),
+                _ => 0,
+            };
             let (name, methods, conforms, generics, fields) = match item {
                 Item::Struct(s) => {
                     let memberwise = !s.is_class && !s.noncopyable && !self.own_init.contains(&s.name);
@@ -491,7 +495,14 @@ impl Checker {
                             && x.requires.is_empty()
                             && (m.requires.is_empty() || self.default_of.get(&x.name_span.start) != Some(p))
                     });
-                    if !has_own {
+                    // `let count: Int` where the extension has a `count`, too.
+                    let (fields, statics) = stored.split_at(instance);
+                    let is_stored = match m.kind {
+                        FuncKind::Getter | FuncKind::Setter => fields.contains(&m.name),
+                        FuncKind::StaticGetter => statics.contains(&m.name),
+                        _ => false,
+                    };
+                    if !has_own && !is_stored {
                         let mut m = m.clone();
                         m.requires.splice(0..0, requires.iter().cloned());
                         methods.push(m);

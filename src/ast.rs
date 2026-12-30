@@ -201,6 +201,9 @@ impl Type {
         if let Some(i) = self.optional_inner().or(self.array_elem()).or(self.inout_type()) {
             return i.mentions(t);
         }
+        if let Some((to, _)) = self.pointer_info() {
+            return to.mentions(t);
+        }
         if let Some((k, v)) = self.dict_types() {
             return k.mentions(t) || v.mentions(t);
         }
@@ -1175,6 +1178,8 @@ impl Requirement {
 pub enum RequirementKind {
     Conforms(Vec<(String, Span)>),
     Same(TypeRef),
+    /// `T: Base<Int>`, an instance of a generic class.
+    Inherits(TypeRef),
 }
 
 /// A generic parameter and the protocols it must conform to.
@@ -1327,15 +1332,30 @@ pub struct AssocType {
 pub enum AssocReq {
     Conforms(String, Span, Vec<(String, Span)>),
     Same(String, Span, TypeRef),
+    /// `T: Base<Int>`, an instance of a generic class.
+    Inherits(String, Span, TypeRef),
 }
 
 impl AssocReq {
+    /// The same as a requirement on `name`; `None` for `P & Q`.
+    pub fn on(self, name: &str, span: Span) -> Option<Requirement> {
+        let (path, at, kind) = match self {
+            AssocReq::Conforms(..) => return None,
+            AssocReq::Same(path, at, t) => (path, at, RequirementKind::Same(t)),
+            AssocReq::Inherits(path, at, t) => (path, at, RequirementKind::Inherits(t)),
+        };
+        let member = (!path.is_empty()).then_some((path, at));
+        Some(Requirement { name: name.into(), span, member, kind })
+    }
+
     /// What this says about the associated types of the associated type `a`.
     pub fn within(&self, a: &str) -> Option<AssocReq> {
         let rest = |path: &str| Some(path.strip_prefix(a)?.strip_prefix('.')?.to_string());
         Some(match self {
             AssocReq::Conforms(path, at, ps) => AssocReq::Conforms(rest(path)?, *at, ps.clone()),
             AssocReq::Same(path, at, t) => AssocReq::Same(rest(path)?, *at, t.clone()),
+            AssocReq::Inherits(path, at, t) if path == a => AssocReq::Inherits(String::new(), *at, t.clone()),
+            AssocReq::Inherits(path, at, t) => AssocReq::Inherits(rest(path)?, *at, t.clone()),
         })
     }
 }
@@ -1486,6 +1506,13 @@ pub struct Program {
     pub codable: bool,
     /// Whether it names `Collection` or a protocol that refines it.
     pub collections: bool,
+    /// What `@available(*, unavailable)` declared.
+    pub unavailable: crate::unavailable::Names,
+    /// Whether it needs the library's `more.swift`, `more_collections.swift` and
+    /// `buffers.swift`.
+    pub more: bool,
+    pub more_collections: bool,
+    pub buffers: bool,
     /// How long the library's sources in it are, which follow each other.
     pub library_len: usize,
     /// The types declared (or extended) `@unchecked Sendable`.

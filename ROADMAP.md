@@ -292,6 +292,11 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   functions, methods, initializers and generic functions; each call that
   leaves an argument out gets its own copy of the default.
 * ✅ Variadic parameters (`func sum(_ xs: Int...)`, an array in the body)
+* ✅ Parameter packs (`func f<each T>(_ x: repeat each T)`), of functions,
+  methods, initializers, subscripts, structs, classes and aliases, with
+  `for x in repeat each xs`: one copy for each number of elements in use
+* ✅ `KeyValuePairs`, `ContiguousArray`, `AnyHashable`, `TextOutputStream`
+  with `print(to:)`, and `@available(*, unavailable)`
   and the standard `Result<Success, Failure>` (`get()`, `map`, `mapError`,
   `flatMap`); `throw .case` in a `throws(E)` function.
 * ✅ A dictionary's `Sequence` methods over `(key:, value:)` pairs
@@ -383,7 +388,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   properties, members of protocol extensions, casts between protocols,
   `AnyObject` and `any P & AnyObject` values, `weak` ones, and passing an
   `any P` to a generic parameter (implicit opening). Not yet:
-  `type(of:)` on an `any P`, `AnyHashable`, tuples and functions as `Any`.
+  `type(of:)` on an `any P`, tuples and functions as `Any`.
 * ✅ `associatedtype` (with protocol constraints): bound by a nested
   `typealias` or inferred from the members that satisfy requirements;
   `C.Item` in generic signatures and bodies, `where C.Item == T` and

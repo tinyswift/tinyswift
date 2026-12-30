@@ -256,6 +256,53 @@ extension MutableCollection {
         self[i] = self[j]
         self[j] = x
     }
+    // Moves what `isAfter` holds for behind the rest, and gives where it starts.
+    mutating func partition(by isAfter: (Element) throws -> Bool) rethrows -> Index {
+        var to = startIndex
+        var i = startIndex
+        while i != endIndex {
+            if try !isAfter(self[i]) {
+                if i != to {
+                    swapAt(i, to)
+                }
+                formIndex(after: &to)
+            }
+            formIndex(after: &i)
+        }
+        return to
+    }
+    mutating func __fill(_ xs: [Element]) {
+        var i = startIndex
+        for x in xs {
+            self[i] = x
+            formIndex(after: &i)
+        }
+    }
+}
+extension MutableCollection where Self: BidirectionalCollection {
+    mutating func reverse() {
+        var xs: [Element] = []
+        for x in self {
+            xs.append(x)
+        }
+        xs.reverse()
+        __fill(xs)
+    }
+}
+extension MutableCollection where Self: RandomAccessCollection {
+    mutating func sort(by areInIncreasingOrder: (Element, Element) throws -> Bool) rethrows {
+        var xs: [Element] = []
+        for x in self {
+            xs.append(x)
+        }
+        try xs.sort(by: areInIncreasingOrder)
+        __fill(xs)
+    }
+}
+extension MutableCollection where Self: RandomAccessCollection, Element: Comparable {
+    mutating func sort() {
+        sort { $0 < $1 }
+    }
 }
 extension RangeReplaceableCollection {
     init<S: Sequence>(_ elements: S) where S.Element == Element {
@@ -296,9 +343,25 @@ extension RangeReplaceableCollection {
         precondition(!isEmpty, "Can't remove first element from an empty collection")
         return remove(at: startIndex)
     }
+    mutating func removeFirst(_ k: Int) {
+        guard let end = index(startIndex, offsetBy: k, limitedBy: endIndex) else {
+            preconditionFailure("Can't remove more items from a collection than it contains")
+        }
+        removeSubrange(startIndex..<end)
+    }
     mutating func removeAll(keepingCapacity: Bool = false) {
         self = Self()
     }
+    mutating func removeAll(where shouldBeRemoved: (Element) throws -> Bool) rethrows {
+        var kept = Self()
+        for x in self {
+            if try !shouldBeRemoved(x) {
+                kept.append(x)
+            }
+        }
+        self = kept
+    }
+    mutating func reserveCapacity(_ n: Int) {}
     static func += <S: Sequence>(lhs: inout Self, rhs: S) where S.Element == Element {
         lhs.append(contentsOf: rhs)
     }
@@ -306,6 +369,20 @@ extension RangeReplaceableCollection {
         var all = lhs
         all.append(contentsOf: rhs)
         return all
+    }
+}
+extension RangeReplaceableCollection where Self: BidirectionalCollection {
+    mutating func removeLast() -> Element {
+        precondition(!isEmpty, "Can't remove last element from an empty collection")
+        return remove(at: index(before: endIndex))
+    }
+    mutating func removeLast(_ k: Int) {
+        for _ in 0..<k {
+            _ = removeLast()
+        }
+    }
+    mutating func popLast() -> Element? {
+        return isEmpty ? nil : removeLast()
     }
 }
 // `c[i...j]`, `c[i...]`, `c[..<j]`, `c[...j]` and `c[...]`.

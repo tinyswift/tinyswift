@@ -41,7 +41,7 @@ enum FormatRules {
     static let endsOperand: [String] = ["true", "false", "nil", "self", "init", ")", "]", "}", ">", "?", "!"]
     // What may stand between the `<` and `>` of generic arguments, besides
     // names.
-    static let inGenerics: [String] = [",", ":", ".", "?", "!", "[", "]", "(", ")", "->", "&", "~"]
+    static let inGenerics: [String] = ["repeat", ",", ":", ".", "?", "!", "[", "]", "(", ")", "->", "&", "~"]
 }
 
 func tokenShape(_ t: Token) -> TokenShape {

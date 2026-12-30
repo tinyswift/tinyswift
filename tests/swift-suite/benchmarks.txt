@@ -2,6 +2,7 @@
 # correctly (scripts/swift-bench.py).
 Ackermann
 AngryPhonebook
+AnyHashableWithAClass
 Array2D
 ArrayLiteral
 ArrayOfGenericPOD
@@ -11,6 +12,8 @@ ArrayOfRef
 ArrayRemoveAll
 ArraySetElement
 ArraySubscript
+BitCount
+BufferFind
 COWArrayGuaranteedParameterOverhead
 Calculator
 ChainedFilterMap
@@ -25,6 +28,7 @@ DictTest3
 DictTest4
 DictTest4Legacy
 DictionaryLiteralTest
+DictionaryOfAnyHashableStrings
 DictionarySubscriptDefault
 Exclusivity
 Fibonacci
@@ -49,6 +53,7 @@ ObserverUnappliedMethod
 OpenClose
 Phonebook
 PolymorphicCalls
+PopFront
 Prims
 ProtocolDispatch
 ProtocolDispatch2

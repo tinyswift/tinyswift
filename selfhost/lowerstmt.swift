@@ -155,11 +155,9 @@ extension Lower {
         }
         var value = initial
         var annotated = ty
-        if let e = initial, let t = ty, case .array(let elems) = e.kind, !elems.isEmpty, case .name("Set") = t.kind,
-            c.isLibraryType("Set")
-        {
-            value = .call(.name("Set"), [unlabeled(e)])
-            annotated = nil
+        if let e = initial, let t = ty {
+            let (whole, own) = try c.bindUnbound(t, e)
+            (annotated, value) = (whole, own)
         }
         var want: Ty? = nil
         if let t = annotated {

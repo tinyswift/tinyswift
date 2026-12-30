@@ -102,6 +102,19 @@ extension Checker {
     // `checkProgram`, with the copies in `needed`, to which it adds those
     // that it turns out to need.
     mutating func checkCopying(_ source: File, _ standIns: StandInUses?, _ needed: inout [NeededCopy]) throws {
+        do {
+            try checkWithCopies(source, standIns, &needed)
+        } catch let error as CheckError {
+            var e = error
+            if let text = source.unavailable.explained(e.message) {
+                e.message = text
+                e.notes = []
+            }
+            throw e
+        }
+    }
+
+    mutating func checkWithCopies(_ source: File, _ standIns: StandInUses?, _ needed: inout [NeededCopy]) throws {
         if !mayNeedCopies(source.items) {
             try checkProgram(source, standIns)
             return
@@ -130,6 +143,7 @@ extension Checker {
                 next.safety = SafetyRules(noAlloc: s.noAlloc, strict: s.strict)
             }
             next.recorder = recorder
+            next.choice = choice
             recorder?.types = []
             recorder?.isOn = true
             self = next

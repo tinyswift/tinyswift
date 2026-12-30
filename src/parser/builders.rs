@@ -313,6 +313,8 @@ fn attributes(
             i += 1;
             continue;
         };
+        // (The file may end inside its type arguments.)
+        let end = end.min(tokens.len() - 1);
         marks.extend(i..end);
         let mut k = end;
         while !matches!(tokens[k].tok, Tok::Func | Tok::Var | Tok::Let | Tok::Colon | Tok::Eof)
@@ -323,7 +325,10 @@ fn attributes(
         match tokens[k].tok {
             // A parameter: see below.
             Tok::Colon => _ = own.insert(i, builder),
-            Tok::Eof => {}
+            Tok::Eof => {
+                let message = format!("expected a declaration after '@{}'", builder.0);
+                return Err(Diagnostic::error(tokens[i].span, message));
+            }
             _ => {
                 let name = if word(tokens.get(k)) == "subscript" { k } else { k + 1 };
                 let within = all.iter().rev().find(|b| b.open < i && b.end > i);

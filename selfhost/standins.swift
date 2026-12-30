@@ -26,15 +26,20 @@ struct MethodUse {
     let owner: TypeRef
     let at: Int
     let types: Chosen
+    let settles: [Int: Bool]
 }
 
 // How to use what is generic with stand-ins.
 struct StandInUses {
-    // Generic functions, by where they are named.
-    var functions: [(Int, Chosen)] = []
+    // Generic functions, by where they are named. Each use says where the
+    // functions are named whose constraints it has just as they are: what
+    // the names in these refer to does not change with the types.
+    var functions: [(Int, Chosen, [Int: Bool])] = []
     // Instances of generic types.
-    var types: [TypeRef] = []
+    var types: [(TypeRef, [Int: Bool])] = []
     var methods: [MethodUse] = []
+    // Stand-ins that have members from protocols' extensions.
+    var given: [String: [Int: Bool]] = [:]
 }
 
 // A type parameter, and what is known about it.
@@ -81,7 +86,7 @@ func standInParameter(_ name: String, _ type: TypeRef, _ at: Int) -> FuncParam {
 func mentions(_ t: TypeRef, _ n: String) -> Bool {
     var word = ""
     for c in writtenText(t) {
-        if isNameCharacter(c) {
+        if isNameCharacter(c) || c == renameMark {
             word.append(c)
             continue
         }
@@ -102,16 +107,21 @@ func signatureTypes(_ f: FuncDecl) -> [TypeRef] {
     return types
 }
 
+// The same for the same requirements.
+func requirementsKey(_ all: [TypeRequirement]) -> String {
+    var texts: [String] = []
+    for text in requirementTexts(all) where !texts.contains(text) {
+        texts.append(text)
+    }
+    return texts.sorted().joined(separator: "\n")
+}
+
 // The different sets of requirements among `all`.
 func distinctSets(_ all: [[TypeRequirement]]) -> [[TypeRequirement]] {
     var seen: [String: Bool] = [:]
     var out: [[TypeRequirement]] = []
     for set in all {
-        var texts: [String] = []
-        for text in requirementTexts(set) where !texts.contains(text) {
-            texts.append(text)
-        }
-        let key = texts.sorted().joined(separator: "\n")
+        let key = requirementsKey(set)
         if seen[key] == nil {
             seen[key] = true
             out.append(set)
@@ -141,7 +151,20 @@ func within(_ r: AssocReq, _ a: String) -> AssocReq? {
     case .same(let path, let at, let t):
         let (first, rest) = memberPath(path)
         return first == a && !rest.isEmpty ? .same(rest, at, t) : nil
+    case .inherits(let path, let at, let t):
+        let (first, rest) = memberPath(path)
+        return path == a ? .inherits("", at, t) : first == a && !rest.isEmpty ? .inherits(rest, at, t) : nil
     }
+}
+
+// The same, with `types` for the names in a class that `a` inherits from,
+// which can mention other associated types.
+func within(_ r: AssocReq, _ a: String, _ types: Chosen) -> AssocReq? {
+    let r = within(r, a)
+    if case .inherits(let path, let at, let t)? = r {
+        return .inherits(path, at, replacedNames(t, types))
+    }
+    return r
 }
 
 // `r`, which is about a sequence, with `Element` for `Iterator.Element`.
@@ -154,6 +177,8 @@ func withoutIterator(_ r: AssocReq) -> AssocReq {
         return .conforms(plain(path), at, ps)
     case .same(let path, let at, let t):
         return .same(plain(path), at, t)
+    case .inherits(let path, let at, let t):
+        return .inherits(plain(path), at, t)
     }
 }
 
@@ -181,6 +206,8 @@ struct StandInMaker {
     // use all other stand-ins.
     var equal: [Item] = []
     var count = 0
+    // How many are numbers, which have more than is known.
+    var numbers = 0
     var finalClasses: [String] = []
     var uses = StandInUses()
 
@@ -222,12 +249,23 @@ struct StandInMaker {
     // associated type of, with their protocols.
     mutating func make(_ s: Subject, _ map: Chosen, _ outer: [([String], TypeRef)]) -> TypeRef? {
         // `T: SomeClass`: a class that inherits from it.
-        let parent = s.protocols.first { classes[$0] != nil }
+        var parent = s.protocols.first { classes[$0] != nil }
+        var parentArgs: [TypeRef] = []
+        for r in s.requirements {
+            if case .inherits("", _, let t) = r, case .generic(let name, let args) = t.kind {
+                if parent != nil || classes[name] == nil {
+                    return nil
+                }
+                parent = name
+                parentArgs = args
+            }
+        }
         let inherited = inherited(parent)
         let met = closure(inherited.conforms)
         let all = closure(s.protocols).filter { !met.contains($0) }
         let at = s.at
         if let number = numberFor(all) {
+            numbers += 1
             let user = all.contains { protocols[$0] != nil }
             return user || !s.requirements.isEmpty ? nil : TypeRef.name(number).placed(at, end: noPlace)
         }
@@ -249,7 +287,7 @@ struct StandInMaker {
             return nil
         }
         count += 1
-        let name = "\(s.shown)\(renameMark)\(standInTag)\(count)"
+        let name = "\(plainMessage(s.shown))\(renameMark)\(standInTag)\(count)"
         let me = TypeRef.name(name).placed(at, end: noPlace)
         guard let requirements = allRequirements(s, name, all),
             associate(s, name, all, map, outer + [(sorted, me)], requirements)
@@ -276,11 +314,11 @@ struct StandInMaker {
             ]
         }
         body.methods = methods.filter { !inherited.members.contains($0.name) && (parent == nil || $0.kind != "init") }
-        items.append(
-                .typeDecl(
-                TypeDecl(
-                    kind: isClass ? "class" : "struct", name: name, generics: [], superclass: parent, conforms: conforms,
-                    noncopyable: s.noncopyable, body: body, nameAt: at, superclassAt: at, superclassEnd: at, conformsAt: conforms.map { _ in at })))
+        var decl = TypeDecl(
+            kind: isClass ? "class" : "struct", name: name, generics: [], superclass: parent, conforms: conforms,
+            noncopyable: s.noncopyable, body: body, nameAt: at, superclassAt: at, superclassEnd: at, conformsAt: conforms.map { _ in at })
+        decl.superclassArgs = parentArgs.map { replacedNames($0, map + [(s.name, me)]) }
+        items.append(.typeDecl(decl))
         return me
     }
 
@@ -306,6 +344,8 @@ struct StandInMaker {
                 }
                 if let t = r.same {
                     out.append(.same(path, r.at, replacedNames(t, names)))
+                } else if let t = r.base {
+                    out.append(.inherits(path, r.at, replacedNames(t, names)))
                 } else {
                     out.append(.conforms(path, r.at, r.protocols))
                 }
@@ -377,6 +417,9 @@ struct StandInMaker {
                 let (first, rest) = memberPath(m)
                 add(first, rest.isEmpty ? more : [])
             }
+            if case .inherits(let m, _, _) = r, !m.isEmpty {
+                add(memberPath(m).0, [])
+            }
         }
         for r in requirements {
             if case .same(let m, _, let t) = r, let to = ownMember(t, name), wanted[to] != nil, let more = wanted[m] {
@@ -392,7 +435,13 @@ struct StandInMaker {
         for member in names {
             let protos = wanted[member]!
             // (What is equal to it would have to be that class.)
-            if saysSame && protos.contains(where: { classes[$0] != nil }) {
+            let inherits = requirements.contains { r in
+                if case .inherits(member, _, _) = r {
+                    return true
+                }
+                return false
+            }
+            if saysSame && (inherits || protos.contains(where: { classes[$0] != nil })) {
                 return false
             }
             if !protos.allSatisfy({ knows($0) || numberProtocols.contains($0) }) {
@@ -410,7 +459,7 @@ struct StandInMaker {
             }
             let subject = Subject(
                 name: "\(s.shown).\(member)", shown: "\(s.shown).\(member)", at: s.at, protocols: protos,
-                requirements: requirements.compactMap { within($0, member) })
+                requirements: requirements.compactMap { within($0, member, types) })
             guard let t = make(subject, map, around) else {
                 return false
             }
@@ -649,7 +698,9 @@ struct StandInMaker {
                 name: g.name, shown: g.name, at: g.at, protocols: g.constraints, requirements: g.assocReqs,
                 noncopyable: g.noncopyable)
             for r in mine {
-                if r.member.isEmpty {
+                if let t = r.base {
+                    s.requirements.append(.inherits(r.member, r.member.isEmpty ? r.at : r.memberAt, t))
+                } else if r.member.isEmpty {
                     s.protocols += r.protocols
                 } else if let t = r.same {
                     s.requirements.append(.same(r.member, r.memberAt, t))
@@ -665,6 +716,8 @@ struct StandInMaker {
                 switch r {
                 case .conforms(let m, _, _), .same(let m, _, _):
                     path = m
+                case .inherits:
+                    continue
                 }
                 if path.isEmpty || path == "Type" || path.hasSuffix(".Type") {
                     return nil
@@ -695,19 +748,37 @@ struct StandInMaker {
 
     func waits(_ k: Int, _ subjects: [Subject]) -> Bool {
         for r in subjects[k].requirements {
-            if case .same(_, _, let t) = r {
+            switch r {
+            case .same(_, _, let t), .inherits(_, _, let t):
                 for i in 0..<subjects.count where i != k && mentions(t, subjects[i].name) {
                     return true
                 }
+            case .conforms:
+                break
             }
         }
         return false
     }
 
-    mutating func useMethods(_ methods: [FuncDecl], _ owner: TypeRef, _ outer: Chosen) {
+    // `functions`, unless a number has taken a stand-in's place since there
+    // were `before` of them.
+    func settles(_ before: Int, _ functions: [Int]) -> [Int: Bool] {
+        var out: [Int: Bool] = [:]
+        if numbers == before {
+            for f in functions {
+                out[f] = true
+            }
+        }
+        return out
+    }
+
+    mutating func useMethods(_ methods: [FuncDecl], _ owner: TypeRef, _ outer: Chosen, _ settled: [Int: Bool]?) {
         for m in methods where !m.generics.isEmpty {
+            let before = numbers
             if let types = parameters(m.generics, [], outer, signatureTypes(m)) {
-                uses.methods.append(MethodUse(owner: owner, at: m.nameAt, types: types))
+                let own = settled == nil || settled![m.nameAt] != nil ? [m.nameAt] : []
+                uses.methods.append(
+                    MethodUse(owner: owner, at: m.nameAt, types: types, settles: settles(before, own)))
             }
         }
     }
@@ -722,11 +793,13 @@ struct StandInMaker {
             all += e.body.methods
         }
         if generics.isEmpty {
-            useMethods(all, TypeRef.name(name).placed(at, end: noPlace), [])
+            useMethods(all, TypeRef.name(name).placed(at, end: noPlace), [], nil)
             return
         }
         var sets: [[TypeRequirement]] = [[]]
         sets += methods.map { $0.requires }
+        // The members with their constraints.
+        var constrained: [(Int, String)] = methods.map { ($0.nameAt, requirementsKey($0.requires)) }
         for e in extensions where e.copyableWhere == nil {
             var own: [TypeRequirement] = []
             let args = e.arguments ?? []
@@ -734,16 +807,22 @@ struct StandInMaker {
                 own.append(TypeRequirement(name: generics[k].name, at: args[k].at, same: args[k]))
             }
             own += e.requires
+            for m in e.body.methods {
+                constrained.append((m.nameAt, requirementsKey(own + m.requires)))
+            }
             sets.append(own)
             sets += e.body.methods.map { own + $0.requires }
         }
         for set in distinctSets(sets) {
+            let before = numbers
             guard let map = parameters(generics, set, [], []) else {
                 continue
             }
             let me = genericRef(name, generics.map { chosen(map, $0.name)! }, at)
-            uses.types.append(me)
-            useMethods(all, me, map)
+            let key = requirementsKey(set)
+            let settled = settles(before, constrained.filter { $0.1 == key }.map { $0.0 })
+            uses.types.append((me, settled))
+            useMethods(all, me, map, settled)
         }
     }
 
@@ -765,6 +844,7 @@ struct StandInMaker {
                 if let t = r.same {
                     r.same = replacedNames(t, names)
                 }
+                r.base = r.base.map { replacedNames($0, names) }
                 if r.name != "Self" && r.member.isEmpty && chosen(names, r.name) != nil {
                     r.member = r.name
                     r.memberAt = r.at
@@ -776,9 +856,23 @@ struct StandInMaker {
             if own.contains(where: { $0.name != "Self" }) {
                 continue
             }
+            let before = numbers
             if let map = parameters([me], own, [], []) {
+                let key = requirementsKey(set)
+                var alone: [Int] = []
                 for e in extensions {
-                    useMethods(e.body.methods, map[0].1, map)
+                    for m in e.body.methods where requirementsKey(e.requires + m.requires) == key {
+                        alone.append(m.nameAt)
+                    }
+                }
+                let settled = settles(before, alone)
+                if case .name(let n) = map[0].1.kind {
+                    for (at, _) in settled {
+                        uses.given[n, default: [:]][at] = true
+                    }
+                }
+                for e in extensions {
+                    useMethods(e.body.methods, map[0].1, map, settled)
                 }
             }
         }
@@ -820,7 +914,7 @@ func addStandIns(_ file: inout File, _ library: [Item]) -> StandInUses? {
         }
     }
     for item in file.items {
-        if case .typeDecl(let d) = item, d.kind != "struct" && d.generics.isEmpty && !file.finalClasses.contains(d.name) {
+        if case .typeDecl(let d) = item, d.kind != "struct" && !file.finalClasses.contains(d.name) {
             var c = Inherited(superclass: d.superclass, conforms: d.conforms)
             c.members = d.body.methods.map { $0.name } + d.body.fields.map { $0.name }
             for e in extensions[d.name] ?? [] {
@@ -833,8 +927,9 @@ func addStandIns(_ file: inout File, _ library: [Item]) -> StandInUses? {
     for item in file.items + protocols {
         switch item {
         case .function(let f) where !f.generics.isEmpty:
+            let before = maker.numbers
             if let types = maker.parameters(f.generics, [], [], signatureTypes(f)) {
-                maker.uses.functions.append((f.nameAt, types))
+                maker.uses.functions.append((f.nameAt, types, maker.settles(before, [f.nameAt])))
             }
         case .typeDecl(let d):
             maker.useType(d.name, d.nameAt, d.generics, d.body.methods, extensions[d.name] ?? [])
@@ -879,13 +974,17 @@ func isGap(_ e: Error) -> Bool {
 }
 
 extension Checker {
-    // Checks the program `source`, and then what is generic in it.
-    mutating func checkFile(_ source: File) throws {
+    // Checks the program `source`, and then what is generic in it. Adds the
+    // copies that staticchoice.swift is about.
+    mutating func checkFile(_ source: inout File) throws {
         var needed: [NeededCopy] = []
+        choice.start(source.items)
         try checkCopying(source, nil, &needed)
         var file = source
         if let uses = addStandIns(&file, library.parts["collections"] ?? []) {
             var second = Checker(library: library)
+            choice.isSecond = true
+            second.choice = choice
             do {
                 try second.checkCopying(file, uses, &needed)
             } catch {
@@ -893,36 +992,83 @@ extension Checker {
                     throw error
                 }
             }
+            if (keepBodies || recorder != nil) && choice.differs() {
+                try checkSettled(&source, &needed)
+            }
         }
+    }
+
+    // Checks `source` again, with names that refer to what they do in
+    // generic code, not to what some instance has.
+    mutating func checkSettled(_ source: inout File, _ needed: inout [NeededCopy]) throws {
+        var file = source
+        file.items = choice.withCopies(file.items)
+        var third = Checker(library: library)
+        third.keepBodies = keepBodies
+        if recorder != nil {
+            third.recorder = TypeRecorder()
+        }
+        third.choice = StaticChoice()
+        third.choice.settled = choice.settled
+        third.choice.noted = choice.noted
+        do {
+            try third.checkCopying(file, nil, &needed)
+        } catch is CheckError {
+            // (A stand-in promised too much.)
+            choice.settled = [:]
+            return
+        }
+        if let to = recorder, let new = third.recorder {
+            to.types = new.types
+            third.recorder = to
+        }
+        self = third
+        source = file
+    }
+
+    // Whether `types` has the types for `f`, which is named `at`. (Copies of a
+    // function with parameter packs have the same place.)
+    func isFor(_ f: FuncDecl, _ at: Int, _ types: Chosen) -> Bool {
+        return f.nameAt == at && f.generics.count == types.count
+            && !f.generics.contains { g in !types.contains { $0.0 == g.name } }
     }
 
     // Uses everything generic with stand-ins and checks what that makes.
     mutating func checkStandIns(_ uses: StandInUses, _ items: [Item]) throws {
-        for (at, types) in uses.functions {
-            guard let decl = genericFuncs.first(where: { $0.nameAt == at }) else {
+        for (at, types, settled) in uses.functions {
+            let from = pending.count
+            guard let decl = genericFuncs.first(where: { isFor($0, at, types) }) else {
                 continue
             }
             do {
                 try useStandIns(decl, nil, [:], types)
+                settle(from, settled)
             } catch {
                 try tolerate(error)
             }
         }
-        for t in uses.types {
+        for (t, settled) in uses.types {
             do {
+                // (Not those that something else has made.)
+                try finishInstances()
+                let from = pending.count
                 try instantiateExtended(try resolve(t))
+                try finishInstances()
+                settle(from, settled)
             } catch {
                 try tolerate(error)
             }
         }
         for m in uses.methods {
             guard let t = try? resolve(m.owner), let owner = memberOwner(t),
-                let method = (genericMethods[owner] ?? []).first(where: { $0.decl.nameAt == m.at })
+                let method = (genericMethods[owner] ?? []).first(where: { isFor($0.decl, m.at, m.types) })
             else {
                 continue
             }
+            let from = pending.count
             do {
                 try useStandIns(method.decl, owner, method.outer, m.types)
+                settle(from, m.settles)
             } catch {
                 try tolerate(error)
             }
@@ -935,6 +1081,8 @@ extension Checker {
             for m in d.body.methods {
                 do {
                     let sig = try signature(m, d.name)
+                    choice.settles = uses.given[d.name]?[m.nameAt] != nil
+                    defer { choice.settles = false }
                     try funcBody(m, sig, d.name)
                     checkedBodies.append(PendingBody(decl: m, sig: sig, types: [:], owner: d.name))
                 } catch {
@@ -944,6 +1092,14 @@ extension Checker {
         }
         try checkPending()
         try checkDefinite([], checkedBodies, never)
+    }
+
+    // Marks the instances made since there were `from` that settle what the
+    // names in them refer to.
+    mutating func settle(_ from: Int, _ settled: [Int: Bool]) {
+        for k in from..<max(from, pending.count) where settled[pending[k].decl.nameAt] != nil {
+            pending[k].settles = true
+        }
     }
 
     // Checks the bodies of the instances that were made.
@@ -959,6 +1115,8 @@ extension Checker {
             }
             do {
                 typeParams = p.types
+                choice.settles = p.settles
+                defer { choice.settles = false }
                 try funcBody(p.decl, p.sig, p.owner)
                 checkedBodies.append(p)
                 typeParams = [:]

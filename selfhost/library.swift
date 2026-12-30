@@ -370,6 +370,15 @@ extension Checker {
         }
         if source.collections && own["Collection"] == nil && own["Sequence"] == nil {
             names.append("collections")
+            if source.moreCollections {
+                names.append("moreCollections")
+            }
+            if source.buffers {
+                names.append("buffers")
+            }
+        }
+        if source.more {
+            names.append("more")
         }
         if source.imports.contains("_Volatile") {
             names.append("volatile")
@@ -512,6 +521,12 @@ extension Checker {
             return ["Dictionary"]
         case .optional:
             return ["Optional"]
+        case .pointer(let to, let mutable):
+            var raw = ""
+            if case .void = to {
+                raw = "Raw"
+            }
+            return (mutable ? ["UnsafeMutable\(raw)Pointer"] : []) + ["Unsafe\(raw)Pointer"]
         default:
             return isInteger(t) ? [display(t), "Integer"] : isNumeric(t) ? [display(t)] : []
         }
@@ -1117,7 +1132,7 @@ extension Checker {
                 return try withLock(rt, c, expected)
             }
             // A sequence's other methods are an array's, on its elements.
-            if sequenceMethods.contains(name) && sequenceIterator(s) != nil {
+            if (sequenceMethods.contains(name) || arraySequenceMethods.contains(name)) && sequenceIterator(s) != nil {
                 for sig in structs[s]!.methods where sig.name == name {
                     return nil
                 }

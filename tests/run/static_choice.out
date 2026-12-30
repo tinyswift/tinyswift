@@ -1,0 +1,10 @@
+square 2 a square square
+set shape 2
+shape 4 shape 1
+ownlist ownlist
+shape 4 a shape ["shape 4", "shape 4"]
+box
+["shape", "shape"] any any shape any shape shape
+shape 4 1
+any
+woof animal dog

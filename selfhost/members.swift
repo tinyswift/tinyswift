@@ -543,6 +543,12 @@ extension Checker {
         return name
     }
 
+    // `e` with the name of what it means, if that shares its name.
+    mutating func intended(_ e: Expr) -> Expr {
+        let e = choice.settled.isEmpty ? e : settled(e)
+        return access.shared.isEmpty ? e : renamed(e)
+    }
+
     // `e` with the name of the member it means, if that shares its name.
     mutating func renamed(_ e: Expr) -> Expr {
         let at = access.isUser(e.nameAt) ? e.nameAt : access.isUser(e.at) ? e.at : access.nameAt

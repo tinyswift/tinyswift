@@ -12,9 +12,9 @@ func verdict(_ sources: Sources, _ files: SourceFiles) -> String {
     sources.files = files
     do {
         let tokens = try fileTokens(sources.chars, files)
-        let file = try parseProgram(sources.names, sources.chars, files, library, tokens)
+        var file = try parseProgram(sources.names, sources.chars, files, library, tokens)
         var checker = Checker(library: library)
-        try checker.checkFile(file)
+        try checker.checkFile(&file)
         return "ok"
     } catch let e as Unsupported {
         return "skip: \(e.what)"

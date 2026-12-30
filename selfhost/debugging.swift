@@ -53,7 +53,8 @@ extension Checker {
                     shown.append(a)
                 }
             }
-            return try redirectValue(.name("print"), shown, nil)
+            let call = Expr.call(.name("print"), shown).placed(like: e)
+            return try printTo(call) ?? redirectValue(.name("print"), shown, nil)
         case .call(.name("String"), let args):
             guard args.count == 1, args[0].label == "reflecting" else {
                 return nil

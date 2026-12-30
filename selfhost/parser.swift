@@ -522,6 +522,15 @@ struct Stmt {
     }
 }
 
+// Types that only the programs that name one get (see more.swift).
+let moreNames = ["AnyHashable", "TextOutputStream", "MemoryLayout"]
+let moreCollectionNames = ["KeyValuePairs", "ContiguousArray"]
+// What gives or names a buffer pointer (src/sema/buffers.swift).
+let bufferNames = [
+    "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "UnsafeRawBufferPointer", "UnsafeMutableRawBufferPointer",
+    "withUnsafeBufferPointer", "withUnsafeMutableBufferPointer", "withUnsafeBytes", "withUnsafeMutableBytes",
+    "withUnsafeTemporaryAllocation", "withContiguousStorageIfAvailable",
+]
 // `Collection` and the library's protocols that refine it.
 let collectionProtocols = [
     "Collection", "BidirectionalCollection", "RandomAccessCollection", "MutableCollection",
@@ -578,6 +587,8 @@ struct TypeRequirement {
     var protocols: [String] = []
     var protocolsAt: [Int] = []
     var same: TypeRef? = nil
+    // `T: Base<Int>`, an instance of a generic class.
+    var base: TypeRef? = nil
 
     var subject: String {
         return member.isEmpty ? name : "\(name).\(member)"
@@ -599,6 +610,20 @@ struct GenericParam {
 enum AssocReq {
     case conforms(String, Int, [String])
     case same(String, Int, TypeRef)
+    // `T: Base<Int>`, an instance of a generic class.
+    case inherits(String, Int, TypeRef)
+
+    // The same as a requirement on `name`; nil for `P & Q`.
+    func on(_ name: String, _ at: Int) -> TypeRequirement? {
+        switch self {
+        case .conforms:
+            return nil
+        case .same(let path, let memberAt, let t):
+            return TypeRequirement(name: name, at: at, member: path, memberAt: memberAt, same: t)
+        case .inherits(let path, let memberAt, let t):
+            return TypeRequirement(name: name, at: at, member: path, memberAt: memberAt, base: t)
+        }
+    }
 }
 
 struct FuncParam {
@@ -795,6 +820,11 @@ struct File {
     var codable = false
     // Whether it names `Collection` or a protocol that refines it.
     var collections = false
+    // Whether it needs the library's `more.swift`, `more_collections.swift` and
+    // `buffers.swift`.
+    var more = false
+    var moreCollections = false
+    var buffers = false
     // The dependencies it imports.
     var moduleImports: [String] = []
     var moduleImportsAt: [Int] = []
@@ -808,6 +838,7 @@ struct File {
     var unsafeSpans: [(Int, Int)] = []
     var unsafeFunctions: [Int] = []
     var localTypes: [LocalType] = []
+    var unavailable = UnavailableNames()
     // Where the first `Any` is.
     var any = noPlace
     // For the files of a program together: where they start and their
@@ -1234,9 +1265,27 @@ func parseTokens(
         file.unsafeSpans = parser.unsafeSpans
         file.unsafeFunctions = unsafeFunctions(tokens)
         file.localTypes = table.localTypes
+        file.unavailable = table.unavailable
         file.any = table.any
         file.codable = tokens.contains { codableNames.contains(identText($0)) }
-        file.collections = tokens.contains { collectionProtocols.contains(identText($0)) }
+        for (i, t) in tokens.enumerated() {
+            let word = identText(t)
+            if moreNames.contains(word)
+                || (word == "to" && i + 2 < tokens.count && isPunctToken(tokens[i + 1], ":") && isPunctToken(tokens[i + 2], "&"))
+            {
+                file.more = true
+            }
+            if moreCollectionNames.contains(word) {
+                file.moreCollections = true
+            }
+            if bufferNames.contains(word) {
+                file.buffers = true
+            }
+            if collectionProtocols.contains(word) {
+                file.collections = true
+            }
+        }
+        file.collections = file.collections || file.moreCollections || file.buffers
         return file
     } catch let e as ParseError {
         throw e.placed(parser.token())
@@ -1295,7 +1344,7 @@ func platformVersions(_ tokens: [Token], _ i: Int) -> Int? {
 
 // The end of the attribute at token `i`, if it has arguments and changes
 // nothing: `@available` is about other platforms or, with `deprecated`,
-// about warnings. (What it makes unavailable is not supported.)
+// about warnings. (See unavailable.swift for what it makes unavailable.)
 func noOpAttributeEnd(_ tokens: [Token], _ i: Int) -> Int? {
     let name = identText(tokens[i])
     if !name.hasPrefix("@") || i + 4 > tokens.count || !isPunctToken(tokens[i + 1], "(") {
@@ -1346,12 +1395,12 @@ func noOpAttributeEnd(_ tokens: [Token], _ i: Int) -> Int? {
     while at + 2 < tokens.count && isPunctToken(tokens[at], ",") {
         let word = identText(tokens[at + 1])
         let named = isPunctToken(tokens[at + 2], ":")
-        if named && (word == "introduced" || word == "deprecated") {
+        if named && (word == "introduced" || word == "deprecated" || word == "obsoleted") {
             guard let end = versionEnd(tokens, at + 3) else {
                 return nil
             }
             at = end
-        } else if word == "deprecated" {
+        } else if word == "deprecated" || (word == "unavailable" && !isPunctToken(tokens[i + 2], "*")) {
             at += 2
         } else if named && (word == "message" || word == "renamed") && at + 3 < tokens.count {
             guard case .str(_) = tokens[at + 3].tok else {
@@ -3250,6 +3299,9 @@ struct Parser {
             throw ParseError(
                 message: "protocols with primary associated types are not supported here yet", at: at)
         }
+        if case .inherits(_, let at, let t)? = same.first, case .generic(let name, _) = t.kind {
+            throw ParseError(message: "'\(name)<...>' is not supported as a constraint here yet", at: at)
+        }
         return out
     }
 
@@ -3289,7 +3341,9 @@ struct Parser {
         try closeAngle()
         nameAt = start
         guard let primary = operators.primary[name] else {
-            throw ParseError(message: "'\(name)<...>' is not supported as a constraint yet", at: start)
+            // A generic class.
+            same.append(.inherits(subject, start, TypeRef.generic(name, args).placed(start, end: lastEnd())))
+            return []
         }
         if primary.isEmpty {
             throw ParseError(
@@ -4506,7 +4560,7 @@ struct Parser {
         var wheres: [TypeRequirement] = []
         for r in try whereClause(&none, true) {
             // `where Self: P` is the same as inheriting from `P`.
-            if r.name == "Self" && r.member.isEmpty && r.same == nil {
+            if r.name == "Self" && r.member.isEmpty && r.same == nil && r.base == nil {
                 parents += r.protocols
                 parentsAt += r.protocolsAt
             } else {
@@ -4548,11 +4602,7 @@ struct Parser {
                         constraintsAt += namesAt
                     }
                 }
-                for r in same {
-                    if case .same(let path, let at, let t) = r {
-                        wheres.append(TypeRequirement(name: "Self", at: place, member: path, memberAt: at, same: t))
-                    }
-                }
+                wheres += same.compactMap { $0.on("Self", place) }
                 let standard = eat("=") ? try typeRef() : nil
                 let own = try whereClause(&none, true)
                 for r in own where r.name == "Self" && r.member.isEmpty {
@@ -5692,11 +5742,7 @@ struct Parser {
                     var same: [AssocReq] = []
                     r.protocols = try constraintList(member, &same)
                     r.protocolsAt = namesAt
-                    for q in same {
-                        if case .same(let path, let at, let t) = q {
-                            others.append(TypeRequirement(name: name, at: place, member: path, memberAt: at, same: t))
-                        }
-                    }
+                    others += same.compactMap { $0.on(name, place) }
                 }
                 others.append(r)
                 if !eat(",") {
@@ -7442,6 +7488,8 @@ func funcSexpr(_ f: FuncDecl) -> String {
                 out += " (conforms \(m) \(ps.joined(separator: " ")))"
             case .same(let m, _, let ty):
                 out += " (same \(m) \(typeSexpr(ty)))"
+            case .inherits(let m, _, let ty):
+                out += " (inherits \(m) \(typeSexpr(ty)))"
             }
         }
         out += ")"
@@ -7601,6 +7649,9 @@ func protocolSexpr(_ p: ProtocolDecl) -> String {
         }
         if let t = r.same {
             out += " == " + typeSexpr(t)
+        }
+        if let t = r.base {
+            out += " inherits " + typeSexpr(t)
         }
         out += ")"
     }

@@ -14,6 +14,9 @@ const LITERALS: &str = include_str!("literals.swift");
 
 /// `Collection` and what refines it.
 const COLLECTIONS: &str = include_str!("collections.swift");
+const MORE: &str = include_str!("more.swift");
+const MORE_COLLECTIONS: &str = include_str!("more_collections.swift");
+const BUFFERS: &str = include_str!("buffers.swift");
 
 const PRELUDE: &str = r#"struct __NoValue: Error {}
 enum CommandLine {
@@ -2713,6 +2716,15 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     }
     if uses_collections(program) {
         sources.push(COLLECTIONS);
+        if program.more_collections {
+            sources.push(MORE_COLLECTIONS);
+        }
+        if program.buffers {
+            sources.push(BUFFERS);
+        }
+    }
+    if program.more {
+        sources.push(MORE);
     }
     if volatile {
         sources.push(VOLATILE);
@@ -2862,6 +2874,9 @@ pub(super) fn sources() -> String {
         ("members", MEMBERS),
         ("literals", LITERALS),
         ("collections", COLLECTIONS),
+        ("more", MORE),
+        ("moreCollections", MORE_COLLECTIONS),
+        ("buffers", BUFFERS),
         ("foundation", FOUNDATION),
         ("format", FORMAT),
         ("json", JSON),
