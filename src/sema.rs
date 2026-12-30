@@ -2420,7 +2420,7 @@ struct Checker {
     current: Option<usize>,
     /// What `#function` is.
     function: Option<String>,
-    /// The call being checked, and where the name of its function starts.
+    /// The call being checked, and where its arguments start.
     call_at: Option<(Span, usize)>,
     places: magic::Places,
     /// Checking a `nonisolated` method: its actor's state is outside.
@@ -6109,7 +6109,7 @@ impl Checker {
     /// Type-checks an expression. `expected` is a contextual type hint used
     /// to give integer literals the type `Double` where needed.
     fn expr(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
-        let ExprKind::Call { callee, .. } = &e.kind else {
+        let ExprKind::Call { callee, args, .. } = &e.kind else {
             if let ExprKind::Name(n) = &e.kind
                 && let Some(literal) = self.magic(n, e.span)
             {
@@ -6118,9 +6118,17 @@ impl Checker {
             return self.expr_recorded(e, expected);
         };
         let at = match callee {
-            Callee::Name(_, at) | Callee::ImplicitMember(_, at) | Callee::Method(_, _, at) => at.start,
-            Callee::Type(_) | Callee::Value(_) => e.span.start,
+            Callee::Name(_, at) | Callee::ImplicitMember(_, at) | Callee::Method(_, _, at) => at.end,
+            Callee::Type(t) => t.span.end,
+            Callee::Value(v) => v.span.end,
         };
+        // A closure without parentheses before it.
+        let at = args
+            .first()
+            .filter(|a| is_trailing_closure(a))
+            .map(|a| a.value.span.start)
+            .filter(|s| *s == at + 1)
+            .unwrap_or(at);
         let before = self.call_at.replace((e.span, at));
         let t = self.expr_recorded(e, expected);
         self.call_at = before;

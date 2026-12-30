@@ -28,8 +28,8 @@ impl Checker {
             "#line" => Some(ExprKind::Int((line - last_before(&self.places.lines, *start) + 1) as i128)),
             "#column" => Some(ExprKind::Int((at - self.places.lines[line] + 1) as i128)),
             "#function" => text(self.function.clone().unwrap_or_else(|| module.clone())),
-            "#file" | "#fileID" => text(format!("{module}/{}", path.rsplit('/').next().unwrap_or(path))),
-            "#filePath" => text(path.clone()),
+            "#fileID" => text(format!("{module}/{}", path.rsplit('/').next().unwrap_or(path))),
+            "#file" | "#filePath" => text(path.clone()),
             _ => None,
         }
     }

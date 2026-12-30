@@ -8327,21 +8327,28 @@ struct Checker {
         if access.isUser(e.at) {
             access.place = ExprPlace(
                 at: e.at, end: e.end, nameAt: access.isUser(e.nameAt) ? e.nameAt : e.at, callAt: around.callAt,
-                callEnd: around.callEnd, callName: around.callName)
-            if case .call(let callee, _) = e.kind {
+                callEnd: around.callEnd, callArgs: around.callArgs)
+            if case .call(let callee, let args) = e.kind {
+                var open = access.place.nameAt
                 switch callee {
                 case .type(let t):
+                    open = t.end
                     access.place.nameAt = e.at
                     access.place.nameEnd = t.end
-                case .value:
+                case .value(let v):
+                    open = v.end
                     access.place.nameAt = e.at
                     access.place.nameEnd = e.end
-                default:
-                    break
+                case .name(let n), .implicit(let n), .method(_, let n):
+                    open += plainMessage(n).count
+                }
+                // A closure without parentheses before it.
+                if let a = args.first, isTrailingClosure(a), a.value.at == open + 1 {
+                    open += 1
                 }
                 access.place.callAt = e.at
                 access.place.callEnd = e.end
-                access.place.callName = access.place.nameAt
+                access.place.callArgs = open
             }
         }
         return around

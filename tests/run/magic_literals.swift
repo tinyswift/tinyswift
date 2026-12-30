@@ -38,3 +38,10 @@ nested(value(
 nested(
     value())
 print(#fileID.hasSuffix(".swift"), #filePath.hasSuffix(#fileID.split(separator: "/").last!), #file == #fileID)
+func then(column: UInt = #column, _ f: () -> Void) { print(column) }
+then {}
+then() {}
+struct T {
+    init(column: UInt = #column) { print(column) }
+}
+_ = T()

@@ -1,21 +1,24 @@
-init() 9 14 h(_:line:column:)
-a(x:_:) 8 32 h(_:line:column:)
-a(x:_:) 8 39 h(_:line:column:)
-init() 9 14 h(_:line:column:)
-p 11 18 h(_:line:column:)
-init() 9 14 h(_:line:column:)
-subscript(_:by:) 13 43 h(_:line:column:)
-given 14 32 h(_:line:column:)
-z(_:) 16 9 h(_:line:column:)
-init(z:) 10 21 h(_:line:column:)
-init() 9 14 h(_:line:column:)
-q 12 24 h(_:line:column:)
-q 12 46 h(_:line:column:)
-+(_:_:) 18 39 h(_:line:column:)
+init() 9 15 h(_:line:column:)
+a(x:_:) 8 33 h(_:line:column:)
+a(x:_:) 8 40 h(_:line:column:)
+init() 9 15 h(_:line:column:)
+p 11 19 h(_:line:column:)
+init() 9 15 h(_:line:column:)
+subscript(_:by:) 13 44 h(_:line:column:)
+given 14 33 h(_:line:column:)
+z(_:) 16 10 h(_:line:column:)
+init(z:) 10 22 h(_:line:column:)
+init() 9 15 h(_:line:column:)
+q 12 25 h(_:line:column:)
+q 12 47 h(_:line:column:)
++(_:_:) 18 40 h(_:line:column:)
 S
 25 inner(at:) at 24
 outer() 26 27
-deinit 30 20 h(_:line:column:)
+deinit 30 21 h(_:line:column:)
 35 37
 39 38
-true true true
+true true false
+6
+5
+6

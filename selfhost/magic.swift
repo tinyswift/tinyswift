@@ -44,7 +44,7 @@ extension Checker {
         let place = access.place
         var at = place.at
         if place.callAt != noPlace && (at < place.callAt || at >= place.callEnd) {
-            at = place.callName
+            at = place.callArgs
         }
         let file = sources.fileOf(at)
         let line = lastBefore(sources.lines, at)
@@ -57,10 +57,10 @@ extension Checker {
             kind = .int(at - sources.lines[line] + 1)
         case "#function":
             kind = .str([.lit(function.isEmpty ? module : function)])
-        case "#file", "#fileID":
+        case "#fileID":
             let name = sources.names[file].split(separator: "/").last ?? ""
             kind = .str([.lit("\(module)/\(name)")])
-        case "#filePath":
+        case "#file", "#filePath":
             kind = .str([.lit(sources.names[file])])
         default:
             return e
