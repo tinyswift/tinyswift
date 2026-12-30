@@ -27,9 +27,7 @@ impl Checker {
         match &e.kind {
             ExprKind::Name(n) => {
                 self.lookup(n).is_none()
-                    && (self.type_params.contains_key(n)
-                        || n == "Self"
-                        || n.starts_with(|c: char| c.is_uppercase() || c == '_'))
+                    && (self.param(n).is_some() || n == "Self" || n.starts_with(|c: char| c.is_uppercase() || c == '_'))
             }
             ExprKind::Member(b, m, _) => m.starts_with(|c: char| c.is_uppercase()) && self.may_name_type(b),
             ExprKind::ArrayLit(elems) => elems.len() == 1 && self.may_name_type(&elems[0]),
@@ -92,7 +90,7 @@ impl Checker {
                     && let Some(tr) = self.named_type(base)
                 {
                     let nominal = match &base.kind {
-                        ExprKind::Name(n) if !self.type_params.contains_key(n) => self.struct_ids.get(n).copied(),
+                        ExprKind::Name(n) if !self.param(n).is_some() => self.struct_ids.get(n).copied(),
                         _ => None,
                     };
                     if let Some(id) = nominal {
@@ -102,7 +100,7 @@ impl Checker {
                     }
                     let t = match (self.resolve_value_type(&tr), &base.kind) {
                         (Ok(t), _) => t,
-                        (Err(d), ExprKind::Name(n)) if self.type_params.contains_key(n) => return Err(d),
+                        (Err(d), ExprKind::Name(n)) if self.param(n).is_some() => return Err(d),
                         (Err(d), ExprKind::Name(n)) if d.message.starts_with("cannot find type") => {
                             return Err(Diagnostic::error(base.span, format!("cannot find '{n}' in scope")));
                         }
@@ -139,8 +137,8 @@ impl Checker {
                 e.kind = library_members::library_call(meta.to_string(), args, span);
             }
             ExprKind::Call { callee: Callee::Name(n, _), .. } if n == "__tsTypeName" => {
-                if let Some(t) = self.type_params.get("T") {
-                    e.kind = ExprKind::Str(vec![InterpPart::Lit(self.printed_name(*t))]);
+                if let Some(t) = self.param("T") {
+                    e.kind = ExprKind::Str(vec![InterpPart::Lit(self.printed_name(t))]);
                 }
             }
             ExprKind::Member(base, ..)

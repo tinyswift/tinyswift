@@ -1,0 +1,14 @@
+Base 1 1 [1, 1]
+IntBox 3 Base 2 2 [2, 2]
+Base 3 3 [3, 3]
+Base 4 4 [4, 4]
+get true
+Base 5 5 [5, 5]
+get x
+Leaf x Base [1, 2] [1, 2] 2
+Leaf x Base [1, 2] true true Leaf
+x
+get made
+3.5 Base s
+true false
+true false

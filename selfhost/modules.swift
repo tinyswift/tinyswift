@@ -462,6 +462,11 @@ final class Resolver {
     var owners: [String] = []
     // Local variables, functions and generic parameters.
     var scopes: [[String: Bool]] = [[:]]
+    // Only gives these names new ones (see `renamed`).
+    var renames: [String: String]? = nil
+    var seen = Mentions()
+    // Whether `self` is a type.
+    var inStatic = false
 
     init(_ files: [File], _ sources: SourceFiles, _ library: [String: Bool]) {
         self.sources = sources
@@ -474,6 +479,12 @@ final class Resolver {
             imports.append(names)
         }
         collect(files)
+    }
+
+    init(_ renames: [String: String]) {
+        sources = SourceFiles(starts: [])
+        library = [:]
+        self.renames = renames
     }
 
     // The top-level declarations, with their real names.
@@ -803,6 +814,10 @@ final class Resolver {
     // The real name of the top-level declaration `name` means here, or nil
     // to leave it as it is.
     func find(_ name: String, _ place: Int, _ asType: Bool) throws -> String? {
+        if let new = renames {
+            seen.names = seen.names || name == "Self"
+            return isScoped(name) ? nil : new[name]
+        }
         // `Module.name`
         if let mark = splitMark(name) {
             let (n, m) = mark
@@ -1068,7 +1083,7 @@ final class Resolver {
             let params = try typeRefs(ps)
             kind = .function(params, try typeRef(r), effects)
         case .generic(let n, let args):
-            let real = try typeName(n, t.at, end: t.end)
+            let real = renames == nil ? try typeName(n, t.at, end: t.end) : n
             kind = .generic(real, try typeRefs(args))
         case .opaque(let ps):
             kind = .opaque(try typeNames(ps, t.namesAt, t.at))
@@ -1128,6 +1143,9 @@ final class Resolver {
         var out: [TypeRequirement] = []
         for r in all {
             var new = r
+            if renames != nil {
+                new.name = try find(r.name, r.at, true) ?? r.name
+            }
             new.protocols = try typeNames(r.protocols, r.protocolsAt, r.at)
             new.same = try maybeType(r.same)
             out.append(new)
@@ -1142,9 +1160,10 @@ final class Resolver {
             defer { leaveType() }
             var new = d
             new.generics = try generics(d.generics)
-            if let s = d.superclass {
+            if let s = d.superclass, renames == nil || d.superclassArgs.isEmpty {
                 new.superclass = try typeName(s, d.superclassAt)
             }
+            new.superclassArgs = try typeRefs(d.superclassArgs)
             new.conforms = try typeNames(d.conforms, d.conformsAt, d.nameAt)
             new.body = try members(d.body)
             return .typeDecl(new)
@@ -1295,6 +1314,9 @@ final class Resolver {
             declare(p.name)
         }
         new.body = try stmts(f.body)
+        if renames != nil {
+            new.requires = try requirements(f.requires)
+        }
         return new
     }
 
@@ -1508,14 +1530,61 @@ final class Resolver {
         if case .name(let n) = base.kind {
             try moduleMember(n, base.at, member, place)
         }
-        let b = try expr(base)
+        let b = isStaticSelf(base) ? Expr.name("Self").placed(like: base) : try expr(base)
         try nestedMember(b, member, place)
         return b
+    }
+
+    // Whether `e` is `self` where that is the type.
+    func isStaticSelf(_ e: Expr) -> Bool {
+        guard inStatic, case .selfRef = e.kind else {
+            return false
+        }
+        seen.plain = true
+        seen.names = true
+        return true
+    }
+
+    // Notes the member `name` of `base`, if that is `super`.
+    func seeSuper(_ base: Expr, _ name: String) {
+        if case .name("super") = base.kind, !isScoped("super") {
+            seen.plain = seen.plain || inStatic
+            seen.ofSuper.append(name)
+        }
+    }
+
+    // The new name for the member `name` of `base`, if that is `super`: it
+    // is one of `self`.
+    func superName(_ base: Expr, _ name: String) -> String? {
+        guard case .name("super") = base.kind, !isScoped("super") else {
+            return nil
+        }
+        return renames?["super.\(name)"]
+    }
+
+    // Notes what the call of `callee` says of the type (see `Mentions`).
+    func seeCall(_ callee: Callee) {
+        switch callee {
+        case .name(let n):
+            seen.makes = seen.makes || n == "Self"
+        case .method(let recv, let m):
+            seeSuper(recv, m)
+            if case .name(let n) = recv.kind {
+                seen.makes = seen.makes || n == "Self" && m == "init"
+            }
+            if m == "init" && isStaticSelf(recv) {
+                seen.makes = true
+            }
+        default:
+            break
+        }
     }
 
     func exprKind(_ e: Expr) throws -> ExprKind {
         let place = e.nameAt == noPlace ? e.at : e.nameAt
         switch e.kind {
+        case .selfRef where isStaticSelf(e):
+            return .member(Expr.name("Self").placed(like: e), "self")
         case .int, .bigInt, .float, .bool, .null, .selfRef, .implicitMember, .checked:
             return e.kind
         case .str(let pieces):
@@ -1531,6 +1600,9 @@ final class Resolver {
         case .name(let n):
             return .name(try valueName(n, e.at))
         case .call(let callee, let args):
+            if renames != nil {
+                seeCall(callee)
+            }
             var new = callee
             switch callee {
             case .name(let n):
@@ -1538,7 +1610,11 @@ final class Resolver {
             case .implicit:
                 break
             case .method(let recv, let m):
-                new = .method(try baseOf(recv, m, place), m)
+                if let name = superName(recv, m) {
+                    new = .method(Expr(kind: .selfRef, at: recv.at, end: recv.end), name)
+                } else {
+                    new = .method(try baseOf(recv, m, place), m)
+                }
             case .type(let t):
                 new = .type(try typeRef(t))
             case .value(let v):
@@ -1550,6 +1626,10 @@ final class Resolver {
             }
             return .call(new, out)
         case .member(let base, let m):
+            seeSuper(base, m)
+            if let new = superName(base, m) {
+                return .member(Expr(kind: .selfRef, at: base.at, end: base.end), new)
+            }
             return .member(try baseOf(base, m, place), m)
         case .field(let x, let i):
             return .field(try expr(x), i)

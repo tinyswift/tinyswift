@@ -209,6 +209,13 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `super.method()`/`super.init(...)`/`super.property`, inherited initializers,
   deinit chains from subclass to root, implicit upcasts (also `T?` and in
   `===`), and `is`/`as`/`as?`/`as!` casts that check the runtime class.
+  Superclasses can be instances of generic classes (`class Names:
+  Stack<String>`, `class Sorted<T: Comparable>: Stack<T>`). `Self` is the
+  class of the object in inherited members, too, and `class func` and `class
+  var` can be overridden: subclasses get copies of the members that depend on
+  it. `final` classes and members are enforced, and an override may return a
+  subclass. Not yet: calling an initializer of the superclass that depends on
+  `Self`, and overriding generic methods.
 * ✅ Allocation-free mode (`--no-alloc`): a check after type checking rejects
   every construct that can reach the heap (array/dictionary literals, class
   instances, capturing closures, string interpolation, concatenation and

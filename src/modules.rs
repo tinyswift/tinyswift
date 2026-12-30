@@ -270,6 +270,22 @@ struct Resolver<'a> {
     owners: Vec<String>,
     /// Local variables, functions and generic parameters.
     scopes: Vec<HashSet<String>>,
+    /// Only gives these names new ones (see `rename`).
+    renames: Option<&'a HashMap<String, String>>,
+    seen: Mentions,
+    /// Whether `self` is a type.
+    in_static: bool,
+}
+
+/// What a member says of its type.
+#[derive(Default)]
+pub struct Mentions {
+    /// `Self`
+    pub names: bool,
+    /// `Self(...)`, or a result `Self`
+    pub makes: bool,
+    /// The members of `super`.
+    pub of_super: Vec<String>,
 }
 
 /// Resolves the names in `program`, parsed from `file`. Without
@@ -302,6 +318,9 @@ pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
         at_file: 0,
         owners: Vec::new(),
         scopes: vec![HashSet::new()],
+        renames: None,
+        seen: Mentions::default(),
+        in_static: false,
     };
     let mut items = std::mem::take(&mut program.items);
     // Headers first: declarations get their real names, and what types
@@ -339,6 +358,63 @@ pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
     }
     program.overloads = r.sets.into_iter().map(|(names, set)| (set, names)).collect();
     Ok(())
+}
+
+/// Gives what `map` names new names in `item`, but where something else
+/// hides it. (Not in `Base<T>`, for the generic type `Base`.)
+pub fn rename(item: &mut Item, map: &HashMap<String, String>) {
+    renamer(map, |r| r.item(item));
+}
+
+/// The same for a type.
+pub fn rename_type(t: &mut TypeRef, map: &HashMap<String, String>) {
+    renamer(map, |r| r.type_ref(t));
+}
+
+/// The same for what a `where` asks for.
+pub fn rename_requirements(all: &mut [Requirement], map: &HashMap<String, String>) {
+    renamer(map, |r| r.requirements(all));
+}
+
+fn renamer(map: &HashMap<String, String>, f: impl FnOnce(&mut Resolver) -> Result<()>) -> Mentions {
+    let mut r = Resolver {
+        file: &SourceFile::new("", ""),
+        decls: HashMap::new(),
+        private: Vec::new(),
+        private_at: HashSet::new(),
+        imports: Vec::new(),
+        types: HashMap::new(),
+        nested: HashMap::new(),
+        sets: HashMap::new(),
+        module: String::new(),
+        at_file: 0,
+        owners: Vec::new(),
+        scopes: vec![HashSet::new()],
+        renames: Some(map),
+        seen: Mentions::default(),
+        in_static: false,
+    };
+    // (It looks nothing up that could be missing.)
+    let _ = f(&mut r);
+    r.seen
+}
+
+/// The same for a function.
+pub fn rename_func(f: &mut FuncDecl, map: &HashMap<String, String>) {
+    renamer(map, |r| r.func(f));
+}
+
+/// What `f` says of its type.
+pub fn mentions(f: &FuncDecl) -> Mentions {
+    let mut f = f.clone();
+    renamer(&HashMap::new(), |r| {
+        r.in_static = matches!(f.kind, FuncKind::Static | FuncKind::StaticGetter);
+        if let Some(t) = &mut f.ret {
+            r.type_ref(t)?;
+            r.seen.makes = r.seen.names;
+        }
+        r.func(&mut f)
+    })
 }
 
 fn item_span(item: &Item) -> Span {
@@ -613,6 +689,11 @@ impl Resolver<'_> {
     /// The real name of the top-level declaration `name` means here, or
     /// `None` to leave it as it is.
     fn find(&mut self, name: &str, span: Span, used: Use) -> Result<Option<String>> {
+        if let Some(map) = self.renames {
+            self.seen.names |= name == "Self";
+            let hidden = self.scopes.iter().any(|s| s.contains(name));
+            return Ok(map.get(name).filter(|_| !hidden).cloned());
+        }
         // `Module.name`
         if let Some((n, m)) = name.split_once(MARK) {
             let private = self.private[self.at_file].get(n).filter(|_| m == self.module);
@@ -747,6 +828,20 @@ impl Resolver<'_> {
         if visible { Ok(()) } else { Err(inaccessible(short, level, Some(module), span)) }
     }
 
+    /// Notes the member `name` of `base` if that is `super`. A new name for
+    /// `super.name` is one of `self`.
+    fn of_super(&mut self, base: &mut Expr, name: &mut String) {
+        if !matches!(&base.kind, ExprKind::Name(n) if n == "super") || self.scopes.iter().any(|s| s.contains("super")) {
+            return;
+        }
+        if let Some(new) = self.renames.and_then(|r| r.get(&format!("super.{name}"))) {
+            base.kind = ExprKind::SelfRef;
+            name.clone_from(new);
+        } else {
+            self.seen.of_super.push(name.clone());
+        }
+    }
+
     /// The same for `base.member`, whose `base` has been resolved.
     fn nested_member(&self, base: &Expr, member: &str, span: Span) -> Result<()> {
         fn path(e: &Expr) -> Option<String> {
@@ -767,6 +862,9 @@ impl Resolver<'_> {
     /// `module.member`, which `qualify` left alone, is an error if `module`
     /// names nothing but an imported module.
     fn module_member(&self, module: &str, at: Span, member: &str, span: Span) -> Result<()> {
+        if self.renames.is_some() {
+            return Ok(());
+        }
         let imports = &self.imports[self.at_file];
         let declared = |m: &str| self.decls.get(m).is_some_and(|d| d.contains_key(module));
         if self.is_local(module)
@@ -811,7 +909,9 @@ impl Resolver<'_> {
                 self.type_ref(r)
             }
             TypeRefKind::Generic(n, args) => {
-                self.type_name(n, t.span)?;
+                if self.renames.is_none() {
+                    self.type_name(n, t.span)?;
+                }
                 args.iter_mut().try_for_each(|a| self.type_ref(a))
             }
             TypeRefKind::Opaque(ps, same) => {
@@ -857,6 +957,12 @@ impl Resolver<'_> {
     }
 
     fn requirements(&mut self, all: &mut [Requirement]) -> Result<()> {
+        let renames = self.renames.is_some();
+        for r in all.iter_mut().filter(|_| renames) {
+            if let Some(n) = self.find(&r.name, r.span, Use::Type)? {
+                r.name = n;
+            }
+        }
         all.iter_mut().try_for_each(|r| match &mut r.kind {
             RequirementKind::Conforms(ps) => self.names(ps),
             RequirementKind::Same(t) => self.type_ref(t),
@@ -867,9 +973,12 @@ impl Resolver<'_> {
         match item {
             Item::Struct(s) => self.in_type(s.name.clone(), |r| {
                 r.generics(&mut s.generics)?;
-                if let Some((n, span)) = &mut s.superclass {
+                if let Some((n, span)) = &mut s.superclass
+                    && (r.renames.is_none() || s.superclass_args.is_empty())
+                {
                     r.type_name(n, *span)?;
                 }
+                s.superclass_args.iter_mut().try_for_each(|t| r.type_ref(t))?;
                 r.names(&mut s.conforms)?;
                 r.members(&mut s.fields, &mut s.methods, &mut s.statics)
             }),
@@ -1123,19 +1232,29 @@ impl Resolver<'_> {
             | ExprKind::Bool(_)
             | ExprKind::ImplicitMember(..)
             | ExprKind::EnumLit(..)
-            | ExprKind::SelfRef
             | ExprKind::Nil
             | ExprKind::FuncRef(_) => Ok(()),
+            ExprKind::SelfRef => {
+                self.seen.names |= self.in_static;
+                Ok(())
+            }
             ExprKind::Str(parts) => parts.iter_mut().try_for_each(|p| match p {
                 InterpPart::Expr(e) => self.expr(e),
                 InterpPart::Lit(_) => Ok(()),
             }),
             ExprKind::Name(n) => self.value_name(n, span),
             ExprKind::Call { callee, args, .. } => {
+                let here = self.in_static;
+                let is_self = |e: &Expr| {
+                    matches!(&e.kind, ExprKind::Name(n) if n == "Self") || here && matches!(e.kind, ExprKind::SelfRef)
+                };
+                self.seen.makes |= matches!(callee, Callee::Name(n, _) if n == "Self")
+                    || matches!(callee, Callee::Method(r, m, _) if m == "init" && is_self(r));
                 match callee {
                     Callee::Name(n, span) => self.value_name(n, *span)?,
                     Callee::ImplicitMember(..) => {}
                     Callee::Method(recv, m, span) => {
+                        self.of_super(recv, m);
                         if let ExprKind::Name(n) = &recv.kind {
                             self.module_member(n, recv.span, m, *span)?;
                         }
@@ -1148,6 +1267,7 @@ impl Resolver<'_> {
                 args.iter_mut().try_for_each(|a| self.expr(&mut a.value))
             }
             ExprKind::Member(x, m, span) => {
+                self.of_super(x, m);
                 if let ExprKind::Name(n) = &x.kind {
                     self.module_member(n, x.span, m, *span)?;
                 }

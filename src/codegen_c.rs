@@ -299,8 +299,13 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         let ct = struct_c_name(*id);
         for (name, sym) in [("eq", eq), ("lt", lt)] {
             if let Some(sym) = sym {
-                writeln!(g.out, "static bool ts_op{name}_{ct}({ct} a, {ct} b) {{ return {}(a, b); }}", func(sym))
-                    .unwrap();
+                // (One that a class inherits takes the superclass.)
+                let arg = |i: usize| match checked.funcs[sym].params[i] {
+                    p @ Type::Class(c) if c != *id => format!("({})", c_type(p)),
+                    _ => String::new(),
+                };
+                let call = format!("{}({}a, {}b)", func(sym), arg(0), arg(1));
+                writeln!(g.out, "static bool ts_op{name}_{ct}({ct} a, {ct} b) {{ return {call}; }}").unwrap();
             }
         }
     }
@@ -1334,7 +1339,9 @@ impl<'a> Gen<'a> {
                 let ic = struct_c_name(isig.owner.unwrap().0);
                 let mut all = vec![format!("({ic}{star})v_self")];
                 all.extend(args.iter().cloned());
-                let call = format!("{}({})", func(imp), all.join(", "));
+                // (An override may return a subclass.)
+                let cast = if isig.ret == sig.ret { String::new() } else { format!("({})", c_type(sig.ret)) };
+                let call = format!("{cast}{}({})", func(imp), all.join(", "));
                 let tail = if sig.ret == Type::Void { format!("{call}; return;") } else { format!("return {call};") };
                 writeln!(self.out, "    case {}: {tail}", cid.0).unwrap();
             }

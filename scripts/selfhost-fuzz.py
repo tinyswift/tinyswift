@@ -165,7 +165,7 @@ for k in range(count // 4):
 
 checker = os.path.join(work, "checker")
 port = [os.path.join(root, "selfhost", f) for f in
-        ("lexer.swift", "localtypes.swift", "anyvalues.swift", "genericmembers.swift", "metatypes.swift", "subscripts.swift", "operators.swift", "operatorcalls.swift", "diagnostics.swift", "conditional.swift", "tokenrules.swift", "parser.swift", "modules.swift", "accesslevels.swift",
+        ("lexer.swift", "localtypes.swift", "anyvalues.swift", "genericmembers.swift", "metatypes.swift", "superclasses.swift", "dynamicself.swift", "subscripts.swift", "operators.swift", "operatorcalls.swift", "diagnostics.swift", "conditional.swift", "tokenrules.swift", "parser.swift", "modules.swift", "accesslevels.swift",
          "members.swift", "checker.swift", "safety.swift", "builtinextensions.swift", "initializers.swift",
          "constraints.swift", "sametypes.swift", "redeclared.swift", "standins.swift", "implicitunwrap.swift", "nested.swift", "genericrules.swift",
          "escaping.swift", "library.swift", "exports.swift", "json.swift",

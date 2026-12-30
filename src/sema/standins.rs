@@ -22,7 +22,7 @@ pub(super) const STAND_IN: &str = "0s";
 type Chosen = Vec<(String, TypeRef)>;
 
 /// How to use what is generic with stand-ins.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Uses {
     /// Generic functions, by where they are named.
     functions: Vec<(usize, Chosen)>,
@@ -410,6 +410,7 @@ impl<'a> Maker<'a> {
             noncopyable: s.noncopyable,
             is_actor: false,
             superclass: None,
+            superclass_args: Vec::new(),
             conforms,
             name,
             name_span: span,

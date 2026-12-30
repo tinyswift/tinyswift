@@ -40,7 +40,7 @@ extension Checker {
             guard !isVariable(n), let c = n.first else {
                 return false
             }
-            return typeParams[n] != nil || c.isUppercase || c == "_"
+            return param(n) != nil || c.isUppercase || c == "_"
         case .member(let b, let m):
             return m.first?.isUppercase == true && mayNameType(b)
         case .array(let elems):
@@ -123,7 +123,7 @@ extension Checker {
             do {
                 t = try resolveValue(r)
             } catch let error as CheckError {
-                if case .name(let n) = base.kind, typeParams[n] == nil, error.message.hasPrefix("cannot find type") {
+                if case .name(let n) = base.kind, param(n) == nil, error.message.hasPrefix("cannot find type") {
                     throw CheckError(message: "cannot find '\(n)' in scope", at: base.at, end: base.end)
                 }
                 throw error

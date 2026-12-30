@@ -76,8 +76,6 @@ test/attr/attr_inheritActorContext.swift:11  # accepts: @_inheritActorContext on
 test/attr/attr_inheritActorContext.swift:18  # accepts: @_inheritActorContext only applies to parameters with function types (got: 'Int?')
 test/attr/attr_inlinable_typealias.swift:14  # accepts: type alias 'PrivateAlias' is private and cannot be referenced from an '@inlinable' function
 test/attr/attr_noescape.swift:288  # accepts: '@escaping' may only be used in function parameter position
-test/attr/attr_override.swift:530  # accepts: method does not override any method from its superclass
-test/attr/attr_override.swift:580  # accepts: method does not override any method from its superclass
 test/attr/attr_usableFromInline_protocol.swift:19  # accepts: type alias 'Assoc' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:38  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'UFIProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:9  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
@@ -89,7 +87,6 @@ test/decl/ext/protocol.swift:413  # accepts: type 'SConforms2a' does not conform
 test/decl/func/keyword-argument-defaults.swift:115  # accepts: operator cannot have keyword arguments
 test/decl/func/special_func_name.swift:37  # accepts: argument passed to call that takes no arguments
 test/decl/func/special_func_name.swift:50  # accepts: type 'S22' has no member 'init'
-test/decl/inherit/inherit.swift:59  # accepts: inheritance from non-protocol, non-class type 'T'
 test/decl/protocol/associated_type_overrides_conformances.swift:102  # accepts: type 'S11<T>' does not conform to protocol 'P2'
 test/decl/protocol/associated_type_overrides_conformances.swift:108  # accepts: 'P2' requires the types 'T' and 'Never' be equivalent
 test/decl/protocol/associated_type_overrides_conformances.swift:34  # accepts: type 'S2<T>' does not conform to protocol 'P2'
@@ -111,7 +108,6 @@ test/expr/unary/async_await.swift:57  # accepts: 'async' autoclosure parameter i
 test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
 test/type/self.swift:380  # accepts: cannot specialize non-generic type 'Self'
-test/type/self.swift:7  # accepts: covariant 'Self' or 'Self?' can only appear as the type of a property, subscript or method result; did you mean 'C0'?
 validation-test/Sema/type_checker_crashers_fixed/rdar27261929.swift:12  # accepts: enum case 'value' expects a single parameter of type '([O], I)'
 validation-test/Sema/type_checker_crashers_fixed/rdar28048391.swift:7  # accepts: cannot convert return expression of type 'Self.Type' to return type 'Self'
 validation-test/compiler_crashers_2_fixed/issue-55167.swift:36  # accepts: converting non-escaping value to '@convention(c) () -> Void' may allow it to escape (an ordinary closure here)
