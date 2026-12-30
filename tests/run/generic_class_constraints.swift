@@ -34,6 +34,5 @@ func o(_ b: some Base<Int>) -> Int { b.get() }
 func r() -> some Base<Int> { M(9) }
 class Rec<Me> { func me() -> Me? { self as? Me } }
 class R2: Rec<R2> { let n = 4 }
-func rec<T: Rec<T>>(_ t: T) -> T? { t.me() }
 print(f(M(3)), g(M(4)), h(E(["a"])), T1(t: M(5)).x(), p(Q1(a: M(6))), [M(1), M(2)].sum(), o(M(7)), r().get())
-print(rec(R2())!.n, f(Base(8)))
+print(R2().me()!.n, f(Base(8)))

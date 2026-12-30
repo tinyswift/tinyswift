@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 11,921 | 3,942 | 159 |
-| Unit tests of the standard library | 189 | 740 | 1 |
-| Programs whose output is checked | 74 | 155 | 4 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 11,922 | 3,941 | 159 |
+| Unit tests of the standard library | 196 | 733 | 1 |
+| Programs whose output is checked | 75 | 154 | 4 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.

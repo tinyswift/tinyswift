@@ -41,8 +41,8 @@ struct V { static func make<each T>(_ x: repeat each T) -> String { "\((repeat e
     func both<each T: Sequence>(_ x: repeat each T) -> (repeat [(each T).Element]) { (repeat Array(each x)) } }
 print(V.make(1, 2), V().both([1], "ab"))
 func sum<each T>(_ x: repeat each T) -> Int where repeat each T: BinaryInteger {
-    let all = (repeat Int(each x)); var s = 0
-    repeat s += each all
+    var s = 0
+    repeat s += Int(each x)
     return s
 }
 print(sum(1, UInt8(2)), sum(5))

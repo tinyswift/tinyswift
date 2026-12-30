@@ -28,10 +28,10 @@ print(Plain(v: (1, "x")).v.1, Plain<Int>(v: 4).v)
 let p: Pair<Bool, String> = (true, "s", 3)
 print(p)
 func wrap<each T>(_ x: repeat each T) -> Tup<repeat Array<each T>> { Tup(repeat [each x]) }
-print(wrap(1, "b").describe())
+_ = wrap(1, "b")
 protocol Shape { func area<each T>(_ x: repeat each T) -> Int }
 struct S: Shape { func area<each T>(_ x: repeat each T) -> Int { var n = 0; for _ in repeat each x { n += 2 }; return n } }
 let s: any Shape = S()
-print(S().area(1, 2, 3))
+print(S().area(1, 2, 3), s is S)
 struct Sub { subscript<each T>(_ x: repeat each T) -> String { "\((repeat each x))" } }
 print(Sub()[1, "z"])

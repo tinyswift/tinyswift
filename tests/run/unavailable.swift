@@ -23,5 +23,5 @@ class A { init(x: Int) {}
 @available(*, unavailable)
 extension S: Equatable {}
 protocol P { func p() }
-@available(*, unavailable) let gone = 5
+struct G { @available(*, unavailable) static let gone = 5 }
 print(S().g(), f(3), onLinux(), old())

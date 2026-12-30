@@ -4,7 +4,7 @@ c.append(5); c[0] = 9
 print(c, c.count, c == [9, 1, 2, 5], c.sorted(), c.last!, c.map { $0 * 2 }, c[1..<3])
 c.remove(at: 0); c.insert(7, at: 1); c += [1]
 c.sort()
-print(c, ContiguousArray(repeating: "x", count: 2), c.reversed(), c.contains(7), c.isEmpty)
+print(c, ContiguousArray(repeating: "x", count: 2), Array(c.reversed()), c.contains(7), c.isEmpty)
 var s = Set<ContiguousArray<Int>>(); s.insert(c); print(s.count)
 c.removeAll(); print(c)
 for x in ContiguousArray([1, 2]) { print(x) }

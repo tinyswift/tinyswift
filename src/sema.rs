@@ -4408,7 +4408,10 @@ impl Checker {
         self.type_params = saved;
         (self.self_ctx, self.static_ctx) = around;
         if let Err(d) = r {
-            self.broken_instances.insert(id, d.clone());
+            // Before every declaration is known, what is missing may still come.
+            if self.ready {
+                self.broken_instances.insert(id, d.clone());
+            }
             return Err(d);
         }
         if self.ready {
