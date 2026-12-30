@@ -659,12 +659,18 @@ fn branches<'a>(s: &'a mut Stmt, chain: &dyn Fn(&Block) -> bool, out: &mut Vec<&
     }
 }
 
+/// `{ fatalError() }`, whose `Never` is what every builder takes.
+fn is_fatal(body: &[Stmt]) -> bool {
+    matches!(body, [Stmt { kind: StmtKind::Expr(e), .. }]
+        if matches!(&e.kind, ExprKind::Call { callee: Callee::Name(n, _), .. } if n == "fatalError"))
+}
+
 impl Parser {
     /// The body of a function or closure whose `{` is at `open`, with what
     /// its builder makes of it if it has one.
     pub(super) fn built_body(&mut self, open: Span, body: Block) -> Result<Block> {
         let Some((name, args)) = self.builders.bodies.get(&open.start) else { return Ok(body) };
-        if returns(&body.stmts) {
+        if returns(&body.stmts) || is_fatal(&body.stmts) {
             return Ok(body);
         }
         let (name, args) = (name.clone(), args.clone());

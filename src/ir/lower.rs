@@ -2918,7 +2918,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit_void(Op::Store(slot, v[1], 8));
                 self.raise()?;
             }
-            StmtKind::DoCatch { body, catches, error_var } => self.do_catch(body, catches, error_var)?,
+            StmtKind::DoCatch { body, catches, error_var, .. } => self.do_catch(body, catches, error_var)?,
             StmtKind::Labeled { label, body } => {
                 if matches!(
                     body.kind,
@@ -3493,8 +3493,8 @@ impl<'a> FnBuilder<'a> {
             return self.print_by_function(t, v.to_vec(), span);
         }
         // So does a value of a type that holds an `any P` of a protocol
-        // it conforms to.
-        if matches!(t, Type::Existential(_)) && nested {
+        // it conforms to, or a dictionary with such values.
+        if matches!(t, Type::Existential(_) | Type::Dict(_)) && nested {
             return self.print_by_function(t, v.to_vec(), span);
         }
         self.print_leaves_inline(t, v, nested, span)
@@ -4609,6 +4609,13 @@ impl<'a> FnBuilder<'a> {
                 };
                 self.release(&[p]);
                 return Ok(r);
+            }
+            "__tsObjectBits" => {
+                let x = self.one(&args[0].value)?;
+                let zero = self.int(0);
+                let r = self.emit(Type::Int, Op::Binary(BinOp::WAdd, x, zero));
+                self.release(&[x]);
+                return Ok(Some(r));
             }
             "__tsVolatileLoad" | "__tsVolatileStore" => {
                 return Err(unsupported(e.span, "memory-mapped registers (they need the C backend)"));

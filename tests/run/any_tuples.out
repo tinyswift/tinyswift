@@ -1,0 +1,19 @@
+(1, "x")
+1 x
+false true false (1, "x")
+3
+false false
+["other 1", "pair 5", "other s", "named 1.5 [1]", "function 4", "function of an Int", "nothing"]
+2 false
+Box(content: (1, "a"))
+[(1, 2), (3, 4)] 2
+((1, 2), (3, (4, "5")))
+(1, 2); a; (a: 1, b: 2.5); 
+(1, 2) q (x: 1, 2.5)
+1 xy
+2
+2
+2
+bye 2
+bye 1
+true 3

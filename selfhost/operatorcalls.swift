@@ -192,6 +192,17 @@ extension Checker {
         return out
     }
 
+    // `pattern ~= value`, as Swift's library has it: whether a range
+    // contains the value, or both are equal.
+    mutating func patternMatch(_ pattern: Expr, _ value: Expr, _ operand: Operand, _ expected: Ty?) throws -> Ty {
+        if let t = operand.ty, let id = memberOwner(t), id.contains("<"),
+            genericBase(id).hasSuffix("Range") || id.hasPrefix("PartialRange")
+        {
+            return try redirect(.method(pattern, "contains"), [Arg(label: "", value: value)], expected)
+        }
+        return try replaced(Expr.binary("==", pattern, value).placed(pattern.at, end: value.end), expected)
+    }
+
     // `a +++ b`: a call whose callee is the operator `name`.
     mutating func operatorCall(_ name: String, _ args: [Arg], _ expected: Ty?) throws -> Ty {
         var operands: [Operand] = []
@@ -205,6 +216,9 @@ extension Checker {
         if let sig = try operatorFor(name, operands, expected) {
             try checkArgs(operandArgs(operands, sig.inouts, sig.passing), sig)
             return sig.ret
+        }
+        if operatorSymbol(name) == "~=" && args.count == 2 {
+            return try patternMatch(args[0].value, args[1].value, operands[0], expected)
         }
         if !hasOperator(name) {
             throw CheckError(message: "cannot find operator '\(operatorSymbol(name))' in scope")

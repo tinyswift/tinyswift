@@ -10,7 +10,8 @@ func parseOne(_ text: String, _ mode: String) -> String {
     // An expression does not start its file, where `#line` would be something
     // else.
     let inside = !["--stmts", "--items"].contains(mode)
-    let chars = sourceCharacters(inside ? "= " + text : text)
+    let whole = mode == "--stmts" ? "func __f() {\n" + text + "\n}\n" : text
+    let chars = sourceCharacters(inside ? "= " + text : whole)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false, operators: DeclaredOperators(chars))
     var tokens: [Token] = []
     do {
@@ -25,7 +26,10 @@ func parseOne(_ text: String, _ mode: String) -> String {
         var parser = Parser(toks: files[0], pos: inside ? 1 : 0)
         parser.operators = operators
         if mode == "--stmts" {
-            return blockSexpr(try parser.statements())
+            guard case .function(let f) = try parser.file().items[0] else {
+                return "error"
+            }
+            return blockSexpr(f.body)
         }
         if mode == "--items" {
             return fileSexpr(try parser.file())

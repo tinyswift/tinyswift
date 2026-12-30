@@ -137,7 +137,13 @@ pub(crate) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
         TypeRefKind::Func(ps, r, throws, is_async) => {
             TypeRefKind::Func(ps.iter().map(go).collect(), Box::new(go(r)), *throws, *is_async)
         }
-        TypeRefKind::Generic(n, args) => TypeRefKind::Generic(n.clone(), args.iter().map(go).collect()),
+        TypeRefKind::Generic(n, args) => {
+            let name = match map.iter().find(|(p, _)| p == n) {
+                Some((_, TypeRef { kind: TypeRefKind::Name(to), .. })) => to,
+                _ => n,
+            };
+            TypeRefKind::Generic(name.clone(), args.iter().map(go).collect())
+        }
         TypeRefKind::Existential(ps, same) => {
             let same = same.iter().map(|r| match r {
                 AssocReq::Same(a, at, t) => AssocReq::Same(a.clone(), *at, go(t)),

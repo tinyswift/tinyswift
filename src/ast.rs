@@ -408,7 +408,14 @@ impl fmt::Display for Type {
                     ps if ps.is_empty() => write!(f, "Any"),
                     ps if ps == ["AnyObject"] => write!(f, "AnyObject"),
                     ps if ps == ["__AnyMetatype"] => write!(f, "Any.Type"),
-                    ps => write!(f, "any {}", ps.join(" & ")),
+                    ps => {
+                        // (`P.Type` is a protocol: see `sema/metatypes.rs`.)
+                        let of: Option<Vec<&str>> = ps.iter().map(|p| p.strip_suffix(".Type")).collect();
+                        match of {
+                            Some(of) if of.len() > 1 => write!(f, "any ({}).Type", of.join(" & ")),
+                            _ => write!(f, "any {}", ps.join(" & ")),
+                        }
+                    }
                 };
             }
             Type::Pointer(_) => {
@@ -911,6 +918,8 @@ pub enum StmtKind {
     Throw(Expr),
     /// `do { ... } catch ... { ... }`.
     DoCatch {
+        /// `do throws(E) { ... }`.
+        throws: Option<TypeRef>,
         body: Block,
         catches: Vec<CatchClause>,
         /// The hidden variable holding the caught error (set by the type

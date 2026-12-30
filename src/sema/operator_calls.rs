@@ -189,6 +189,27 @@ impl Checker {
         out
     }
 
+    /// `pattern ~= value`, as Swift's library has it: whether a range
+    /// contains the value, or both are equal.
+    fn pattern_match(&mut self, e: &mut Expr, pattern: Option<Type>, expected: Option<Type>) -> Result<Type> {
+        let span = e.span;
+        let ExprKind::Call { args, .. } = &mut e.kind else { unreachable!() };
+        let value = args.pop().unwrap().value;
+        let pattern_value = args.pop().unwrap().value;
+        let range = pattern.and_then(|t| self.member_owner(t)).is_some_and(|id| {
+            let info = self.struct_info(id);
+            info.type_args.as_ref().is_some_and(|(n, _)| n.ends_with("Range") || n.starts_with("PartialRange"))
+        });
+        e.kind = if range {
+            let args = vec![Arg { label: None, value }];
+            let callee = Callee::Method(Box::new(pattern_value), "contains".into(), span);
+            ExprKind::Call { callee, args, target: CallTarget::Unresolved }
+        } else {
+            ExprKind::Binary(BinOp::Eq, Box::new(pattern_value), Box::new(value))
+        };
+        self.expr(e, expected)
+    }
+
     /// `a +++ b`: a call whose callee is an operator that the program
     /// declares.
     pub(super) fn custom_operator(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
@@ -200,6 +221,9 @@ impl Checker {
         }
         if let Some(t) = self.operator_call(e, &natural, expected)? {
             return Ok(t);
+        }
+        if shown(&name) == "~=" && natural.len() == 2 {
+            return self.pattern_match(e, natural[0].ty, expected);
         }
         if !self.operator_names.contains(&name) {
             return Err(Diagnostic::error(e.span, format!("cannot find operator '{}' in scope", shown(&name))));

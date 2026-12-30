@@ -16,12 +16,14 @@ BitCount
 BufferFind
 COWArrayGuaranteedParameterOverhead
 Calculator
+CaptureProp
 ChainedFilterMap
 CharacterLiteralsLarge
 CharacterLiteralsSmall
 Chars
 ClassArrayGetter
 CodableTest
+Combos
 DeadArray
 DictTest
 DictTest2
@@ -33,10 +35,12 @@ DictionaryBridgeToObjC
 DictionaryLiteralTest
 DictionaryOfAnyHashableStrings
 DictionarySubscriptDefault
+ErrorHandling
 Exclusivity
 Fibonacci
 FlattenList
 Hanoi
+Histogram
 InsertCharacter
 Integrate
 Join
@@ -63,6 +67,7 @@ Prims
 ProtocolDispatch
 ProtocolDispatch2
 RC4
+RGBHistogram
 RangeIteration
 RangeOverlaps
 RecursiveOwnedParameter

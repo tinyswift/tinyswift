@@ -30,13 +30,30 @@ impl Checker {
         let any = self.error_type(span)?;
         let mut via_catch = false;
         for c in self.throw_ctx.iter().rev() {
+            if let ThrowCtx::Do(_, wants) = *c
+                && !via_catch
+            {
+                // (A `throw` gives an `any Error`, a call what it throws.)
+                let given = if call || wants.is_some() { t } else { any };
+                if let Some(ft) = wants.filter(|ft| *ft != any && *ft != t) {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!("thrown expression type '{t}' cannot be converted to error type '{ft}'"),
+                    ));
+                }
+                if let Some(all) = self.caught.last_mut() {
+                    *all = Some(all.map_or(given, |a| if a == given { a } else { any }));
+                }
+            }
             match *c {
-                ThrowCtx::Do(true) | ThrowCtx::TopLevel => return Ok(()),
-                // The catch clauses rethrow what they do not handle.
-                ThrowCtx::Do(false) => {
+                ThrowCtx::Do(true, _) | ThrowCtx::TopLevel => return Ok(()),
+                // The catch clauses rethrow what they do not handle, of a
+                // type that the end of the statement knows.
+                ThrowCtx::Do(false, _) => {
                     t = any;
                     via_catch = true;
                 }
+                ThrowCtx::Func(Some(_)) if via_catch && !self.rethrowing => return Ok(()),
                 ThrowCtx::Func(Some(_)) if self.rethrowing => {
                     let what = if call { "call can throw, but the error is not handled; " } else { "" };
                     let rule = "a function declared 'rethrows' may only throw if its parameter does";
@@ -135,12 +152,14 @@ impl Checker {
     pub(super) fn try_expr(&mut self, kind: TryKind, inner: &mut Expr, expected: Option<Type>) -> Result<Type> {
         self.try_depth += 1;
         if kind != TryKind::Plain {
-            self.throw_ctx.push(ThrowCtx::Do(true));
+            self.throw_ctx.push(ThrowCtx::Do(true, None));
+            self.caught.push(None);
         }
         let want = if kind == TryKind::Optional { expected.and_then(|t| t.optional_inner()) } else { expected };
         let r = self.expr(inner, want);
         if kind != TryKind::Plain {
             self.throw_ctx.pop();
+            self.caught.pop();
         }
         self.try_depth -= 1;
         let mut t = r?;
@@ -160,7 +179,7 @@ impl Checker {
         // In a `throws(E)` function, `throw .case` is a case of `E`.
         let any = self.error_type(span)?;
         let expected = match self.throw_ctx.last() {
-            Some(ThrowCtx::Func(Some(ft))) if *ft != any => Some(*ft),
+            Some(ThrowCtx::Func(Some(ft)) | ThrowCtx::Do(_, Some(ft))) if *ft != any => Some(*ft),
             _ => None,
         };
         let t = self.expr(e, expected)?;
@@ -175,6 +194,7 @@ impl Checker {
     /// `do { ... } catch ... { ... }`.
     pub(super) fn do_catch(
         &mut self,
+        throws: Option<&TypeRef>,
         body: &mut Block,
         catches: &mut Vec<CatchClause>,
         error_var: &mut String,
@@ -187,10 +207,19 @@ impl Checker {
                 && c.pattern.as_ref().is_none_or(|p| matches!(p.kind, PatternKind::Bind { .. } | PatternKind::Wildcard))
         };
         let exhaustive = catches.last().is_some_and(catch_all);
-        self.throw_ctx.push(ThrowCtx::Do(exhaustive));
+        let wants = throws.map(|t| self.thrown_type(t)).transpose()?;
+        self.throw_ctx.push(ThrowCtx::Do(exhaustive, wants));
+        self.caught.push(None);
         let r = self.block(body);
         self.throw_ctx.pop();
+        let caught = self.caught.pop().flatten();
         r?;
+        // What the clauses see: what the statement says, or what all calls
+        // in it throw.
+        let caught = wants.or(caught).unwrap_or(any);
+        if caught != any {
+            self.type_catches(catches, caught);
+        }
         let rethrowing = std::mem::replace(&mut self.rethrowing, false);
         self.scopes.push(HashMap::new());
         let r = (|| -> Result<()> {
@@ -206,14 +235,18 @@ impl Checker {
         self.scopes.pop();
         r?;
         if !exhaustive {
-            if self.thrown_ok(any, span, false).is_err() {
+            let checked = self.thrown_ok(caught, span, true);
+            self.rethrowing = rethrowing;
+            if let Err(e) = checked {
+                if e.message.starts_with("thrown expression type") {
+                    return Err(e);
+                }
                 return Err(Diagnostic::error(
                     span,
                     "errors thrown from here are not handled because the enclosing catch is not exhaustive",
                 )
                 .with_note("add a 'catch' clause without a pattern"));
             }
-            self.rethrowing = rethrowing;
             // What the clauses do not handle goes further out.
             let mut v = Expr::new(ExprKind::Name(error_var.clone()), span);
             v.ty = any;
@@ -228,6 +261,62 @@ impl Checker {
         }
         self.rethrowing = rethrowing;
         Ok(())
+    }
+
+    /// The type that `throws(E)` names.
+    fn thrown_type(&mut self, t: &TypeRef) -> Result<Type> {
+        if matches!(&t.kind, TypeRefKind::Name(n) if n == "Error") && self.param("Error").is_none() {
+            return self.error_type(t.span);
+        }
+        let ty = self.resolve_value_type(t)?;
+        if !self.is_error_type(ty) {
+            return Err(Diagnostic::error(
+                t.span,
+                format!("thrown type '{ty}' does not conform to the 'Error' protocol"),
+            ));
+        }
+        Ok(ty)
+    }
+
+    /// Lets the clauses of a `do` that only throws errors of type `t` see
+    /// them as such: `catch .late` is `catch .late as Failure`. One that
+    /// takes every error starts with `let error = $error as! Failure`.
+    fn type_catches(&mut self, catches: &mut [CatchClause], t: Type) {
+        for c in catches.iter_mut().filter(|c| c.ty.is_none()) {
+            let ty = self.written(t, c.span);
+            if matches!(c.pattern.as_ref().map(|p| &p.kind), Some(PatternKind::Wildcard)) {
+                continue;
+            }
+            let error = || Pattern {
+                kind: PatternKind::Bind { name: "error".into(), mutable: false, ty: Type::Unknown },
+                span: c.span,
+            };
+            let p = c.pattern.take().unwrap_or_else(error);
+            match p.kind {
+                PatternKind::Bind { name, mutable, .. } if c.guard.is_none() => {
+                    let kind = ExprKind::Cast {
+                        value: Box::new(Expr::new(ExprKind::Name("$error".into()), c.span)),
+                        kind: CastKind::AsForced,
+                        ty,
+                        target: Type::Unknown,
+                    };
+                    let kind = StmtKind::VarDecl {
+                        name,
+                        name_span: p.span,
+                        mutable,
+                        ty: None,
+                        init: Some(Expr::new(kind, c.span)),
+                        resolved: Type::Unknown,
+                    };
+                    c.body.stmts.insert(0, Stmt { kind, span: p.span });
+                    c.pattern = Some(Pattern { kind: PatternKind::Wildcard, span: p.span });
+                }
+                _ => {
+                    c.pattern = Some(p);
+                    c.ty = Some(ty);
+                }
+            }
+        }
     }
 
     fn catch_clause(&mut self, c: &mut CatchClause, any: Type, error_var: &str) -> Result<()> {
@@ -825,6 +914,7 @@ impl Normalizer<'_> {
         let error_var = self.fresh();
         Stmt {
             kind: StmtKind::DoCatch {
+                throws: None,
                 body: Block { stmts: body },
                 catches: vec![CatchClause {
                     ty: None,

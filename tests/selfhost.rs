@@ -912,13 +912,25 @@ fn ported_checker_agrees() {
     let exe = build_with(&dir, "checker", &CHECKER, "cranelift");
     let library = dir.join("library.txt");
     std::fs::write(&library, tinyswift::sema::library_source()).unwrap();
-    let input = dir.join("files.txt");
-    std::fs::write(&input, texts.iter().map(|t| format!("{t}\n@@@@\n")).collect::<String>()).unwrap();
-    let out = deep(&exe).args([&library, &input]).output().unwrap();
+    // Several processes share the files, each the next of every few.
+    let parts = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+    let outputs: Vec<Vec<String>> = std::thread::scope(|scope| {
+        let part = |k: usize| {
+            let input = dir.join(format!("files{k}.txt"));
+            let some: String = texts.iter().skip(k).step_by(parts).map(|t| format!("{t}\n@@@@\n")).collect();
+            std::fs::write(&input, some).unwrap();
+            let out = deep(&exe).args([&library, &input]).output().unwrap();
+            assert!(out.status.success(), "the ported checker failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
+        };
+        let running: Vec<_> = (0..parts).map(|k| scope.spawn(move || part(k))).collect();
+        running.into_iter().map(|t| t.join().unwrap()).collect()
+    });
     self_check(&exe, &library, &dir);
     access_check(&exe, &library, &dir);
     let _ = std::fs::remove_dir_all(&dir);
-    let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
+    let printed: usize = outputs.iter().map(Vec::len).sum();
+    let got: Vec<String> = (0..printed).filter_map(|i| outputs[i % parts].get(i / parts).cloned()).collect();
     assert_eq!(got.len(), want.len(), "the ported checker printed {} verdicts for {} files", got.len(), want.len());
     let (mut compared, mut errors) = (0, 0);
     for ((src, want), got) in texts.iter().zip(&want).zip(&got) {
@@ -937,7 +949,7 @@ fn ported_checker_agrees() {
 /// The command line tool asks for that itself (`growStack`).
 fn deep(exe: &Path) -> Command {
     let mut c = Command::new("sh");
-    c.args(["-c", "ulimit -s 32768 && exec \"$0\" \"$@\""]).arg(exe);
+    c.args(["-c", "ulimit -s 65520 && exec \"$0\" \"$@\""]).arg(exe);
     c
 }
 

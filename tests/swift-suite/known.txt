@@ -6,7 +6,7 @@ test/AssociatedTypeInference/typed_throws_getter.swift:48  # accepts: a requirem
 test/Availability/availability_literals_inferred.swift:12  # accepts: 'S' is unavailable
 test/Availability/availability_literals_inferred.swift:21  # accepts: 'S1' is unavailable
 test/Availability/availability_unavailable_overrides.swift:244  # accepts: the superclass's `init` that an initializer calls without saying so is unavailable
-test/Concurrency/attr_execution/conversions.swift:94  # accepts: `@concurrent` on a closure that is not `async`
+test/Concurrency/attr_execution/conversions.swift:94  # accepts: `@concurrent` and `nonisolated(nonsending)` on function types that are not `async`
 test/Concurrency/global_actor_function_types_swift6.swift:9  # accepts: a value that is not `Sendable` returned from another actor
 test/Concurrency/isolated_conformance.swift:146  # accepts: main actor-isolated conformance of 'PSendableS' to 'P' cannot satisfy conformance requirement for a 'Sendable' type parameter 'Self'
 test/Concurrency/toplevel/no-async-5-top-level.swift:33  # accepts: call to main actor-isolated global function 'isolatedSync()' in a synchronous nonisolated context
@@ -16,13 +16,75 @@ test/Concurrency/toplevel/synchronous_mainactor.swift:8  # accepts: main actor-i
 test/Constraints/array_literal.swift:109  # accepts: the element types of a literal in a generic function that nothing calls
 test/Constraints/closures.swift:281  # accepts: value of optional type 'Object?' must be unwrapped to a value of type 'Object'
 test/Constraints/closures.swift:802  # accepts: a call that is ambiguous between overloads whose closures give nothing
+test/Constraints/conditionally_defined_types.swift:115  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:116  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:118  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:119  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:120  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:147  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:148  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:149  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:150  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:151  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:152  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:153  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:154  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:156  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:157  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:158  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:159  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:160  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:161  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:162  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:163  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:165  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:166  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:167  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:168  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:169  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:170  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:171  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:172  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:198  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:201  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:204  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:205  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:208  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:211  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:214  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:215  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:217  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:218  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:219  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:220  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:221  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:222  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:223  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:224  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:39  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:40  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:41  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:42  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:43  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:44  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:45  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:46  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:52  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:77  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:78  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:79  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:80  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:81  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:82  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:83  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:84  # accepts: the requirements of the constrained extension that a nested type or alias is in
+test/Constraints/conditionally_defined_types.swift:88  # accepts: the requirements of the constrained extension that a nested type or alias is in
 test/Constraints/diag_ambiguities.swift:100  # accepts: ambiguous use of 'ambiguous'
 test/Constraints/diag_ambiguities.swift:35  # accepts: ambiguous use of 'rdar29691909_callee' (the one without a conversion of the argument is chosen)
 test/Constraints/diag_ambiguities.swift:68  # accepts: ambiguous use of 'itemType'
 test/Constraints/diag_ambiguities.swift:80  # accepts: binary operator '/' cannot be applied to operands of type 'T' and 'Int'
 test/Constraints/diag_ambiguities.swift:95  # accepts: cannot convert value of type 'T' to expected argument type 'Int'
 test/Constraints/dictionary_literal.swift:107  # accepts: the element types of a literal in a generic function that nothing calls
-test/Constraints/function.swift:179  # accepts: passing non-escaping parameter 'fn' to a function value that takes an '@escaping' closure (it is kept alive)
 test/Constraints/members.swift:359  # accepts: a call of the global function 'max' where a method called so is meant
 test/Constraints/moveonly_tuples.swift:13  # accepts: tuple with noncopyable element type 'Butt' is not supported
 test/Constraints/moveonly_tuples.swift:18  # accepts: type '(Int, Butt, T)' containing noncopyable element is not supported
@@ -31,6 +93,7 @@ test/Constraints/ranking_ambiguities.swift:19  # accepts: ambiguous use of 'init
 test/Constraints/ranking_ambiguities.swift:30  # accepts: ambiguous use of 'init'
 test/Constraints/ranking_ambiguities.swift:41  # accepts: ambiguous use of 'init'
 test/Constraints/ranking_ambiguities.swift:53  # accepts: ambiguous use of 'init'
+test/Constraints/rdar39931339.swift:44  # accepts: the requirements of the constrained extension that a nested type or alias is in
 test/Constraints/result_builder_diags.swift:355  # accepts: explicit 'self' in an escaping closure is not asked for
 test/Constraints/tuple-arguments-unsupported.swift:22  # accepts: closure tuple parameter does not support destructuring with implicit parameters (outside of a call's arguments)
 test/Constraints/tuple-arguments-unsupported.swift:24  # accepts: closure tuple parameter does not support destructuring with implicit parameters (outside of a call's arguments)
@@ -55,26 +118,22 @@ test/Generics/requirement_machine_diagnostics.swift:90  # accepts: duplicate inh
 test/Generics/superclass_constraint.swift:32  # accepts: two superclass constraints that no class can meet
 test/Generics/variadic_generic_types.swift:14  # accepts: enums cannot declare a type pack
 test/Generics/variadic_generic_types.swift:22  # accepts: cannot inherit from a class with a type pack
-test/IRGen/retrofitted-noncopyable-types-and-external-conformance-extensions.swift  # an optional that conforms itself is not found by 'as?' in generic code, which looks at what it holds
-test/Interpreter/archetype_casts.swift  # `self` in a protocol extension's method, given to a generic function, has the type of the class that conforms, not of its subclass
-test/Interpreter/generalized_accessors.swift  # a change through '_modify' reads the property first
-test/Interpreter/moveonly_address_maximize.swift  # a value consumed on one path only is destroyed at the end of the scope on the others, in Swift where the paths join
 test/NameLookup/name_lookup_min_max_conditional_conformance.swift:28  # accepts: use of 'max' refers to instance method rather than global function 'max' in module 'Swift'
 test/NameLookup/name_lookup_min_max_conditional_conformance.swift:46  # accepts: use of 'foo' refers to instance method rather than global function 'foo'
 test/NameLookup/scope_map_lookup.swift:30  # accepts: type 'Self.e' constrained to non-protocol, non-class type 'Self.e'
 test/Parse/ConditionalCompilation/decl_parse_errors.swift:10  # accepts: an attribute whose declaration is left out by #if
 test/Parse/ConditionalCompilation/decl_parse_errors.swift:30  # accepts: expected '}' in class
 test/Parse/ConditionalCompilation/decl_parse_errors.swift:4  # accepts: expected declaration
-test/Parse/ConditionalCompilation/invalid-runtime-name.swift:12  # accepts: `_runtime` with another name than Swift's two
-test/Parse/ConditionalCompilation/invalid-runtime-name.swift:15  # accepts: `_runtime` with another name than Swift's two
-test/Parse/ConditionalCompilation/invalid-runtime-name.swift:9  # accepts: `_runtime` with another name than Swift's two
+test/Parse/ConditionalCompilation/invalid-runtime-name.swift:12  # accepts: names that `_runtime` does not know
+test/Parse/ConditionalCompilation/invalid-runtime-name.swift:15  # accepts: names that `_runtime` does not know
+test/Parse/ConditionalCompilation/invalid-runtime-name.swift:9  # accepts: names that `_runtime` does not know
 test/Parse/copy_expr.swift:70  # accepts: 'copy' can only be applied to a local binding ('let', 'var', or parameter)
 test/Parse/diagnose_availability.swift:73  # accepts: an interpolated string literal in `@available`
 test/Parse/diagnose_availability.swift:92  # accepts: a multi-line string literal in `@available`
 test/Parse/diagnose_availability.swift:98  # accepts: an extended string literal in `@available`
 test/Parse/effectful_properties.swift:71  # accepts: '_read' beside a getter that throws
 test/Parse/execution_behavior_attrs.swift:13  # accepts: cannot use '@concurrent' because function type is isolated to a global actor 'MainActor'
-test/Parse/execution_behavior_attrs.swift:7  # accepts: `@concurrent` on a function type that is not `async`
+test/Parse/execution_behavior_attrs.swift:7  # accepts: `@concurrent` and `nonisolated(nonsending)` on function types that are not `async`
 test/Parse/ifconfig_expr.swift:74  # accepts: unexpected tokens in '#if' expression body
 test/Parse/switch.swift:270  # accepts: 'fallthrough' into a case that binds the same name with another type
 test/Parse/switch.swift:438  # accepts: '@unknown' with several patterns
@@ -87,7 +146,6 @@ test/SILGen/c_function_pointers.swift:3  # accepts: a C function pointer cannot 
 test/SILGen/diagnose_duplicate_functions.swift:18  # accepts: multiple definitions of symbol 'bar'
 test/SILGen/diagnose_duplicate_functions.swift:8  # accepts: multiple definitions of symbol 'foo'
 test/SILGen/diagnose_impossible_variadics.swift:6  # accepts: a function whose parameters are a pack as a value of a generic type (here one copy exists for each number of elements)
-test/SILGen/property_wrapper_autoclosure.swift  # the memberwise initializer works out a wrapped value before a wrapper that takes it as an '@autoclosure' starts
 test/SILOptimizer/allocboxtostack_escape.swift:11  # accepts: `@_semantics("boxtostack.mustbeonstack")`
 test/SILOptimizer/consume_operator_nonlocalmemory.swift:37  # accepts: 'consume' of a variable that an escaping closure captured
 test/SILOptimizer/consume_operator_reinit_in_defer.swift:13  # accepts what Swift's own comment says should be accepted: `x` is set again in a `defer`
@@ -96,7 +154,7 @@ test/SILOptimizer/consume_operator_reinit_in_defer.swift:31  # accepts what Swif
 test/SILOptimizer/consume_operator_reinit_in_defer.swift:43  # accepts what Swift's own comment says should be accepted: `x` is set again in a `defer`
 test/SILOptimizer/definite_init_disallow_move_only_dynamic.swift:11  # accepts: not supported
 test/SILOptimizer/di_property_wrappers_errors.swift:59  # accepts: a wrapper whose initializer has only arguments with defaults starts by itself
-test/SILOptimizer/moveonly_consume_during_borrow_1.swift:3  # accepts: a `_read` accessor gives a value of its own here, which does not borrow `x`
+test/SILOptimizer/moveonly_consume_during_borrow_1.swift:3  # accepts: a noncopyable value consumed while the same call borrows it
 test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:11  # accepts: closures may capture and pass on a copyable `borrowing` or `consuming` parameter (a copy, which is safe)
 test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:16  # accepts: closures may capture and pass on a copyable `borrowing` or `consuming` parameter (a copy, which is safe)
 test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:21  # accepts: closures may capture and pass on a copyable `borrowing` or `consuming` parameter (a copy, which is safe)
@@ -106,7 +164,6 @@ test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:36  # accepts: closure
 test/SILOptimizer/noescape_param_exclusivity.swift:11  # accepts: passing a closure which captures a non-escaping function parameter 'fn' to a call to a non-escaping function parameter can allow re-entrant modification of a variable
 test/SILOptimizer/noescape_param_exclusivity.swift:31  # accepts: passing a closure which captures a non-escaping function parameter 'fn' to a call to a non-escaping function parameter can allow re-entrant modification of a variable
 test/SILOptimizer/noescape_param_exclusivity.swift:40  # accepts: passing a closure which captures a non-escaping function parameter 'inner' to a call to a non-escaping function parameter can allow re-entrant modification of a variable
-test/SILOptimizer/sil_combine_alloc_stack.swift  # the test expects a module name of its own
 test/Sema/circular_decl_checking.swift:47  # accepts: type 'Self.e' constrained to non-protocol, non-class type 'Self.e'
 test/Sema/const_pass_as_arguments.swift:48  # accepts: `_const` is ignored
 test/Sema/const_pass_as_arguments.swift:67  # accepts: `_const` is ignored
@@ -135,7 +192,7 @@ test/attr/attr_noescape.swift:288  # accepts: '@escaping' may only be used in fu
 test/attr/attr_usableFromInline_protocol.swift:19  # accepts: type alias 'Assoc' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:38  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'UFIProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:9  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
-test/attr/execution_behavior_attrs.swift:23  # accepts: `@concurrent` on a function that is not `async`
+test/attr/execution_behavior_attrs.swift:23  # accepts: `@concurrent` and `nonisolated(nonsending)` on function types that are not `async`
 test/attr/has_attribute.swift:11  # accepts: consecutive statements on a line must be separated by
 test/attr/lexical.swift:18  # accepts: `@_eagerMove` and `@_noEagerMove` are ignored
 test/attr/lexical.swift:21  # accepts: `@_eagerMove` and `@_noEagerMove` are ignored
@@ -177,6 +234,7 @@ test/decl/subscript/subscripting.swift:343  # accepts: value of type 'GenSubscri
 test/decl/typealias/generic.swift:131  # accepts: reference to generic type 'MyType' requires arguments in <...>
 test/decl/typealias/generic.swift:132  # accepts: reference to generic type 'Array' requires arguments in <...>
 test/decl/typealias/generic.swift:138  # accepts: type 'HT' does not conform to protocol 'Hashable'
+test/decl/typealias/generic.swift:357  # accepts: an extension of a generic alias that stands for its argument
 test/decl/typealias/generic.swift:49  # accepts: type 'T' constrained to non-protocol, non-class type 'Int'
 test/decl/typealias/on_constrained_protocol.swift:11  # accepts: 'Self.Content' requires the types 'Int' and 'String' be equivalent
 test/expr/unary/async_await.swift:53  # accepts: 'async' autoclosure parameter in a non-'async' function
@@ -185,8 +243,6 @@ test/expr/unary/if_expr.swift:1279  # accepts: 'throw error' in a 'rethrows' fun
 test/expr/unary/if_expr.swift:1288  # accepts: 'throw error' in a 'rethrows' function whose 'do' throws only what its parameters do
 test/expr/unary/if_expr.swift:1558  # accepts: 'throw error' in a 'rethrows' function whose 'do' throws only what its parameters do
 test/expr/unary/keypath/salvage-with-other-type-errors.swift:53  # accepts: `!=` of optionals whose type is not `Equatable`
-test/stdlib/StringDescribing.swift:String(reflecting:)_should_include_extra_stuff_if_the_class_is_private  # a private type is shown without the file it belongs to
-test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
 test/type/opaque.swift:242  # accepts: the opaque results of two functions with the same type behind them, which callers see
 test/type/pack_expansion.swift:104  # accepts: a type pack that only its members' types name
@@ -200,3 +256,12 @@ validation-test/compiler_crashers_2_fixed/issue-55167.swift:57  # accepts: conve
 validation-test/compiler_crashers_2_fixed/issue-55309.swift:16  # accepts: a dynamic member that is an enum's case
 validation-test/compiler_crashers_2_fixed/issue-63997.swift:11  # accepts: same-type constraint 'Self' == 'J<Self.A>' is recursive
 validation-test/compiler_crashers_fixed/28806-swift-silmodule-get-or-create-function.swift:10  # accepts: multiple definitions of symbol 'main'
+test/IRGen/meta_meta_type.swift  # the type of a type is shown without the name of its module
+test/IRGen/retrofitted-noncopyable-types-and-external-conformance-extensions.swift  # an optional that conforms itself is not found by 'as?' in generic code, which looks at what it holds
+test/Interpreter/archetype_casts.swift  # `self` in a protocol extension's method, given to a generic function, has the type of the class that conforms, not of its subclass
+test/Interpreter/generalized_accessors.swift  # a change through '_modify' reads the property first
+test/Interpreter/moveonly_address_maximize.swift  # a value consumed on one path only is destroyed at the end of the scope on the others, in Swift where the paths join
+test/SILGen/property_wrapper_autoclosure.swift  # the memberwise initializer works out a wrapped value before a wrapper that takes it as an '@autoclosure' starts
+test/SILOptimizer/sil_combine_alloc_stack.swift  # the test expects a module name of its own
+test/stdlib/StringDescribing.swift:String(reflecting:)_should_include_extra_stuff_if_the_class_is_private  # a private type is shown without the file it belongs to
+test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own

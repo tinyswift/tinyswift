@@ -91,6 +91,12 @@ struct DefaultIndices<Elements: Collection>: Sequence, IteratorProtocol {
         __position = __elements.index(after: i)
         return i
     }
+    var count: Int {
+        return __elements.distance(from: __position, to: __elements.endIndex)
+    }
+    var isEmpty: Bool {
+        return __position == __elements.endIndex
+    }
 }
 extension Collection {
     func makeIterator() -> IndexingIterator<Self> {
@@ -503,5 +509,48 @@ extension Set: Collection {
     }
     func index(after i: __SetIndex<Element>) -> __SetIndex<Element> {
         return __SetIndex(__items: i.__items, __at: i.__at + 1)
+    }
+}
+// The same for a dictionary.
+struct __DictionaryIndex<Key: Hashable, Value>: Comparable {
+    let __items: [(key: Key, value: Value)]
+    let __at: Int
+    static func == (a: __DictionaryIndex<Key, Value>, b: __DictionaryIndex<Key, Value>) -> Bool {
+        return a.__at == b.__at
+    }
+    static func < (a: __DictionaryIndex<Key, Value>, b: __DictionaryIndex<Key, Value>) -> Bool {
+        return a.__at < b.__at
+    }
+}
+extension Dictionary: Collection {
+    typealias Index = __DictionaryIndex<Key, Value>
+    var startIndex: __DictionaryIndex<Key, Value> {
+        return __DictionaryIndex(__items: Array(self), __at: 0)
+    }
+    var endIndex: __DictionaryIndex<Key, Value> {
+        return __DictionaryIndex(__items: [], __at: count)
+    }
+    subscript(position: __DictionaryIndex<Key, Value>) -> (key: Key, value: Value) {
+        return position.__items[position.__at]
+    }
+    func index(after i: __DictionaryIndex<Key, Value>) -> __DictionaryIndex<Key, Value> {
+        return __DictionaryIndex(__items: i.__items, __at: i.__at + 1)
+    }
+    func makeIterator() -> __SliceIterator<(key: Key, value: Value)> {
+        return __Dictionary_makeIterator(self)
+    }
+    func index(forKey key: Key) -> __DictionaryIndex<Key, Value>? {
+        let items = Array(self)
+        for k in 0..<items.count where items[k].key == key {
+            return __DictionaryIndex(__items: items, __at: k)
+        }
+        return nil
+    }
+    @discardableResult
+    mutating func remove(at i: __DictionaryIndex<Key, Value>) -> (key: Key, value: Value) {
+        let item = self[i]
+        precondition(
+            removeValue(forKey: item.key) != nil, "Attempting to access Dictionary elements using an invalid Index")
+        return item
     }
 }

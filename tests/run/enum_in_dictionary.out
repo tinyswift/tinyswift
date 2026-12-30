@@ -1,0 +1,4 @@
+list([enum_in_dictionary.Json.number(1.0), enum_in_dictionary.Json.text("x"), enum_in_dictionary.Json.object(["b": enum_in_dictionary.Json.number(2.0)])])
+object(["a": enum_in_dictionary.Json.list([enum_in_dictionary.Json.number(1.0), enum_in_dictionary.Json.text("x"), enum_in_dictionary.Json.object(["b": enum_in_dictionary.Json.number(2.0)])])]) true
+Folder(size: 3, inside: ["bin": enum_in_dictionary.Folder(size: 1, inside: [:])])
+1

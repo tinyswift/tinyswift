@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 13,564 | 3,991 | 192 |
-| Unit tests of the standard library | 207 | 722 | 1 |
-| Programs whose output is checked | 78 | 148 | 7 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 13,757 | 3,734 | 256 |
+| Unit tests of the standard library | 223 | 706 | 1 |
+| Programs whose output is checked | 80 | 145 | 8 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -39,7 +39,7 @@ small programs, and runs each with tinyswift. No test file is copied here.
 ## Swift's own benchmarks
 
 `scripts/swift-bench.py` builds them with the LLVM, C and Cranelift back ends:
-81 of 182 files run and give the right results, and the others use something
+86 of 182 files run and give the right results, and the others use something
 that is not supported.
 
 `--time` compares their speed with `swiftc -O`, as the workflow "Swift's own
@@ -63,12 +63,12 @@ pull it down. Much slower than Swift:
 
 The features that Swift's tests use most and tinyswift lacks:
 
-* **Types:** tuples and functions as an `Any`, types of protocols
-  (`P.Type`) and of objects whose class has subclasses as values,
-  generic types nested in generic ones, generic functions that use the
+* **Types:** `C.Type` values for a class with subclasses (`type(of:)` works
+  for what is in an `Any` or `any P`), generic functions that use the
   variables of the function around them.
-* **Protocols:** `Dictionary` as a `Collection`, arrays as an
-  `any Collection`, custom `StringInterpolation` types.
+* **Errors:** closures and function types with a type of error
+  (`() throws(E) -> T`).
+* **Protocols:** arrays as an `any Collection`, custom `StringInterpolation` types.
 * **Declarations:** macros; several property wrappers on one variable, and
   wrappers of parameters; result builders whose `buildEither` has a type
   parameter that only the other branch says.

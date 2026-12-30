@@ -1,0 +1,11 @@
+3 2 0 3 items
+["Ann 31", "Bo 25", "Cy 40"] 3
+(key: "Cy", value: 40)
+25 false
+true
+(key: "k", value: 5) true (key: "k", value: 5) [(key: "k", value: 5)]
+(key: "k", value: 5) true true
+2 2
+2 2 7 ["a": 2]
+big 5
+small code(1)

@@ -1,0 +1,9 @@
+square 9 1 [1, 2] Square
+line 0 0 [0, 2] Line
+Square square
+Int true true false true
+shape square
+no shape
+true true
+E x
+Square Line Int

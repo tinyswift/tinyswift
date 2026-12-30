@@ -67,6 +67,7 @@ mod witnesses;
 mod write_back;
 pub(crate) use codable::NAMES as CODABLE;
 pub use existentials::{Req, Witness};
+pub(crate) use nested::generic_name;
 pub(crate) use protocols::COLLECTIONS;
 pub(crate) use standins::replaced;
 pub use throwing::witness_throws;
@@ -733,7 +734,26 @@ fn nullable_externs(program: &mut Program) -> String {
 /// runtime library is written with (`_tsLoad8`, `_tsStore64`, ...).
 pub fn check_with(program: Program, intrinsics: bool) -> Result<Checked> {
     let names = program.unavailable.clone();
-    check_twice(program, intrinsics).map_err(|d| crate::unavailable::explain(d, &names))
+    let again = (!intrinsics && !program.collections).then(|| program.clone());
+    let (known, composites) = (STRUCT_NAMES.with(|n| n.borrow().clone()), composites().len());
+    let mut r = check_twice(program, intrinsics);
+    if let Some(mut program) = again
+        && r.as_ref().is_err_and(|d| is_of_collection(&d.message))
+    {
+        STRUCT_NAMES.with(|n| *n.borrow_mut() = known);
+        COMPOSITES.with(|c| c.borrow_mut().truncate(composites));
+        program.collections = true;
+        r = check_twice(program, intrinsics);
+    }
+    r.map_err(|d| crate::unavailable::explain(d, &names))
+}
+
+/// Whether a dictionary lacks a member that the library's `Collection` gives
+/// it, which is only read for programs that need it.
+fn is_of_collection(message: &str) -> bool {
+    let Some((t, member)) = message.split_once("' has no member '") else { return false };
+    let members = ["startIndex", "endIndex", "index", "indices", "firstIndex", "distance", "formIndex", "remove"];
+    t.starts_with("value of type '[") && members.iter().any(|m| member.strip_suffix('\'') == Some(m))
 }
 
 fn check_twice(program: Program, intrinsics: bool) -> Result<Checked> {
@@ -744,6 +764,7 @@ fn check_twice(program: Program, intrinsics: bool) -> Result<Checked> {
     let mut checked =
         superclasses::check(program, intrinsics, None, &mut copies)?.expect("only the second pass has no result");
     if let Some(mut program) = again
+        && nested::inherit_generics(&mut program, false).is_ok()
         && let Some(uses) = standins::add(&mut program)
     {
         // The second pass numbers its types anew.
@@ -828,6 +849,8 @@ fn check_program(
         nc_mutating: HashSet::new(),
         class_changers: HashSet::new(),
         throw_ctx: vec![ThrowCtx::TopLevel],
+        caught: Vec::new(),
+        late_conformances: Vec::new(),
         try_depth: 0,
         assoc_bindings: HashMap::new(),
         assoc_inferring: HashSet::new(),
@@ -902,6 +925,7 @@ fn check_program(
         has_nested: false,
         type_instances: HashMap::new(),
         broken_instances: HashMap::new(),
+        instance_params: HashMap::new(),
         copies: Vec::new(),
         copy_params: HashMap::new(),
         conditional_copyable: HashMap::new(),
@@ -910,6 +934,7 @@ fn check_program(
         ready: false,
         instance_args: HashMap::new(),
         has_metatypes: false,
+        type_ids: Vec::new(),
         protocols: HashMap::new(),
         conformances: HashMap::new(),
         declared_conforms: HashMap::new(),
@@ -1019,7 +1044,7 @@ fn check_program(
         cx.coded = codable::synthesize(&mut program, &cx.access)?;
         cx.required_spans = program.required_inits.iter().copied().collect();
     }
-    nested::inherit_generics(&mut program)?;
+    nested::inherit_generics(&mut program, true)?;
     cx.resolve_extensions(&mut program)?;
     initializers::add_flags(&mut program);
     access::declarations(&program, &cx)?;
@@ -1763,6 +1788,9 @@ fn check_program(
     let waits = std::mem::take(&mut cx.global_async_lets);
     program.items.extend(waits.into_iter().rev().map(Item::Stmt));
     cx.infer_opaque(true)?;
+    while let Some((id, name, span)) = cx.late_conformances.pop() {
+        cx.check_conformances(id, &name, span)?;
+    }
 
     if let Some(uses) = standins {
         let mut items = Vec::new();
@@ -2336,8 +2364,9 @@ enum ThrowCtx {
     /// does not throw).
     Func(Option<Type>),
     /// The body of a `do` statement whose `catch` clauses are exhaustive
-    /// (`true`) or not (the rest go further out).
-    Do(bool),
+    /// (`true`) or not (the rest go further out). `do throws(E)` says what
+    /// it may throw.
+    Do(bool, Option<Type>),
 }
 
 #[derive(Clone, Debug)]
@@ -2406,6 +2435,12 @@ struct Checker {
     class_changers: HashSet<(StructId, String)>,
     /// Where errors thrown at this point go, innermost last.
     throw_ctx: Vec<ThrowCtx>,
+    /// For each `do` around: the type of the errors thrown in it so far
+    /// (`any Error` for different ones).
+    caught: Vec<Option<Type>>,
+    /// Types to check once the `some P` that their associated types are is
+    /// known.
+    late_conformances: Vec<(StructId, String, Span)>,
     /// Inside the operand of a `try`.
     try_depth: usize,
     /// Member declarations of nominal types (for associated types).
@@ -2544,6 +2579,8 @@ struct Checker {
     has_nested: bool,
     /// Instances of generic types: (name, type arguments) to the instance.
     type_instances: HashMap<(String, Vec<Type>), StructId>,
+    /// What names mean in the instances of generic types.
+    instance_params: HashMap<StructId, HashMap<String, Type>>,
     /// Why an instance could not be made: the first to ask may have been a
     /// trial.
     broken_instances: HashMap<StructId, Diagnostic>,
@@ -2564,6 +2601,8 @@ struct Checker {
     copy_params: HashMap<String, Type>,
     /// Whether the program has values of a type `T.Type`.
     has_metatypes: bool,
+    /// The types whose number `__tsTypeId()` gave.
+    type_ids: Vec<Type>,
     /// Declared protocols by name.
     protocols: HashMap<String, ProtocolDecl>,
     /// Each type's protocols, inherited ones included.
@@ -2777,8 +2816,7 @@ impl Checker {
                     && types[0].existential_protos().is_some()
                     && !matches!(&args[0].kind, TypeRefKind::Name(n) if self.param(n).is_some())
                 {
-                    let message = format!("the type of '{}' as a value is not supported yet", types[0]);
-                    return Err(Diagnostic::error(t.span, message));
+                    return self.any_metatype(types[0], t.span);
                 }
                 let open = |n: &String| args.iter().any(|a| standins::mentions(a, n));
                 self.open_args = self.placeholders.keys().any(open);
@@ -4087,6 +4125,20 @@ impl Checker {
             unify(r, want, &names, &mut bound, span, &self.instance_args)?;
         }
         for g in &decl.generics {
+            // The type that an `any P.Type` holds.
+            if self.has_metatypes
+                && let Some(&t) = bound.get(&g.name)
+                && let Some(ps) = t.existential_protos()
+                && let Some(i) = decl.params.iter().position(|p| metatypes::metatype_param(&p.ty) == Some(&g.name))
+                && args.get(i).is_some_and(|a| self.names_held_type(&a.value))
+            {
+                let all = self.protocol_closure(ps);
+                if g.constraints.iter().all(|(c, _)| all.contains(c))
+                    && let Some(symbol) = self.opened_generic(decl, owner, outer, &bound, &g.name, span)?
+                {
+                    return Ok(symbol);
+                }
+            }
             let Some(&t) = bound.get(&g.name) else {
                 if let Some(at) = unknown {
                     return Err(Diagnostic::error(at, "empty collection literal requires an explicit type"));
@@ -4344,6 +4396,11 @@ impl Checker {
         builtin: Option<Type>,
         (decl_span, span): (Span, Span),
     ) -> Result<Type> {
+        // The type around it, which may need this one, comes first.
+        let outer = match self.generic_around(name) {
+            Some((outer, count)) => Some((outer, count, self.generic_type(outer, types[..count].to_vec(), span)?)),
+            None => None,
+        };
         let key = (name.to_string(), types.clone());
         if let Some(&id) = self.type_instances.get(&key) {
             return match self.broken_instances.get(&id) {
@@ -4363,8 +4420,16 @@ impl Checker {
             _ => unreachable!(),
         };
         let inherits = matches!(&item, Item::Struct(s) if s.superclass.is_some());
-        let mut inst_name =
-            format!("{name}<{}>", types.iter().map(|t| swift_type_name(*t)).collect::<Vec<_>>().join(", "));
+        let written = |types: &[Type]| types.iter().map(|t| swift_type_name(*t)).collect::<Vec<_>>().join(", ");
+        let mut inst_name = format!("{name}<{}>", written(&types));
+        // In an instance of the type around it.
+        let mut around = HashMap::new();
+        if let Some((outer, count, t)) = outer {
+            let (short, outer) = (&name[outer.len()..], t);
+            let Some(id) = self.member_owner(outer) else { return Ok(outer) };
+            around = self.instance_params.get(&id).cloned().unwrap_or_default();
+            inst_name = format!("{}{short}<{}>", self.struct_info(id).name, written(&types[count..]));
+        }
         if let Some(n) = inline_array_count(name) {
             inst_name = format!("InlineArray<{n}, {}>", swift_type_name(types[0]));
         }
@@ -4420,7 +4485,8 @@ impl Checker {
             next += 1;
         }
 
-        let bound: HashMap<String, Type> = generics.iter().map(|g| g.name.clone()).zip(types).collect();
+        let mut bound = around;
+        bound.extend(generics.iter().map(|g| g.name.clone()).zip(types));
         let id = made[0].id;
         let saved = self.type_params.clone();
         // `Self` means this type, whatever type uses it first.
@@ -4459,6 +4525,7 @@ impl Checker {
             self.type_params = all;
             self.instance_aliases(&m.template, &m.name)?;
             params.push(self.type_params.clone());
+            self.instance_params.insert(m.id, self.type_params.clone());
         }
         for (m, params) in made.iter().zip(&params) {
             self.type_params = params.clone();
@@ -4716,6 +4783,13 @@ impl Checker {
         // `typealias Pair = (T, T)` in the type says what a `Pair` argument tells about `T`.
         let aliases = self.generic_aliases.get(name).cloned().unwrap_or_default();
         let mut bound = HashMap::new();
+        // (Inside the type around it, its parameters are known.)
+        if let Some((outer, count)) = self.generic_around(name)
+            && self.param(outer).is_some()
+        {
+            let known = generics[..count].iter().filter_map(|g| Some((g.name.clone(), self.param(&g.name)?)));
+            bound.extend(known);
+        }
         let mut unknown = None;
         for (a, pt) in args.iter().zip(param_types) {
             let Some(pt) = pt else { continue };
@@ -5862,7 +5936,7 @@ impl Checker {
                         span,
                         cast: None,
                     };
-                    s.kind = StmtKind::DoCatch { body, catches: vec![catch], error_var: String::new() };
+                    s.kind = StmtKind::DoCatch { throws: None, body, catches: vec![catch], error_var: String::new() };
                     return self.stmt(s);
                 }
                 if self.expr(e, None)? == Type::Nil {
@@ -6083,7 +6157,9 @@ impl Checker {
                 r?
             }
             StmtKind::Throw(e) => self.throw_stmt(e, s.span)?,
-            StmtKind::DoCatch { body, catches, error_var } => self.do_catch(body, catches, error_var, s.span)?,
+            StmtKind::DoCatch { throws, body, catches, error_var } => {
+                self.do_catch(throws.as_ref(), body, catches, error_var, s.span)?
+            }
         }
         Ok(())
     }
@@ -7591,6 +7667,13 @@ impl Checker {
             ExprKind::Access(..) => unreachable!("set after type checking"),
             ExprKind::Checked(inner) => inner.ty,
             ExprKind::Closure(_) => return self.closure(e, expected),
+            // `let shape: some Shape = Square()` (see the parser).
+            ExprKind::Cast { value, ty: ty @ TypeRef { kind: TypeRefKind::Opaque(..), .. }, .. } => {
+                let t = self.expr(value, None)?;
+                self.check_opaque("some", ty, t, value.span)?;
+                *e = std::mem::replace(&mut **value, Expr::new(ExprKind::Nil, e.span));
+                return Ok(t);
+            }
             ExprKind::Cast { value, kind, ty, target } => {
                 if *kind == CastKind::As {
                     self.bind_unbound(ty, value)?;
@@ -7621,6 +7704,12 @@ impl Checker {
                 }
                 let vt = self.expr(value, None)?;
                 if let Some(made) = self.other_cast(value, (kind, ty, e.span), vt, t) {
+                    *e = made;
+                    return self.expr(e, expected);
+                }
+                if self.param("__X").is_none()
+                    && let Some(made) = self.class_type_cast(value, vt, t, kind, e.span)?
+                {
                     *e = made;
                     return self.expr(e, expected);
                 }
@@ -7894,6 +7983,22 @@ impl Checker {
                     (lt, self.operand_of(op, r, rhint)?)
                 };
                 // `T.self == Int.self`
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && !matches!((&l.kind, &r.kind), (ExprKind::Nil, _) | (_, ExprKind::Nil))
+                    && self.compares_types(lt, rt)
+                {
+                    let (mut a, mut b) = ((**l).clone(), (**r).clone());
+                    (a, b) = (opening::checked(a, lt), opening::checked(b, rt));
+                    let args = [a, b].map(|value| Arg { label: None, value }).into();
+                    let same = Expr::new(library_members::library_call("__tsSameType".into(), args, e.span), e.span);
+                    e.kind = match op {
+                        BinOp::Eq => same.kind,
+                        _ => ExprKind::Unary(UnOp::Not, Box::new(same)),
+                    };
+                    let t = self.expr(e, None);
+                    strip_checked(e);
+                    return t;
+                }
                 if matches!(op, BinOp::Eq | BinOp::Ne)
                     && let (Some(a), Some(b)) = (self.metatype_of(lt), self.metatype_of(rt))
                 {
@@ -8753,10 +8858,21 @@ impl Checker {
                         *callee = Callee::Name(self.struct_info(id).name.clone(), nspan);
                         return self.call(e, expected);
                     }
+                    // `Outer<Int>.Inner(...)`, a generic type in there.
+                    if let Some(inner) = self.generic_inside(id, &name) {
+                        let around = self.instance_params.get(&id).cloned().unwrap_or_default();
+                        let t = self
+                            .within_names(&around, |c| c.infer_generic_init(&inner, args, &labels, expected, span))?;
+                        *callee = Callee::Name(t.to_string(), nspan);
+                        return self.call(e, expected);
+                    }
                     return self.enum_case_call(e, id, &name, nspan);
                 }
                 // `x.init()` on a value; only `self.init(...)` in an initializer delegates.
-                if name == "init" && !(matches!(recv.kind, ExprKind::SelfRef) && self.in_init) {
+                if name == "init"
+                    && !(matches!(recv.kind, ExprKind::SelfRef) && self.in_init)
+                    && !self.names_held_type(recv)
+                {
                     return Err(Diagnostic::error(
                         *name_span,
                         "'init' is a member of the type; use 'type(of: ...)' to initialize a new object of the same dynamic type",
@@ -9491,6 +9607,18 @@ impl Checker {
                 return self.call(e, expected);
             }
             let t = self.expr(&mut args[0].value, expected)?;
+            if matches!(t, Type::Struct(id) | Type::Enum(id) | Type::Class(id) if self.sequence_iterator(id).is_some())
+                || self.any_sequence(t)
+                || t.dict_types().is_some()
+            {
+                // (A call with a closure, which was not tried above.)
+                let inner = std::mem::replace(&mut args[0].value, Expr::new(ExprKind::Nil, span));
+                let mut checked = Expr::new(ExprKind::Checked(Box::new(inner)), span);
+                checked.ty = t;
+                args[0].value = checked;
+                *callee = Callee::Name("__tsCollect".into(), name_span);
+                return self.call(e, expected);
+            }
             let r = match t {
                 Type::String => Type::array(Type::Character),
                 _ if t.array_elem().is_some() => t,
@@ -10327,11 +10455,14 @@ impl Checker {
             if self.struct_ids.contains_key(&full) || self.generic_types.contains_key(&full) {
                 return Some(full);
             }
+            if let Some(full) = self.struct_ids.get(scope).and_then(|id| self.generic_inside(*id, n)) {
+                return Some(full);
+            }
             if standins::is_stand_in(scope) {
                 // (`S.SubSequence` of a parameter `S` is not in a type `S`.)
                 return None;
             }
-            scope = scope.rsplit_once('.')?.0;
+            scope = nested::name_around(scope)?;
         }
     }
 
@@ -11933,6 +12064,12 @@ impl Checker {
                 } else {
                     expected.unwrap_or(Type::Void)
                 }
+            }
+            // Where an object is, for `ObjectIdentifier`.
+            "__tsObjectBits" if stdlib::is_library(span) => {
+                expect_args(name, args, &[None], span)?;
+                self.expr(&mut args[0].value, None)?;
+                Type::Int
             }
             // Memory-mapped registers (`VOLATILE`): a fixed-width integer
             // at an address, read or written exactly once.

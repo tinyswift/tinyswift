@@ -152,7 +152,7 @@ struct Fallthrough {
                 new.append(
                     CatchClause(
                         type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: try block(c.body, inner, false),
-                        at: c.at))
+                        at: c.at, thrown: c.thrown))
             }
             kind = .doCatch(done, new)
         default:

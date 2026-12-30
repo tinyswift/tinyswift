@@ -1515,6 +1515,9 @@ extension Lower {
         let savedRet = c.ret
         let savedInit = c.inInit
         let savedDirect = c.direct
+        let savedThrows = c.throwCtx
+        c.throwCtx = [ThrowCtx(kind: "doAll")]
+        defer { c.throwCtx = savedThrows }
         c.direct = ""
         c.ret = ret
         c.inInit = false

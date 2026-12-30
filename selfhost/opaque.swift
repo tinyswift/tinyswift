@@ -17,6 +17,13 @@ struct OpaqueWork {
 // a member of an instance, its key in `Checker.opaqueMembers` comes second.)
 let opaqueUnknown = Ty.existential(["$opaque"])
 
+func isOpaqueRef(_ t: TypeRef) -> Bool {
+    if case .opaque = t.kind {
+        return true
+    }
+    return false
+}
+
 func isOpaqueUnknown(_ t: Ty) -> Bool {
     if case .existential(let ps) = t, ps.first == "$opaque" {
         return true
@@ -80,6 +87,34 @@ extension Checker {
             pending.append(body)
         }
         return known
+    }
+
+    // The type behind the opaque result of the member `m` of `name`, for an
+    // associated type; not known yet before all types are.
+    mutating func memberResult(_ m: FuncDecl, _ name: String) throws -> Ty {
+        let t = try opaqueResult(m, name)
+        if !isOpaqueUnknown(t) || !opaqueReady || filling > 0 || opaqueOpen.contains(opaqueKey(m, name, typeParams)) {
+            return t
+        }
+        let work = OpaqueWork(f: m, owner: name, params: memberParams(m, typeParams))
+        guard let found = try inferResult(work).0 else {
+            return t
+        }
+        setOpaqueResult(work, found)
+        return found
+    }
+
+    // Whether an associated type of `name` is the opaque result of a member
+    // whose type is not known yet.
+    mutating func awaitsOpaque(_ name: String) throws -> Bool {
+        for p in conformances[name] ?? [] {
+            for a in protocols[p]?.assoc ?? [] {
+                if let t = try assocBinding(name, a.name), isOpaqueUnknown(t) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     // What the type parameters around the member `m` stand for: `params`,
@@ -180,14 +215,15 @@ extension Checker {
                 failure ?? CheckError(message: "cannot infer the underlying type of this opaque result", at: from, end: to)
             )
         }
-        try checkOpaque(w.f, t, at, end)
+        try checkOpaque(w.f.name, w.f.ret, t, at, end)
         opaque[opaqueKey(w.f, w.owner, w.params)] = t
         return (t, nil)
     }
 
-    // Checks that `t`, what `f` returns, is what its `some P` says.
-    mutating func checkOpaque(_ f: FuncDecl, _ t: Ty, _ from: Int, _ to: Int) throws {
-        guard let r = f.ret, case .opaque(let protos) = r.kind else {
+    // Checks that `t`, what `name` returns or is, is what its `some P`,
+    // `type`, says.
+    mutating func checkOpaque(_ name: String, _ type: TypeRef?, _ t: Ty, _ from: Int, _ to: Int) throws {
+        guard let r = type, case .opaque(let protos) = r.kind else {
             return
         }
         for k in 0..<protos.count where !conforms(t, protos[k]) {
@@ -202,7 +238,7 @@ extension Checker {
                 if !ancestors(t).contains(want) {
                     throw CheckError(
                         message:
-                        "return type of '\(f.name)' requires that '\(display(t))' inherit from '\(display(.named(want)))'",
+                        "return type of '\(name)' requires that '\(display(t))' inherit from '\(display(.named(want)))'",
                         at: at)
                 }
             }
@@ -214,7 +250,7 @@ extension Checker {
             if !same(have, want) {
                 throw CheckError(
                     message:
-                    "return type of '\(f.name)' requires the types '\(display(have))' and '\(display(want))' be equivalent",
+                    "return type of '\(name)' requires the types '\(display(have))' and '\(display(want))' be equivalent",
                     at: at)
             }
         }

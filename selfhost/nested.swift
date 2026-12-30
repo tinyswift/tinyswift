@@ -2,6 +2,10 @@
 // has a `Node` for each `T`, so an instance of `List` comes with instances
 // of the types nested in it, named `List<Int>.Node`. The declarations of
 // those are templates with the parameters of the type around them.
+//
+// A generic one has those before its own: `List<Int>.Pair<Bool>` is the
+// instance of `List.Pair` for `Int` and `Bool`, made when it is used. The
+// parser writes it so (`TypeMacro.nested`).
 
 // An instance of a generic type, or of a type nested in it.
 struct Instance {
@@ -10,11 +14,6 @@ struct Instance {
     let name: String
     let decl: TypeDecl?
     let enumDecl: EnumDecl?
-}
-
-struct GenericName {
-    let name: String
-    let args: [TypeRef]
 }
 
 // The name, place and generic parameters of `item`, or an empty name if it
@@ -30,71 +29,95 @@ func genericsOf(_ item: Item) -> (String, [GenericParam], Int) {
     }
 }
 
-// Gives the types nested in generic types the parameters of those.
-func inheritGenerics(_ items: [Item]) throws -> [Item] {
+// Gives the types nested in generic types the parameters of those: `all` of
+// them, or those with parameters of their own.
+func inheritGenerics(_ items: [Item], all: Bool) throws -> [Item] {
     var items = items
     var generics: [String: [GenericParam]] = [:]
-    for item in items {
-        let (name, own, _) = genericsOf(item)
+    // Those around others first.
+    var order: [(Int, Int)] = []
+    for k in 0..<items.count {
+        let (name, own, _) = genericsOf(items[k])
         if !own.isEmpty {
             generics[name] = own
         }
-    }
-    var changed = true
-    while changed {
-        changed = false
-        for k in 0..<items.count {
-            // (Not a stand-in for an associated type, which has a mark.)
-            let (name, own, place) = genericsOf(items[k])
-            guard let parts = splitLastDot(name), !isMarked(parts[1]) else {
-                continue
-            }
-            guard let outer = generics[parts[0]] else {
-                if ["Array", "Dictionary", "Optional", "Set"].contains(parts[0]) {
-                    throw CheckError(message: "types nested in '\(parts[0])' are not supported yet", at: place)
-                }
-                continue
-            }
-            if own.isEmpty {
-                switch items[k] {
-                case .typeDecl(var d):
-                    d.generics = outer
-                    items[k] = .typeDecl(d)
-                case .enumDecl(var d):
-                    d.generics = outer
-                    items[k] = .enumDecl(d)
-                default:
-                    break
-                }
-                generics[name] = outer
-                changed = true
-            } else if own.map({ $0.at }) != outer.map({ $0.at }) {
-                throw CheckError(message: "generic types nested in generic types are not supported yet", at: place)
-            }
+        if name.contains(".") {
+            order.append((name.filter { $0 == "." }.count, k))
         }
+    }
+    if order.isEmpty {
+        return items
+    }
+    order.sort { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }
+    for (_, k) in order {
+        // (Not a stand-in for an associated type, which has a mark.)
+        let (name, own, place) = genericsOf(items[k])
+        guard let parts = splitLastDot(name), !isMarked(parts[1]) else {
+            continue
+        }
+        guard let outer = generics[parts[0]] else {
+            if ["Array", "Dictionary", "Optional", "Set"].contains(parts[0]) {
+                throw CheckError(message: "types nested in '\(parts[0])' are not supported yet", at: place)
+            }
+            continue
+        }
+        if own.isEmpty && !all {
+            // (Those in it need them.)
+            generics[name] = outer
+            continue
+        }
+        let given = own.count >= outer.count && Array(own[..<outer.count]).map { $0.at } == outer.map { $0.at }
+        let whole = given ? own : outer + own
+        switch items[k] {
+        case .typeDecl(var d):
+            d.generics = whole
+            items[k] = .typeDecl(d)
+        case .enumDecl(var d):
+            d.generics = whole
+            items[k] = .enumDecl(d)
+        default:
+            break
+        }
+        generics[name] = whole
     }
     return items
-}
-
-// The name and the arguments of the generic type that `t` names, which may
-// be one nested in another: `List.Node` and `T` for `List<T>.Node`.
-func genericName(_ t: TypeRef) -> GenericName? {
-    switch t.kind {
-    case .generic(let n, let args):
-        return GenericName(name: n, args: args)
-    case .member(let outer, let m):
-        if let found = genericName(outer) {
-            return GenericName(name: found.name + "." + m, args: found.args)
-        }
-        return nil
-    default:
-        return nil
-    }
 }
 
 extension Checker {
     func isGeneric(_ name: String) -> Bool {
         return genericStructs[name] != nil || genericEnums[name] != nil
+    }
+
+    // How many type parameters `name` has, with those of the types around it.
+    func parameterCount(_ name: String) -> Int {
+        return genericStructs[name]?.generics.count ?? genericEnums[name]?.generics.count ?? 0
+    }
+
+    // Whether the generic type `name` has parameters of its own.
+    func isRoot(_ name: String) -> Bool {
+        guard let parts = splitLastDot(name) else {
+            return true
+        }
+        return parameterCount(name) > parameterCount(parts[0])
+    }
+
+    // The generic type around the generic type `name`, which has parameters
+    // of its own, and the number of its parameters.
+    func genericAround(_ name: String) -> (String, Int)? {
+        guard let parts = splitLastDot(name), isGeneric(parts[0]), isRoot(name) else {
+            return nil
+        }
+        return (parts[0], parameterCount(parts[0]))
+    }
+
+    // The generic type `name` with parameters of its own in that of which
+    // `inst` is an instance.
+    func genericInside(_ inst: String, _ name: String) -> String? {
+        if !inst.contains("<") {
+            return nil
+        }
+        let full = genericBase(inst) + "." + name
+        return isGeneric(full) && genericAround(full) != nil ? full : nil
     }
 
     // The instance `first` and those of the types nested in it.
@@ -105,7 +128,7 @@ extension Checker {
             let outer = made[next]
             let names = Array(genericStructs.keys) + Array(genericEnums.keys)
             for n in names.sorted() {
-                if let parts = splitLastDot(n), parts[0] == outer.template {
+                if let parts = splitLastDot(n), parts[0] == outer.template, !isRoot(n) {
                     made.append(Instance(
                         template: n, name: outer.name + "." + parts[1], decl: genericStructs[n],
                         enumDecl: genericEnums[n]))

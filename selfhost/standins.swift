@@ -973,14 +973,33 @@ func isGap(_ e: Error) -> Bool {
     return true
 }
 
+// Whether a dictionary lacks a member that the library's `Collection` gives
+// it, which is only read for programs that need it.
+func isOfCollection(_ message: String) -> Bool {
+    if !message.hasPrefix("value of type '[") {
+        return false
+    }
+    let members = ["startIndex", "endIndex", "index", "indices", "firstIndex", "distance", "formIndex", "remove"]
+    return members.contains { message.hasSuffix("' has no member '\($0)'") }
+}
+
 extension Checker {
     // Checks the program `source`, and then what is generic in it. Adds the
     // copies that staticchoice.swift is about.
     mutating func checkFile(_ source: inout File) throws {
         var needed: [NeededCopy] = []
         choice.start(source.items)
-        try checkCopying(source, nil, &needed)
+        do {
+            try checkCopying(source, nil, &needed)
+        } catch let error as CheckError where !source.collections && isOfCollection(error.message) {
+            source.collections = true
+            needed = []
+            startAgain()
+            choice.start(source.items)
+            try checkCopying(source, nil, &needed)
+        }
         var file = source
+        file.items = (try? inheritGenerics(file.items, all: false)) ?? file.items
         if let uses = addStandIns(&file, library.parts["collections"] ?? []) {
             var second = Checker(library: library)
             choice.isSecond = true

@@ -390,7 +390,7 @@ final class Lower {
     // object which tells its type.
     func isWrapped(_ t: Ty) -> Bool {
         switch t {
-        case .string, .character, .bool, .int, .double, .sized, .array, .dict, .optional:
+        case .string, .character, .bool, .int, .double, .sized, .array, .dict, .optional, .tuple, .function:
             return true
         case .named(let n):
             return info(n).isEnum

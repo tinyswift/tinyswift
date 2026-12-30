@@ -721,6 +721,14 @@ struct Building {
     }
 }
 
+// `{ fatalError() }`, whose `Never` is what every builder takes.
+func isFatal(_ body: [Stmt]) -> Bool {
+    if body.count == 1, case .expr(let e) = body[0].kind, case .call(let c, _) = e.kind, case .name("fatalError") = c {
+        return true
+    }
+    return false
+}
+
 extension Parser {
     // The body of a function or closure whose `{` is at `at`, with what its
     // builder makes of it if it has one.
@@ -728,7 +736,7 @@ extension Parser {
         guard let use = operators.builders.bodies[at] else {
             return body
         }
-        if returnsValue(body) {
+        if returnsValue(body) || isFatal(body) {
             return body
         }
         let end = at + 1

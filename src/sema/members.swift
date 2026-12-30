@@ -190,13 +190,24 @@ extension ArraySlice: Equatable where Element: Equatable {
 }
 // `T.Type` (see `metatypes.rs`).
 /// The type `Any.Type`.
-protocol __AnyMetatype: CustomStringConvertible {}
+protocol __AnyMetatype: CustomStringConvertible {
+    var __id: Int { get }
+}
 struct __Metatype<T>: __AnyMetatype {
     init() {}
     init(of value: T) {}
     var description: String {
         return __tsTypeName()
     }
+    var __id: Int {
+        return __tsTypeId()
+    }
+}
+func __tsSameType(_ a: Any.Type?, _ b: Any.Type?) -> Bool {
+    if let a, let b {
+        return a.__id == b.__id
+    }
+    return a == nil && b == nil
 }
 struct __SliceIterator<Element>: IteratorProtocol {
     let __base: [Element]
@@ -545,6 +556,9 @@ func __Dictionary_init<K: Hashable, S: Sequence>(
 func __Dictionary_init<K: Hashable, V>(minimumCapacity: Int) -> [K: V] {
     return [:]
 }
+func __Dictionary_randomElement<K, V>(_ d: [K: V]) -> (key: K, value: V)? {
+    return Array(d).randomElement()
+}
 func __Dictionary_get_first<K, V>(_ d: [K: V]) -> (key: K, value: V)? {
     return __tsDictPairs(d).first
 }
@@ -573,6 +587,17 @@ func __String_reserveCapacity(_ s: inout String, _ n: Int) {
 }
 func __String_removeAll(_ s: inout String, keepingCapacity: Bool = false) {
     s = ""
+}
+func __String_removeAll(_ s: inout String, where test: (Character) throws -> Bool) rethrows {
+    s = try s.filter { try !test($0) }
+}
+func __String_replaceSubrange(_ s: inout String, _ r: Range<__StringIndex>, with new: String) {
+    let lo = __tsStrOffset(s, r.lowerBound)
+    let hi = __tsStrOffset(s, r.upperBound)
+    s = _tsSubstring(s, 0, lo) + new + _tsSubstring(s, hi, _tsStrCount(s))
+}
+func __String_removeSubrange(_ s: inout String, _ r: Range<__StringIndex>) {
+    __String_replaceSubrange(&s, r, with: "")
 }
 func __String_insert(_ s: inout String, _ c: Character, at i: __StringIndex) {
     __String_insert(&s, contentsOf: String(c), at: i)

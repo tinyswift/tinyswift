@@ -137,7 +137,7 @@ impl Checker {
         let r = self.infer_assoc(id, member);
         self.assoc_inferring.remove(&key);
         let t = r?;
-        if let Some(t) = t {
+        if let Some(t) = t.filter(|t| *t != Type::Unknown) {
             self.assoc_bindings.insert(key, t);
         }
         Ok(t)
@@ -188,6 +188,8 @@ impl Checker {
         }
         let plain = |t: &TypeRef| standins::replaced(t, &aliases);
         let mut found: Option<TypeRef> = None;
+        // The member whose `some P` it is.
+        let mut opaque = None;
         // What Swift's own protocols say: the types of `next()` and
         // `makeIterator()`.
         let returned = |name: &str| {
@@ -232,22 +234,37 @@ impl Checker {
                 let rets = f.ret.iter().zip(m.ret.iter());
                 if let Some(t) = pairs.chain(rets).find_map(|(r, h)| match_refs(&plain(r), h, member)) {
                     found = Some(t.clone());
+                    opaque = opaque::is_opaque(m).then(|| m.clone());
                     break;
+                }
+                // `func load() throws(Failure)`
+                if let Some(Some(r)) = &f.throws {
+                    let kind = match &m.throws {
+                        None => TypeRefKind::Name("Never".into()),
+                        Some(None) => TypeRefKind::Existential(vec![("Error".into(), m.name_span)], Vec::new()),
+                        Some(Some(t)) => t.kind.clone(),
+                    };
+                    let have = TypeRef { kind, span: m.name_span };
+                    if let Some(t) = match_refs(&plain(r), &have, member) {
+                        found = Some(t.clone());
+                        break;
+                    }
                 }
             }
             if found.is_some() {
                 break;
             }
             for pr in &pd.props {
-                let have = decls.fields.iter().find(|f| f.name == pr.name).and_then(|f| f.ty.as_ref()).or_else(|| {
-                    decls
-                        .methods
-                        .iter()
-                        .find(|m| m.kind == FuncKind::Getter && m.name == pr.name)
-                        .and_then(|m| m.ret.as_ref())
-                });
+                let getter = decls.methods.iter().find(|m| m.kind == FuncKind::Getter && m.name == pr.name);
+                let have = decls
+                    .fields
+                    .iter()
+                    .find(|f| f.name == pr.name)
+                    .and_then(|f| f.ty.as_ref())
+                    .or_else(|| getter.and_then(|m| m.ret.as_ref()));
                 if let Some(t) = have.and_then(|h| match_refs(&plain(&pr.ty), h, member)) {
                     found = Some(t.clone());
+                    opaque = getter.filter(|m| opaque::is_opaque(m)).cloned();
                     break;
                 }
             }
@@ -269,7 +286,10 @@ impl Checker {
         let params = self.type_decls[&id].params.clone();
         let saved = std::mem::replace(&mut self.type_params, params);
         let saved_owner = self.sig_owner.replace(id);
-        let r = self.resolve_type(&tr);
+        let r = match opaque.filter(|_| matches!(tr.kind, TypeRefKind::Opaque(..))) {
+            Some(m) => self.member_result(&m, id),
+            None => self.resolve_type(&tr),
+        };
         self.type_params = saved;
         self.sig_owner = saved_owner;
         r.map(Some)

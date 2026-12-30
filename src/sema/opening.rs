@@ -21,6 +21,7 @@
 //! `__wN` is one more requirement of `P`, which `fill_witnesses` meets once
 //! all types whose values become an `any P` are known.
 
+use super::existentials::same_shape;
 use super::*;
 use crate::lexer::Tok;
 
@@ -323,10 +324,10 @@ func __c{n}({own}) {effects}{result}{{
     }
 
     /// The property `name` that the protocols of `any` require.
-    fn required_property(&self, any: Type, name: &str) -> Option<PropReq> {
+    fn required_property(&self, any: Type, name: &str, of_type: bool) -> Option<PropReq> {
         let ps = self.protocol_closure(any.existential_protos()?);
         let all = ps.iter().filter_map(|p| self.protocols.get(p)).flat_map(|d| d.props.iter());
-        let mut all = all.filter(|p| p.name == name && !p.is_static);
+        let mut all = all.filter(|p| p.name == name && p.is_static == of_type);
         let first = all.next()?;
         let mut p = all.find(|p| p.settable).unwrap_or(first).clone();
         p.ty = standins::replaced(&p.ty, &self.written_bounds(any));
@@ -361,6 +362,10 @@ func __c{n}({own}) {effects}{result}{{
         span: Span,
     ) -> Result<Option<FuncSig>> {
         let objects = self.holds_objects(any);
+        // The members of the types that an `any P.Type` holds are static.
+        let held = any;
+        let of = self.any_of_metatype(any);
+        let (any, of_type) = (of.unwrap_or(any), of.is_some());
         if name == WEAKLY {
             let doing = Doing {
                 params: vec![(any, false)],
@@ -374,20 +379,21 @@ func __c{n}({own}) {effects}{result}{{
             };
             return self.opened(WEAKLY.into(), doing, span).map(Some);
         }
+        let getter = if of_type { FuncKind::StaticGetter } else { FuncKind::Getter };
         let Some(labels) = labels else {
-            let ty = match self.required_property(any, name) {
+            let ty = match self.required_property(any, name, of_type) {
                 Some(p) => p.ty,
-                None if name == "hashValue" && self.any_has(any, "Hashable") => {
+                None if name == "hashValue" && !of_type && self.any_has(any, "Hashable") => {
                     TypeRef { kind: TypeRefKind::Name("Int".into()), span }
                 }
-                None => match self.protocol_members(any, name).into_iter().find(|f| f.kind == FuncKind::Getter) {
+                None => match self.protocol_members(any, name).into_iter().find(|f| f.kind == getter) {
                     Some(f) if f.requires.is_empty() => f.ret.unwrap(),
                     _ => return Ok(None),
                 },
             };
             let Some(ret) = self.covariant(&ty, any) else { return Err(self.unusable(any, name, span)) };
             let doing = Doing {
-                params: vec![(any, false)],
+                params: vec![(held, false)],
                 me: 0,
                 ret,
                 throws: None,
@@ -399,10 +405,19 @@ func __c{n}({own}) {effects}{result}{{
             return self.opened(format!("get {name}"), doing, span).map(Some);
         };
         let subscript = name == "subscript";
-        let kind = if subscript { FuncKind::Getter } else { FuncKind::Normal };
+        let kind = match name {
+            "subscript" => getter,
+            "init" if of_type => FuncKind::Init,
+            _ if of_type => FuncKind::Static,
+            _ => FuncKind::Normal,
+        };
         let mut all = self.protocol_members(any, name);
         all.retain(|f| f.kind == kind && f.requires.is_empty() && param_labels(f) == labels);
         let f = match all.len() {
+            // `init?`
+            0 if kind == FuncKind::Init => {
+                return self.opened_member(held, crate::parser::FAILABLE, Some(labels), call, span);
+            }
             0 => return Ok(None),
             1 => all.remove(0),
             _ => self.meant_member(all, any, name, call, span)?,
@@ -420,7 +435,7 @@ func __c{n}({own}) {effects}{result}{{
             let symbol = self.instantiate_in(&alone, None, &HashMap::new(), call.0, call.1, span)?;
             instance = Some(self.all_sigs[&symbol].clone());
         }
-        let mut params = vec![(any, f.mutating && !objects)];
+        let mut params = vec![(held, f.mutating && !objects && !of_type)];
         for (i, p) in f.params.iter().enumerate() {
             if self.of_self(&p.ty, any) || p.variadic {
                 return Err(self.unusable(any, name, span));
@@ -432,6 +447,7 @@ func __c{n}({own}) {effects}{result}{{
             params.push((t, p.inout));
         }
         let ret = match &f.ret {
+            _ if kind == FuncKind::Init => any,
             Some(_) if let Some(s) = &instance => s.ret,
             Some(t) => self.covariant(t, any).ok_or_else(|| self.unusable(any, name, span))?,
             None => Type::Void,
@@ -511,7 +527,7 @@ func __c{n}({own}) {effects}{result}{{
 
     /// Whether the property `name` of `any` can be set.
     pub(super) fn sets_opened(&self, any: Type, name: &str) -> bool {
-        self.required_property(any, name).is_some_and(|p| p.settable && !self.of_self(&p.ty, any))
+        self.required_property(any, name, false).is_some_and(|p| p.settable && !self.of_self(&p.ty, any))
     }
 
     /// The function that sets the property `name` of `any`, which is a `t`.
@@ -604,12 +620,17 @@ func __c{n}({own}) {effects}{result}{{
         span: Span,
     ) -> Result<Option<String>> {
         let any = bound[open];
+        let of_type = decl.params.iter().any(|p| metatypes::metatype_param(&p.ty).is_some_and(|n| n == open));
         let is_open = |t: &TypeRef| matches!(&t.kind, TypeRefKind::Name(n) if n == open);
+        let takes = |t: &TypeRef| match metatypes::metatype_param(t) {
+            Some(n) if of_type => n == open,
+            _ => is_open(t),
+        };
         let holds = |t: &TypeRef| standins::mentions(t, open);
         let named: Vec<usize> =
-            (0..decl.params.len()).filter(|i| is_open(&decl.params[*i].ty) || holds(&decl.params[*i].ty)).collect();
+            (0..decl.params.len()).filter(|i| takes(&decl.params[*i].ty) || holds(&decl.params[*i].ty)).collect();
         let [at] = named[..] else { return Ok(None) };
-        if !is_open(&decl.params[at].ty)
+        if !takes(&decl.params[at].ty)
             || decl.params.iter().any(|p| p.variadic || p.autoclosure)
             || !matches!(decl.kind, FuncKind::Normal | FuncKind::Static)
         {
@@ -645,8 +666,12 @@ func __c{n}({own}) {effects}{result}{{
             params.push((self.struct_info(id).self_type(id), decl.mutating && !self.struct_info(id).is_class));
         }
         let first = params.len();
-        for p in &decl.params {
-            params.push((self.within_names(&names, |c| c.resolve_value_type(&p.ty))?, p.inout));
+        for (i, p) in decl.params.iter().enumerate() {
+            let t = match of_type && i == at {
+                true => self.any_metatype(any, span)?,
+                false => self.within_names(&names, |c| c.resolve_value_type(&p.ty))?,
+            };
+            params.push((t, p.inout));
         }
         let args = decl.params.iter().enumerate().map(|(i, p)| {
             let label = p.label.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
@@ -750,8 +775,26 @@ func __c{n}({own}) {effects}{result}{{
             *e = Expr::new(ExprKind::OptionalEval(Box::new(call)), span);
             return self.expr(e, Some(some));
         }
+        if same_shape(t, any) {
+            // Another tuple with these elements, or a function that may throw.
+            let mut same = checked(value.clone(), t);
+            if let (Some(have), Some(want)) = (t.tuple_elems(), any.tuple_elems())
+                && have.iter().zip(&want).all(|((_, a), (_, b))| a == b)
+            {
+                let elem = |(k, (label, _)): (usize, &(Option<String>, Type))| {
+                    let part = ExprKind::TupleField(Box::new(checked(value.clone(), t)), k);
+                    (label.clone(), Expr::new(part, span))
+                };
+                same = Expr::new(ExprKind::Tuple(want.iter().enumerate().map(elem).collect()), span);
+            }
+            if self.expr(&mut same, Some(any)).is_ok() && self.convert(&mut same, any).is_ok() {
+                *e = same;
+                self.convert(e, some)?;
+                return Ok(some);
+            }
+        }
         let alike = t.array_elem().is_some() == any.array_elem().is_some();
-        if t.is_collection() && any.is_collection() && alike {
+        if t.is_collection() && any.is_collection() && alike || same_shape(t, any) {
             let message = format!("casting to '{any}' is not supported yet when the value may be of type '{t}'");
             return Err(Diagnostic::error(span, message));
         }

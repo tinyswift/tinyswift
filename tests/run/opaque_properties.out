@@ -1,0 +1,5 @@
+square circle square circle circle
+title Text(text: "page")
+Both<Title, Text>
+Text(text: "title")
+true

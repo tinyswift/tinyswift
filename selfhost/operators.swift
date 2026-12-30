@@ -34,6 +34,107 @@ struct TypeMacro {
     let params: [String]
     // What follows the `=`.
     let body: [Token]
+    // It stands for a generic type in a generic type: `Outer.Inner<A, B>`,
+    // with the parameters of both, for `Inner<B>` inside `Outer<A>`.
+    var nested = false
+    // The type that it is a member of (or empty), with the names of that
+    // type's parameters and of the types in it.
+    var owner = ""
+    var outer: [String] = []
+    var members: [String] = []
+}
+
+// The types around a token, while `findAliases` looks for aliases.
+struct TypeScopes {
+    // The type that each open brace is of, or nothing.
+    var open: [String] = []
+    // The type whose brace comes next.
+    var next = ""
+    var params: [String: [String]] = [:]
+    var members: [String: [String]] = [:]
+    // Generic types in generic types: name, type around it, parameters.
+    var nested: [(String, String, [String])] = []
+    // The protocols and superclasses of types.
+    var parents: [(String, [String])] = []
+
+    mutating func see(_ tokens: [Token], _ i: Int) {
+        var word = ""
+        switch tokens[i].tok {
+        case .punct("{"):
+            open.append(next)
+            next = ""
+            return
+        case .punct("}"):
+            _ = open.popLast()
+            return
+        case .punct(let p):
+            word = p
+        case .ident(let n):
+            word = n
+        default:
+            return
+        }
+        let isType = ["struct", "enum", "class", "actor", "protocol", "extension"].contains(word)
+        guard isType || word == "typealias" || word == "associatedtype", i + 1 < tokens.count,
+            case .ident(let name) = tokens[i + 1].tok
+        else {
+            return
+        }
+        let around = open.last ?? ""
+        if !around.isEmpty && word != "extension" {
+            members[around, default: []].append(name)
+        }
+        if !isType {
+            return
+        }
+        var full = around.isEmpty ? name : around + "." + name
+        var at = i + 2
+        if word == "extension" {
+            full = name
+            while at + 1 < tokens.count, isPunctToken(tokens[at], in: ["."]), case .ident(let n) = tokens[at + 1].tok {
+                full += "." + n
+                at += 2
+            }
+        } else {
+            let own = genericNames(tokens, &at)
+            let outer = params[around] ?? []
+            if !own.isEmpty && !outer.isEmpty {
+                nested.append((full, around, own))
+            }
+            params[full] = outer + own
+        }
+        if at < tokens.count && isPunctToken(tokens[at], in: [":"]) {
+            var all: [String] = []
+            while at < tokens.count && !isPunctToken(tokens[at], in: ["{", "where"]) {
+                if case .ident(let n) = tokens[at].tok {
+                    all.append(n)
+                }
+                at += 1
+            }
+            parents.append((full, all))
+        }
+        next = full
+    }
+}
+
+// The names in the list `<T: P, U>` that starts at `at`, if one does.
+func genericNames(_ tokens: [Token], _ at: inout Int) -> [String] {
+    var names: [String] = []
+    var depth = 0
+    while at < tokens.count && (depth > 0 || isPunctToken(tokens[at], in: ["<"])) {
+        if isPunctToken(tokens[at], in: ["<"]) {
+            depth += 1
+        } else if isPunctToken(tokens[at], in: [">"]) {
+            depth -= 1
+        } else if depth == 1, case .ident(let n) = tokens[at].tok, isPunctToken(tokens[at - 1], in: ["<", ","]) {
+            names.append(n)
+        }
+        at += 1
+        if depth == 0 {
+            break
+        }
+    }
+    return names
 }
 
 func isPunctToken(_ t: Token, in all: [String]) -> Bool {
@@ -117,7 +218,8 @@ struct OperatorTable {
         }
     }
 
-    // Notes the type aliases at the top level of `tokens`.
+    // Notes the type aliases at the top level of `tokens`, and the generic
+    // ones in types, which `Outer.Name` names.
     mutating func findAliases(_ tokens: [Token]) {
         func name(_ i: Int) -> String {
             if i < tokens.count, case .ident(let n) = tokens[i].tok {
@@ -128,28 +230,20 @@ struct OperatorTable {
         func isPunct(_ i: Int, _ text: String) -> Bool {
             return i < tokens.count && isPunctToken(tokens[i], in: [text])
         }
-        var braces = 0
+        var scopes = TypeScopes()
         for i in 0..<tokens.count {
-            if isPunct(i, "{") {
-                braces += 1
-            } else if isPunct(i, "}") {
-                braces = max(braces - 1, 0)
-            }
-            if name(i) != "typealias" || name(i + 1).isEmpty || (braces > 0 && !isMarked(name(i + 1))) {
+            scopes.see(tokens, i)
+            if name(i) != "typealias" || name(i + 1).isEmpty {
                 continue
             }
-            var params: [String] = []
             var at = i + 2
-            var depth = 0
-            while at < tokens.count && (depth > 0 || (at == i + 2 && isPunct(at, "<"))) {
-                if isPunct(at, "<") {
-                    depth += 1
-                } else if isPunct(at, ">") {
-                    depth -= 1
-                } else if depth == 1 && !name(at).isEmpty && isPunctToken(tokens[at - 1], in: ["<", ","]) {
-                    params.append(name(at))
+            let params = genericNames(tokens, &at)
+            var owner = ""
+            if let o = scopes.open.last, !isMarked(name(i + 1)) {
+                if o.isEmpty || params.isEmpty {
+                    continue
                 }
-                at += 1
+                owner = o
             }
             if isPunct(at, "=") {
                 let body = aliasBody(tokens, at + 1)
@@ -161,10 +255,40 @@ struct OperatorTable {
                 }
                 let several = known || body.contains { isPunctToken($0, in: ["&"]) }
                     && body.allSatisfy { isPunctToken($0, in: marks) || isNameToken($0) }
-                severalAliases = severalAliases || several
+                severalAliases = severalAliases || several && owner.isEmpty
                 let last = tokens[tokens.count - 1]
                 let end = Token(tok: .eof, newlineBefore: true, spaceBefore: true, at: last.at, end: last.end)
-                typeMacros[name(i + 1)] = TypeMacro(several: several, params: params, body: body + [end])
+                let full = owner.isEmpty ? name(i + 1) : owner + "." + name(i + 1)
+                typeMacros[full] = TypeMacro(
+                    several: several && owner.isEmpty, params: params, body: body + [end], owner: owner)
+            }
+        }
+        for (name, owner, params) in scopes.nested {
+            typeMacros[name] = TypeMacro(several: false, params: params, body: [], nested: true, owner: owner)
+        }
+        for (name, given) in typeMacros where !given.owner.isEmpty {
+            var m = given
+            m.outer = scopes.params[m.owner] ?? []
+            m.members = scopes.members[m.owner] ?? []
+            typeMacros[name] = m
+        }
+        // Types have those of what they inherit from.
+        var changed = typeMacros.contains { !$0.value.owner.isEmpty }
+        while changed {
+            changed = false
+            for (child, parents) in scopes.parents {
+                for (name, given) in typeMacros where !given.owner.isEmpty {
+                    guard let parts = splitLastDot(name), parts[0] != child, parents.contains(parts[0]),
+                        typeMacros[child + "." + parts[1]] == nil
+                    else {
+                        continue
+                    }
+                    var m = given
+                    m.owner = child
+                    m.outer = []
+                    typeMacros[child + "." + parts[1]] = m
+                    changed = true
+                }
             }
         }
     }
@@ -691,4 +815,44 @@ func checkImplements(_ fix: Fix, _ op: String, _ name: Token, _ found: [FoundOpe
         message: unary
         ? "unary operator implementation must have a 'prefix' or 'postfix' modifier"
         : "operator implementation without matching operator declaration", at: name.at, end: name.end)
+}
+
+// `Base.Member` split at its last dot, or nil without one.
+func splitLastDot(_ n: String) -> [String]? {
+    let cs = Array(n)
+    var k = cs.count - 1
+    // (Not a dot in the arguments of a generic type.)
+    var depth = 0
+    while k > 0 {
+        if (cs[k] == ">" && cs[k - 1] != "-") || cs[k] == ")" || cs[k] == "]" {
+            depth += 1
+        } else if cs[k] == "<" || cs[k] == "(" || cs[k] == "[" {
+            depth -= 1
+        } else if cs[k] == "." && depth == 0 {
+            return [String(cs[0..<k]), String(cs[(k + 1)...])]
+        }
+        k -= 1
+    }
+    return nil
+}
+
+// The name and the arguments of the generic type that `t` names, which may
+// be one nested in another: `List.Node` and `T` for `List<T>.Node`.
+func genericName(_ t: TypeRef) -> GenericName? {
+    switch t.kind {
+    case .generic(let n, let args):
+        return GenericName(name: n, args: args)
+    case .member(let outer, let m):
+        if let found = genericName(outer) {
+            return GenericName(name: found.name + "." + m, args: found.args)
+        }
+        return nil
+    default:
+        return nil
+    }
+}
+
+struct GenericName {
+    let name: String
+    let args: [TypeRef]
 }

@@ -147,6 +147,10 @@ func display(_ t: Ty) -> String {
         if ps == ["__AnyMetatype"] {
             return "Any.Type"
         }
+        // (`P.Type` is a protocol: see metatypes.swift.)
+        if ps.count > 1 && ps.allSatisfy({ $0.hasSuffix(".Type") }) {
+            return "any (" + ps.map { String($0.dropLast(5)) }.joined(separator: " & ") + ").Type"
+        }
         return ps.first == "$opaque" ? "<unknown>" : "any " + ps.joined(separator: " & ")
     case .dict(let k, let v):
         return "[\(display(k)): \(display(v))]"
@@ -271,19 +275,6 @@ func matchRefs(_ req: TypeRef, _ have: TypeRef, _ member: String) -> TypeRef? {
         }
     default:
         break
-    }
-    return nil
-}
-
-// `Base.Member` split at its last dot, or nil without one.
-func splitLastDot(_ n: String) -> [String]? {
-    let cs = Array(n)
-    var k = cs.count - 1
-    while k > 0 {
-        if cs[k] == "." {
-            return [String(cs[0..<k]), String(cs[(k + 1)...])]
-        }
-        k -= 1
     }
     return nil
 }
@@ -638,6 +629,9 @@ struct Captured {
 struct ThrowCtx {
     let kind: String
     var ty: Ty? = nil
+    // In a `do`: the type of the errors thrown so far (`any Error` for
+    // different ones).
+    var caught: Ty? = nil
 }
 
 struct FieldInfo {
@@ -1732,6 +1726,8 @@ struct TypeMembers {
     var methods: [FuncDecl]
     let fields: [Field]
     var params: [String: Ty]
+    // What names mean inside the type, with those of its aliases.
+    var names: [String: Ty] = [:]
 }
 
 // Whether `body` has a `return value` outside nested closures and
@@ -1918,6 +1914,11 @@ struct Checker {
     // declarations are known.
     var opaqueOpen: [String] = []
     var opaqueReady = false
+    // What `do` statements throw, if that is one type (see `catchKey`).
+    var caughtTypes: [String: Ty] = [:]
+    // Types to check once the `some P` that their associated types are is
+    // known.
+    var lateConformances: [String] = []
     // Those of the instances of generic types, which are not looked at before
     // a program uses them: each may make another instance.
     var opaqueMembers: [String: OpaqueWork] = [:]
@@ -2013,6 +2014,8 @@ struct Checker {
     var starting = Starting()
     // Whether the program has values of a type `T.Type`.
     var hasMetatypes = false
+    // The types whose number `__tsTypeId()` gave.
+    var typeNumbers: [String] = []
     // The type of the last expression used as a statement.
     var lastValue = Ty.void
     // The structs in declaration order.
@@ -2259,6 +2262,9 @@ struct Checker {
             let full = scope + "." + n
             if structs[full] != nil || genericStructs[full] != nil || genericEnums[full] != nil {
                 return full
+            }
+            if let inner = genericInside(scope, n) {
+                return inner
             }
             // (`S.SubSequence` of a parameter `S` is not in a type `S`.)
             guard !isStandIn(scope), let parts = splitLastDot(scope) else {
@@ -2512,7 +2518,7 @@ struct Checker {
                 // (A generic parameter that stands for it is fine.)
                 if case .name(let given) = args[0].kind, typeParams[given] != nil {
                 } else {
-                    throw CheckError(message: "the type of '\(display(types[0]))' as a value is not supported yet", at: t.at, end: t.end)
+                    return try anyMetatype(types[0])
                 }
             }
             typeAt = t.at
@@ -2660,6 +2666,9 @@ struct Checker {
 
     // Whether nominal type `t` (or a superclass) conforms to `p`.
     func conformsTo(_ t: String, _ p: String) -> Bool {
+        if p.hasSuffix(".Type") {
+            return conforms(.named(t), p)
+        }
         if p == "Equatable" || p == "Hashable", structs[t]!.isEnum && equatable(.named(t)) {
             return true
         }
@@ -2683,6 +2692,10 @@ struct Checker {
         guard case .existential(var ps) = want else {
             return false
         }
+        // `any P<Int>.Type`
+        if let t = metatypeOf(have), let of = anyOfMetatype(ps), !bounds(of).isEmpty {
+            return erasable(t, .existential(of))
+        }
         if !constraints.known.isEmpty && !same(have, want) {
             for k in 0..<ps.count {
                 if let known = constraints.known[ps[k]] {
@@ -2701,10 +2714,10 @@ struct Checker {
             switch have {
             case .named(let n):
                 return structs[n]!.isClass || !isNoncopyable(have)
-            case .string, .character, .bool, .dict:
+            case .string, .character, .bool, .dict, .tuple, .function, .void:
                 return true
             case .array(let part), .optional(let part):
-                return memberOwner(part) != nil || isCollection(part)
+                return memberOwner(part) != nil || isCollection(part) || genericParts(part)?.0 == otherValue
             default:
                 return isNumeric(have)
             }
@@ -3872,6 +3885,10 @@ struct Checker {
 
     // Checks that a type meets the requirements of its protocols.
     mutating func checkConformances(_ name: String) throws {
+        if try awaitsOpaque(name) {
+            lateConformances.append(name)
+            return
+        }
         do {
             try checkProtocols(name)
         } catch let error as CheckError {
@@ -4126,7 +4143,7 @@ struct Checker {
             throw error
         }
         assocInferring.removeLast()
-        if let t = found {
+        if let t = found, !isOpaqueUnknown(t) {
             assocBindings[key] = t
         }
         return found
@@ -4171,6 +4188,8 @@ struct Checker {
                 found = made
             }
         }
+        // The member whose `some P` it may be.
+        var maker: FuncDecl? = nil
         for p in all where found == nil {
             guard let pd = protocols[p] else {
                 continue
@@ -4194,6 +4213,12 @@ struct Checker {
                     }
                     if found == nil, let r = f.ret, let h = m.ret {
                         found = matchRefs(replacedNames(r, plain), h, member)
+                        maker = found == nil ? nil : m
+                    }
+                    // `func load() throws(Failure)`
+                    if found == nil, let r = f.throwsType {
+                        let none: TypeRef = m.throwing ? TypeRef(kind: .existential(["Error"])) : .name("Never")
+                        found = matchRefs(replacedNames(r, plain), m.throwsType ?? none.placed(m.nameAt, end: noPlace), member)
                     }
                 }
             }
@@ -4205,6 +4230,7 @@ struct Checker {
                 if have == nil {
                     for m in decls.methods where m.kind == "getter" && m.name == pr.name && have == nil {
                         have = m.ret
+                        maker = m
                     }
                 }
                 if let h = have {
@@ -4225,6 +4251,9 @@ struct Checker {
         typeParams = decls.params
         resolveSelf = name
         defer { (typeParams, resolveSelf) = saved }
+        if isOpaqueRef(tr), let m = maker {
+            return try memberResult(m, name)
+        }
         return try resolve(tr)
     }
 
@@ -4697,7 +4726,7 @@ struct Checker {
         if addsCoding {
             items = try synthesizeCoding(items, source.items.count)
         }
-        let merged = try simplified(addFlags(try resolveExtensions(try inheritGenerics(items))))
+        let merged = try simplified(addFlags(try resolveExtensions(try inheritGenerics(items, all: true))))
         try checkExposure(merged)
         try checkGenericRules(merged)
         for item in merged {
@@ -5170,6 +5199,9 @@ struct Checker {
             }
         }
         try inferOpaque(true)
+        while let name = lateConformances.popLast() {
+            try checkConformances(name)
+        }
         if let uses = standIns {
             try checkStandIns(uses, file.items)
             return
@@ -5714,7 +5746,7 @@ struct Checker {
             }
             throw CheckError(message: "cannot find type '\(name)' in scope")
         }
-        if let parts = splitLastDot(name), isGeneric(parts[0]) {
+        if let parts = splitLastDot(name), isGeneric(parts[0]), !isRoot(name) {
             (typeAt, typeEnd) = (place, end)
             let outer = try genericType(parts[0], types)
             return hasUnknown(outer) ? outer : try memberType(outer, parts[1], place)
@@ -5775,6 +5807,16 @@ struct Checker {
             // The library's `InlineArray<N, Element>`.
             inst = "InlineArray<\(String(name.dropFirst(13))), \(shown[0])>"
         }
+        // In an instance of the type around it, which comes first.
+        var bound: [String: Ty] = [:]
+        if let (around, count) = genericAround(name) {
+            let outer = try genericType(around, Array(types[..<count]))
+            guard case .named(let o) = outer else {
+                return outer
+            }
+            inst = "\(o).\(splitLastDot(name)![1])<\(shown[count...].joined(separator: ", "))>"
+            bound = typeMembers[o]!.names
+        }
         if structs[inst] != nil {
             return .named(inst)
         }
@@ -5808,7 +5850,6 @@ struct Checker {
         defer { typeParams = saved }
         filling += 1
         defer { filling -= 1 }
-        var bound: [String: Ty] = [:]
         for k in 0..<generics.count {
             bound[generics[k].name] = types[k]
         }
@@ -5824,6 +5865,7 @@ struct Checker {
                 methods: m.decl?.body.methods ?? m.enumDecl!.body.methods, fields: m.decl?.body.fields ?? [],
                 params: typeParams)
             try instanceAliases(m.template, m.name)
+            typeMembers[m.name]!.names = typeParams
             params.append(typeParams)
         }
         for k in 0..<made.count {
@@ -6054,6 +6096,12 @@ struct Checker {
         let names = (generics + more).map { $0.name }
         var empty: Expr? = nil
         var bound: [String: Ty] = [:]
+        // (Inside the type around it, its parameters are known.)
+        if let (around, count) = genericAround(name), param(around) != nil {
+            for g in generics[..<count] {
+                bound[g.name] = param(g.name)
+            }
+        }
         // `typealias Pair = (T, T)` in the type says what a `Pair` argument tells about `T`.
         let aliases = genericAliases[name] ?? []
         for k in 0..<min(args.count, paramTypes.count) {
@@ -9586,6 +9634,11 @@ struct Checker {
                 break
             }
             throw CheckError(message: "value of type '\(display(bt))' has no member '\(field)'", at: namePlace)
+        case .cast(let given, "as", let target) where isOpaqueRef(target):
+            // `let shape: some Shape = Square()` (see the parser).
+            let t = try replaced(given, nil)
+            try checkOpaque("some", target, t, given.at, given.end)
+            return t
         case .cast(let given, let kind, let target):
             var (value, ty) = (given, target)
             if kind == "as" {
@@ -9613,6 +9666,9 @@ struct Checker {
             let vt = try expr(value, nil)
             if otherCast(value, kind, ty, vt, t, e) != nil {
                 return try expr(otherCast(checked(vt, value), kind, ty, vt, t, e)!, expected)
+            }
+            if typeParams["__X"] == nil, let made = try classTypeCast(checked(vt, value), vt, t, kind, e) {
+                return try replaced(made, expected)
             }
             if case .existential(let ps) = vt {
                 var between = false
@@ -9899,6 +9955,11 @@ struct Checker {
             lt = valueType(l, lt)
             rt = valueType(r, rt)
         }
+        if op == "==" || op == "!=", !isNilLiteral(l) && !isNilLiteral(r), comparesTypes(lt, rt) {
+            let args = [unlabeled(l), unlabeled(r)]
+            let equal = Expr.call(.name("__tsSameType"), args)
+            return try replaced(op == "==" ? equal : Expr(kind: .unary("!", equal)), nil)
+        }
         // `T.self == Int.self`
         if op == "==" || op == "!=", let a = metatypeOf(lt), let b = metatypeOf(rt) {
             rewrite = Rewrite(depth: exprDepth, expr: .bool(same(a, b) == (op == "==")), expected: nil)
@@ -10055,7 +10116,7 @@ struct Checker {
 
     // The errors of a call: a `rethrows` function throws only if a
     // function argument does.
-    func callThrows(_ sig: Sig, _ throwingArg: Bool) throws {
+    mutating func callThrows(_ sig: Sig, _ throwingArg: Bool) throws {
         if let tt = sig.throwsType, !sig.isRethrows || throwingArg {
             try tryMarked(tt, passedOn: sig.isRethrows)
         }
@@ -10064,7 +10125,7 @@ struct Checker {
     // A call that throws `t`: it must be marked with `try`, and its errors
     // handled.
     // (`passedOn`: they may be those of a parameter of a `rethrows` function.)
-    func tryMarked(_ t: Ty, passedOn: Bool = true) throws {
+    mutating func tryMarked(_ t: Ty, passedOn: Bool = true) throws {
         if tryDepth == 0 {
             throw CheckError(message: "call can throw but is not marked with 'try'")
                 .noted("mark the call with 'try', or use 'try?' or 'try!'")
@@ -10225,20 +10286,32 @@ struct Checker {
 
     // Checks that an error of type `t` is handled or may propagate. `call`
     // tells a throwing call from a `throw` statement.
-    func thrownOK(_ thrown: Ty, _ call: Bool, passedOn: Bool = false) throws {
+    mutating func thrownOK(_ thrown: Ty, _ call: Bool, passedOn: Bool = false) throws {
         var t = thrown
         var viaCatch = false
         var i = throwCtx.count - 1
         while i >= 0 {
             let c = throwCtx[i]
+            if !viaCatch && (c.kind == "do" || c.kind == "doAll") {
+                if let ft = c.ty, !same(ft, anyError), !same(ft, t) {
+                    throw CheckError(
+                        message: "thrown expression type '\(display(t))' cannot be converted to error type '\(display(ft))'")
+                }
+                // (A `throw` gives an `any Error`, a call what it throws.)
+                noteThrown(call || c.ty != nil ? t : anyError, i)
+            }
             i -= 1
             switch c.kind {
             case "top", "doAll":
                 return
             case "do":
-                // The catch clauses rethrow what they do not handle.
+                // The catch clauses rethrow what they do not handle, of a type
+                // that the end of the statement knows.
                 t = anyError
                 viaCatch = true
+                if i >= 0, throwCtx[i].kind == "func", throwCtx[i].ty != nil, !rethrowing {
+                    return
+                }
             default:
                 guard let ft = c.ty else {
                     if viaCatch {
@@ -10274,17 +10347,58 @@ struct Checker {
         }
     }
 
+    mutating func noteThrown(_ t: Ty, _ i: Int) {
+        guard let all = throwCtx[i].caught else {
+            throwCtx[i].caught = t
+            return
+        }
+        if !same(all, t) {
+            throwCtx[i].caught = anyError
+        }
+    }
+
+    // Where `caughtTypes` has the type of the errors that `catches` see.
+    func catchKey(_ catches: [CatchClause]) -> String {
+        let bound = typeParams.map { "|\($0.key)=\(display($0.value))" }.sorted().joined()
+        return "\(catches[0].at)\(bound)"
+    }
+
+    // What the `do` of the clauses `catches` says that it throws.
+    mutating func thrownType(_ catches: [CatchClause]) throws -> Ty? {
+        guard let tr = catches.first?.thrown else {
+            return nil
+        }
+        if case .name("Error") = tr.kind, typeParams["Error"] == nil {
+            return anyError
+        }
+        let t = try resolveValue(tr)
+        if !isErrorType(t) {
+            throw CheckError(
+                message: "thrown type '\(display(t))' does not conform to the 'Error' protocol", at: tr.at, end: tr.end)
+        }
+        return t
+    }
+
     // `do { ... } catch ... { ... }`.
     mutating func doCatch(_ body: [Stmt], _ catches: [CatchClause]) throws {
         let exhaustive = catchesAll(catches)
-        throwCtx.append(ThrowCtx(kind: exhaustive ? "doAll" : "do"))
+        let wants = try thrownType(catches)
+        throwCtx.append(ThrowCtx(kind: exhaustive ? "doAll" : "do", ty: wants))
         do {
             try block(body)
         } catch {
             throwCtx.removeLast()
             throw error
         }
-        throwCtx.removeLast()
+        // What the clauses see: what the statement says, or what all calls in
+        // it throw.
+        let caught = wants ?? throwCtx.removeLast().caught ?? anyError
+        if wants != nil {
+            throwCtx.removeLast()
+        }
+        if !same(caught, anyError) {
+            caughtTypes[catchKey(catches)] = caught
+        }
         let savedRethrowing = rethrowing
         rethrowing = false
         defer { rethrowing = savedRethrowing }
@@ -10301,9 +10415,9 @@ struct Checker {
                     try pattern(p, et)
                 }
             } else if let p = c.pattern {
-                try pattern(p, anyError)
+                try pattern(p, caught)
             } else {
-                try declare("error", anyError, false)
+                try declare("error", caught, false)
             }
             if let g = c.guardExpr {
                 try cond(g)
@@ -10314,8 +10428,9 @@ struct Checker {
         }
         if !exhaustive {
             do {
-                try thrownOK(anyError, false)
-            } catch {
+                rethrowing = savedRethrowing
+                try thrownOK(caught, true)
+            } catch let error as CheckError where !error.message.hasPrefix("thrown expression type") {
                 throw CheckError(
                     message: "errors thrown from here are not handled because the enclosing catch is not exhaustive")
                     .noted("add a 'catch' clause without a pattern")
@@ -11267,7 +11382,7 @@ struct Checker {
                 break
             }
             // `x.init()` on a value; only `self.init(...)` in an initializer delegates.
-            if m == "init" {
+            if m == "init" && !namesHeldType(recv) {
                 switch recv.kind {
                 case .selfRef:
                     if inInit, let s = selfType {
@@ -11490,6 +11605,9 @@ struct Checker {
             }
             if anySequence(t) {
                 return try redirect(.name("__tsCollect"), args, nil)
+            }
+            if isDictionary(t) {
+                return try redirect(.name("__tsCollect"), [unlabeled(checked(t, args[0].value))], nil)
             }
             if case .named(let s) = t, sequenceIterator(s) != nil {
                 return try redirect(.name("__tsCollect"), [unlabeled(checked(t, args[0].value))], nil)
@@ -11933,6 +12051,10 @@ struct Checker {
                     } catch let error as CheckError {
                         throw error.within(args[k].value.at, end: args[k].value.end)
                     }
+                    // The `T.Type` of what an `any P.Type` holds.
+                    if let n = metatypeParam(p), names.contains(n), bound[n] == nil, let any = heldByMetatype(t) {
+                        bound[n] = any
+                    }
                 }
             }
             // `where S.Element == (K, V)` says what `K` and `V` are.
@@ -11973,6 +12095,18 @@ struct Checker {
             }
         }
         for p in g.generics {
+            // The type that an `any P.Type` holds.
+            if hasMetatypes, let t = bound[p.name], case .existential(let ps) = t,
+                let i = g.params.firstIndex(where: { metatypeParam($0.type) == p.name }), i < args.count,
+                namesHeldType(args[i].value)
+            {
+                let all = protocolClosure(ps)
+                if p.constraints.allSatisfy({ all.contains($0) }),
+                    let sig = try openedGeneric(g, bound, owner, p.name, place)
+                {
+                    return sig
+                }
+            }
             guard let t = bound[p.name] else {
                 if let e = empty {
                     throw CheckError(message: "empty collection literal requires an explicit type", at: e.at, end: e.end)
@@ -12168,6 +12302,12 @@ struct Checker {
 
     // Whether any type `t` conforms to protocol `p`.
     func conforms(_ t: Ty, _ p: String) -> Bool {
+        if p.hasSuffix(".Type") {
+            if let of = metatypeOf(t) {
+                return conforms(of, String(p.dropLast(5)))
+            }
+            return false
+        }
         if p == "Sendable" {
             return isSendable(t, [])
         }
@@ -12522,6 +12662,17 @@ struct Checker {
         }
         if name == "init" {
             return try initCall(t, structs[t]!, args, labels)
+        }
+        // `Outer<Int>.Inner(...)`, a generic type in there.
+        if let inner = genericInside(t, name) {
+            let saved = typeParams
+            for (n, x) in typeMembers[t]!.names {
+                typeParams[n] = x
+            }
+            defer { typeParams = saved }
+            let made = try inferGenericInit(inner, args, labels, expected)
+            typeParams = saved
+            return try redirect(.name(made), args, expected)
         }
         return try caseCall(t, structs[t]!, name, args, labels)
     }
@@ -14294,16 +14445,16 @@ struct Mover {
         }
     }
 
-    mutating func catchPattern(_ cl: CatchClause) throws {
+    mutating func catchPattern(_ cl: CatchClause, _ caught: Ty) throws {
         if let p = cl.pattern {
-            var t = anyError
+            var t = caught
             if let tr = cl.type {
                 t = try c.resolve(tr)
             }
             try c.pattern(p, t)
             try pattern(p, "borrowed")
         } else {
-            c.scopes[c.scopes.count - 1]["error"] = VarInfo(ty: anyError, mutable: false)
+            c.scopes[c.scopes.count - 1]["error"] = VarInfo(ty: caught, mutable: false)
             names[names.count - 1]["error"] = ""
         }
     }
@@ -14597,7 +14748,7 @@ struct Mover {
             for cl in catches {
                 consumed = start
                 pushScope()
-                try catchPattern(cl)
+                try catchPattern(cl, c.caughtTypes[c.catchKey(catches)] ?? anyError)
                 if let g = cl.guardExpr {
                     try expr(g, "copy", .bool)
                 }
@@ -15525,7 +15676,7 @@ final class SpanWalk {
             let thrown = joined(start, ended)
             for cl in catches {
                 m.pushScope()
-                try m.catchPattern(cl)
+                try m.catchPattern(cl, m.c.caughtTypes[m.c.catchKey(catches)] ?? anyError)
                 ended = joined(ended, try branch(cl.body, thrown))
                 m.popScope()
             }

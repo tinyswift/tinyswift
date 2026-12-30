@@ -1,0 +1,15 @@
+A.f
+A true
+true A() A
+A.f
+A
+true
+A true
+true Any
+E
+A
+A.f
+cell Cell<Int>
+Cell<String>
+Int; String; Array<Int>; Dictionary<Int, String>; (Int, Bool); Cell<Bool>; Double; Optional<Int>; Character; 
+int text other Bool

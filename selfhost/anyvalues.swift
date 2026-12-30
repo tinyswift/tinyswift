@@ -4,7 +4,7 @@
 // The built-in types whose values can become an `Any`.
 let builtinsInAny = [
     "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Double", "Bool",
-    "String", "Character", "Array", "Dictionary", "Optional",
+    "String", "Character", "Array", "Dictionary", "Optional", otherValue,
 ]
 
 // What becomes an `any P` where, and which casts from one need that.
@@ -248,7 +248,7 @@ extension Checker {
             var others: [String] = []
             for t in erased.held[c.from] ?? [] where !same(t, c.to) {
                 let alike = isCollection(t) && isCollection(c.to) && isArray(t) == isArray(c.to)
-                if !alike && optionalInner(t) == nil {
+                if !alike && !sameShape(t, c.to) && optionalInner(t) == nil {
                     continue
                 }
                 others.append(display(t))
@@ -259,6 +259,43 @@ extension Checker {
                     "casting to '\(display(c.to))' is not supported yet when the value may be of type '\(o)'", at: c.at,
                     end: c.end)
             }
+        }
+    }
+}
+
+extension Checker {
+    // Whether Swift may cast a tuple or function of type `from` to the type
+    // `to`, which is another.
+    func sameShape(_ from: Ty, _ to: Ty) -> Bool {
+        switch (from, to) {
+        case (.function(let ps, let r, _), .function(let qs, let q, _)):
+            return same(.function(ps, r, ""), .function(qs, q, ""))
+        case (.tuple(let ls, let xs), .tuple(let ms, let ys)):
+            if xs.count != ys.count {
+                return false
+            }
+            for k in 0..<xs.count {
+                if ls[k] != ms[k] && !ls[k].isEmpty && !ms[k].isEmpty {
+                    return false
+                }
+                if !same(xs[k], ys[k]) && !mayCast(xs[k], ys[k]) {
+                    return false
+                }
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    // Whether a cast of a tuple may turn an element of type `x` into a `y`,
+    // another type.
+    func mayCast(_ x: Ty, _ y: Ty) -> Bool {
+        switch (x, y) {
+        case (.existential, _), (_, .existential), (.optional, _), (_, .optional):
+            return true
+        default:
+            return (isCollection(x) && isCollection(y)) || (isClass(x) && isClass(y))
         }
     }
 }

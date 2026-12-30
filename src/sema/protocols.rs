@@ -615,6 +615,10 @@ impl Checker {
     /// Checks that type `id` meets the requirements of its protocols.
     pub(super) fn check_conformances(&mut self, id: StructId, decl_name: &str, span: Span) -> Result<()> {
         let Some(all) = self.conformances.get(&id).cloned() else { return Ok(()) };
+        if self.awaits_opaque(id, &all)? {
+            self.late_conformances.push((id, decl_name.to_string(), span));
+            return Ok(());
+        }
         let info = self.struct_info(id);
         let builtin = info.builtin.map(|_| info.type_args.as_ref().map_or(&info.name, |(n, _)| n).clone());
         for p in &all {
@@ -1062,6 +1066,9 @@ impl Checker {
         // `Codable` only stands for the two.
         if p == "Codable" && self.is_library_protocol(p) {
             return self.conforms_to(t, "Encodable") && self.conforms_to(t, "Decodable");
+        }
+        if let Some(p) = p.strip_suffix(".Type") {
+            return self.metatype_of(t).is_some_and(|t| self.conforms_to(t, p));
         }
         if self.extension_conforms(t, p) || self.number_conforms(t, p) {
             return true;

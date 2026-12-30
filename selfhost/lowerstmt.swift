@@ -132,7 +132,7 @@ extension Lower {
         case .switchStmt(let subject, let cases):
             try switchStmt(label, subject, cases)
         case .throwStmt(let e):
-            let v = try coerce(lower(e, f.errorType), anyError)
+            let v = try coerce(lower(e, c.throwCtx[c.throwCtx.count - 1].ty ?? f.errorType), anyError)
             storeError(own(v).id)
             try propagate()
         case .doCatch(let body, let catches):
@@ -798,7 +798,10 @@ extension Lower {
         nextLabel = ""
         let depth = f.env.count
         f.handlers.append(Handler(scopes: scopes.count, pending: f.pending.count))
+        c.throwCtx.append(ThrowCtx(kind: "doAll", ty: try c.thrownType(catches)))
         try block(body)
+        let thrown = c.caughtTypes[c.catchKey(catches)]
+        c.throwCtx.removeLast()
         let h = f.handlers.removeLast()
         var ends = [edge()]
         if h.edges.isEmpty {
@@ -818,8 +821,12 @@ extension Lower {
                     no.append(branch(callRaw(typeTest(t), [e.id], ["Bool"])[0]))
                     x = unwrapped(e, t)
                 }
-            } else if k.pattern == nil {
-                try declare("error", e, false)
+            } else if let t = thrown, c.memberOwner(t) != nil {
+                // (It throws nothing else.)
+                x = unwrapped(e, t)
+            }
+            if k.type == nil && k.pattern == nil {
+                try declare("error", x, false)
             }
             if let p = k.pattern {
                 no += try matching(p, x, k.guardExpr)

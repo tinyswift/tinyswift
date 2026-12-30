@@ -32,8 +32,15 @@ let dictionaryMethods = [
     "compactMap", "flatMap", "forEach", "contains", "first", "reduce", "min", "max", "allSatisfy",
 ]
 
+// What a tuple or a function in an `Any` is an instance of, with its type
+// as the argument.
+let otherValue = "__Value"
+
 // Whether the built-in type called `n` conforms to `p` by itself.
 func conformsAlready(_ n: String, _ p: String) -> Bool {
+    if n == otherValue {
+        return false
+    }
     switch p {
     case "Equatable", "Hashable", "Sendable":
         return true
@@ -87,6 +94,8 @@ func genericParameters(_ n: String) -> [String] {
         return ["Wrapped"]
     case "Dictionary":
         return ["Key", "Value"]
+    case otherValue:
+        return ["Value"]
     default:
         return []
     }
@@ -101,8 +110,20 @@ func genericParts(_ t: Ty) -> (String, [Ty])? {
         return ("Optional", [w])
     case .dict(let k, let v):
         return ("Dictionary", [k, v])
+    case .tuple, .function, .void:
+        return (otherValue, [t])
     default:
         return nil
+    }
+}
+
+// The name of the instance that stands for the generic built-in type `t`.
+func instanceName(_ t: Ty) -> String {
+    switch t {
+    case .tuple, .function, .void:
+        return "\(otherValue)<\(swiftTypeName(t))>"
+    default:
+        return swiftTypeName(t)
     }
 }
 
@@ -121,7 +142,7 @@ func extendable(_ n: String) -> Ty? {
 }
 
 func isExtendable(_ n: String) -> Bool {
-    return extendable(n) != nil || !genericParameters(n).isEmpty
+    return n != otherValue && (extendable(n) != nil || !genericParameters(n).isEmpty)
 }
 
 // The name of the built-in type `t`, if it can be extended and is not
@@ -165,6 +186,13 @@ func forwarder(
     return FuncDecl(
         kind: kind, name: name, generics: [], params: params, isAsync: false, throwing: false, throwsType: nil,
         ret: ret, body: [stmt.placed(at, end: end)], at: at, nameAt: at, endAt: at, end: end)
+}
+
+func isDictionary(_ t: Ty) -> Bool {
+    if case .dict = t {
+        return true
+    }
+    return false
 }
 
 // How control can leave a block with `self` not given a value yet.
@@ -261,7 +289,7 @@ extension Checker {
         if extendedGenerics.isEmpty || genericParts(t) == nil {
             return nil
         }
-        let n = swiftTypeName(t)
+        let n = instanceName(t)
         return builtinInstances[n] != nil ? n : nil
     }
 
@@ -274,7 +302,7 @@ extension Checker {
         guard let parts = genericParts(t), let d = extendedGenerics[parts.0] else {
             return
         }
-        if builtinInstances[swiftTypeName(t)] == nil {
+        if builtinInstances[instanceName(t)] == nil {
             _ = try typeInstance(parts.0, parts.1, d, nil, t)
         }
     }
@@ -527,7 +555,8 @@ extension Checker {
 
     // The getter of the property `field` that an extension adds to `t`.
     mutating func extensionGetter(_ t: Ty, _ field: String) throws -> Sig? {
-        if !usesExtensions {
+        let ofIndex = extended && isDictionary(t) && (field == "startIndex" || field == "endIndex")
+        if !usesExtensions && !ofIndex {
             return nil
         }
         try instantiateExtended(t)
@@ -576,7 +605,8 @@ extension Checker {
     mutating func extensionCall(
         _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?
     ) throws -> Ty? {
-        if !callsExtensions(labels) && (name != "write" || !extended) {
+        let ofIndex = (name == "index" || name == "distance") && !callsExtensions(labels)
+        if !callsExtensions(labels) && ((name != "write" && !ofIndex) || !extended) {
             return nil
         }
         if !extendedTypes.contains(where: { declares($0, name) }) {
@@ -590,7 +620,7 @@ extension Checker {
             return nil
         }
         try instantiateExtended(rt)
-        guard let n = extendedName(rt), declares(n, name) else {
+        guard let n = extendedName(rt), declares(n, name), !ofIndex || isDictionary(rt) else {
             return nil
         }
         if isBuiltinMethod(n, sourceMember(name)) {
@@ -625,7 +655,12 @@ extension Checker {
     // type `t` declares, or returns nil if none accepts the index.
     mutating func extensionSubscript(_ t: Ty, _ index: Expr) throws -> Sig? {
         if !usesExtensions {
-            return nil
+            // Only `d[i]` for an index of a dictionary, or a range of them.
+            guard extended, isDictionary(t), let it = try? expr(index, nil), case .named(let name) = it,
+                name.contains("__DictionaryIndex<")
+            else {
+                return nil
+            }
         }
         try instantiateExtended(t)
         guard let n = extendedName(t), hasSubscript(n) else {
