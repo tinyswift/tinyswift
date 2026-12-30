@@ -759,7 +759,9 @@ extension Lower {
         guard case .function(let ps, let ret, let effects) = v.ty else {
             throw missing("this call")
         }
-        var sig = Sig(name: "", labels: [], params: ps, ret: ret)
+        let (params, inouts) = splitInouts(ps)
+        var sig = Sig(name: "", labels: [], params: params, ret: ret)
+        sig.inouts = inouts
         sig.isAsync = effects.hasPrefix("async")
         if effects.hasSuffix("throws") {
             sig.throwsType = anyError
@@ -1363,10 +1365,6 @@ extension Lower {
             return convertNumber(v, target, truncating)
         }
         switch n {
-        case "__tsRange", "__tsClosedRange":
-            let lo = try value(args[0].value, .int)
-            let hi = try value(args[1].value, .int)
-            return Val(id: try libraryRaw(n, [], [lo.id, hi.id])[0], ty: t, owned: true)
         case "print":
             return try printCall(args)
         case "Array":
@@ -1665,7 +1663,7 @@ extension Lower {
         let changing = [
             "insert::at:": "__arrInsert", "remove:at:": "__arrRemove", "removeFirst:": "__arrRemoveFirst",
             "removeLast:": "__arrRemoveLast", "removeAll:": "__arrRemoveAll", "popLast:": "__arrPopLast",
-            "swapAt:::": "__arrSwap", "sort:": "__arrSort", "removeAll::": "__tsRemoveAllWhere",
+            "swapAt:::": "__arrSwap", "__reserve::": "__arrReserve", "sort:": "__arrSort", "removeAll::": "__tsRemoveAllWhere",
             "removeAll:where:": "__tsRemoveAllWhere", "sort::": "__tsSortBy", "sort:by:": "__tsSortBy",
             "removeFirst::": "__tsArrayRemoveFirstN", "removeLast::": "__tsArrayRemoveLastN",
         ]

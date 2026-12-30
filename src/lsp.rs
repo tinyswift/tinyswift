@@ -897,7 +897,12 @@ fn symbols(text: &str, modules: &[String]) -> Vec<Symbol> {
                 .map(|f| sym(&f.name, PROPERTY, f.span, f.span, Vec::new())),
         );
         out.extend(statics.iter().map(|s| sym(&s.name, PROPERTY, s.name_span, s.name_span, Vec::new())));
-        out.extend(methods.iter().filter(|m| m.name_span != Span::default()).map(|m| func(m, true)));
+        out.extend(
+            methods
+                .iter()
+                .filter(|m| m.name_span != Span::default() && !m.name.starts_with('$'))
+                .map(|m| func(m, true)),
+        );
         out.sort_by_key(|s| s.selection.start);
         out
     };

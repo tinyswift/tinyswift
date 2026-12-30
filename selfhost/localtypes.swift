@@ -13,6 +13,26 @@ func isMarked(_ text: String) -> Bool {
     return text.contains(renameMark)
 }
 
+func isNameCharacter(_ c: Character) -> Bool {
+    return c.isLetter || c.isNumber || c == "_"
+}
+
+// `text` without the modules in renamed declarations' names.
+func plain(_ text: String) -> String {
+    if !isMarked(text) {
+        return text
+    }
+    var out = ""
+    var skipping = false
+    for c in text {
+        skipping = c == renameMark || (skipping && isNameCharacter(c))
+        if !skipping {
+            out.append(c)
+        }
+    }
+    return out
+}
+
 // A variable or function that is declared around a type.
 struct OuterName {
     let name: String

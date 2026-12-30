@@ -1,9 +1,3 @@
-// expect-error: 9:12: 'any Equatable' is not supported yet
-protocol P {
-    func f() -> Int
-}
-struct A: P {
-    func f() -> Int { 1 }
-    func g() -> Int { 2 }
-}
+// expect-error: 3:4: binary operator '==' cannot be applied to two 'any Equatable' operands
 let x: any Equatable = 1
+if x == x {}

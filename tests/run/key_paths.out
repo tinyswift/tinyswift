@@ -1,0 +1,15 @@
+["Ann", "Bo"] ["Oslo", "Rome"] ["A", "B"]
+1 [3, 2]
+["CEO"] [2, 1]
+[1, 3] [1, 2]
+Ann
+Zed!
+[2, 1]
+CTO 3
+["Bo", "Zed!"]
+3 4
+Name ["Zed!", "Bo"]
+City ["Oslo", "Rome"]
+Address(city: "Pisa", zip: [5])
+Bo
+5

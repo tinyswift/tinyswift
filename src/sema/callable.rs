@@ -20,7 +20,8 @@ impl Checker {
             Callee::Value(f) => ((**f).clone(), f.span),
             _ => return,
         };
-        let Ok(t) = self.expr(&mut value.clone(), None) else { return };
+        // (Not `expr`, which makes a function of a method that is called here.)
+        let Ok(t) = self.expr_recorded(&mut value.clone(), None) else { return };
         let callable = match t.existential_protos() {
             Some(all) => {
                 let has = |p: &String| {

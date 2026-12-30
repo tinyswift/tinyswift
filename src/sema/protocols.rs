@@ -47,6 +47,34 @@ const SHARED_HANDLES: [&str; 16] = [
 ];
 
 impl Checker {
+    /// `d[k, default: object].change()`, where a protocol's extension has the
+    /// mutating method `change`: the object goes into the dictionary, although
+    /// calling its method doesn't change what `d[k]` is.
+    pub(super) fn touch_default(&mut self, e: &mut Expr) {
+        let ExprKind::Call { callee: Callee::Method(base, name, _), .. } = &mut e.kind else { return };
+        if !matches!(base.kind, ExprKind::DictDefault(..)) {
+            return;
+        }
+        let Ok(Type::Class(id)) = self.expr(&mut base.clone(), None) else { return };
+        let mut class = Some(id);
+        while let Some(id) = class {
+            if self.class_changers.contains(&(id, name.clone())) {
+                break;
+            }
+            class = self.struct_info(id).superclass;
+        }
+        if class.is_some() {
+            let span = base.span;
+            let place = std::mem::replace(&mut **base, Expr::new(ExprKind::Nil, span));
+            let value = Expr::new(ExprKind::InOut(Box::new(place)), span);
+            base.kind = ExprKind::Call {
+                callee: Callee::Name("__tsTouched".into(), span),
+                args: vec![Arg { label: None, value }],
+                target: CallTarget::Unresolved,
+            };
+        }
+    }
+
     /// Collects protocols, merges extensions into their types and copies
     /// protocol extension members into conforming types. Runs first, on the
     /// raw program.
@@ -374,6 +402,10 @@ impl Checker {
             if encodable || decodable {
                 match item {
                     Item::Struct(s) if !library(s.name_span) && !self.extended_builtins.contains(&s.name) => {
+                        if s.fields.iter().any(|f| self.wrapped.contains(&f.name_span.start)) {
+                            let message = "Codable types with property wrappers are not supported yet";
+                            return Err(Diagnostic::error(s.name_span, message));
+                        }
                         super::json::synthesize_struct(s, encodable, decodable)?
                     }
                     Item::Enum(e) if !library(e.name_span) => super::json::synthesize_enum(e, encodable, decodable)?,
@@ -983,6 +1015,10 @@ impl Checker {
         }
         let mut c = Some(id);
         while let Some(x) = c {
+            // `T: SomeClass`
+            if self.struct_info(x).name == p && self.user_classes.contains(p) {
+                return true;
+            }
             if self.conformances.get(&x).is_some_and(|ps| ps.iter().any(|q| q == p)) {
                 return true;
             }

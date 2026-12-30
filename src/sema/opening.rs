@@ -1,0 +1,690 @@
+//! What an `any P` value does with the value it holds, beyond the calls that
+//! every value of the type answers alike (`existentials.rs`): `p.move()` that
+//! changes it, `p.count = 1`, requirements that give a `Self` or an
+//! associated type, and generic functions that take it as their `T: P`.
+//!
+//! Each is a function `__cN(p, ...)` that asks `p` for a function that does
+//! it for the type of the value it holds, and calls that:
+//!
+//! ```swift
+//! func __wN<X>(_ x: X) -> (inout any P, Int) -> R {
+//!     return { (b: inout any P, a0: Int) in
+//!         var c = b as! X
+//!         b = nothing
+//!         defer { b = c }
+//!         return c.move(by: a0)
+//!     }
+//! }
+//! func __cN(_ p: inout any P, _ a0: Int) -> R { return p.__wN()(&p, a0) }
+//! ```
+//!
+//! `__wN` is one more requirement of `P`, which `fill_witnesses` meets once
+//! all types whose values become an `any P` are known.
+
+use super::*;
+use crate::lexer::Tok;
+
+/// The variable that holds the `any P` in such a function.
+const HELD: &str = "__held";
+
+/// The `any P` that holds nothing, which is in `HELD` while its value is
+/// changed: so nothing else holds the value, and changing it copies nothing.
+pub(super) const NOTHING: &str = "__nothing";
+
+/// `p.__weakly`: a function that gives the object `p` while there is one.
+const WEAKLY: &str = "__weakly";
+
+/// See `as_any`.
+pub(super) const AS_ANY: &str = "__asAny";
+
+/// A requirement `__wN`.
+#[derive(Clone)]
+pub(super) struct Opened {
+    decl: FuncDecl,
+    /// The types that it names.
+    names: HashMap<String, Type>,
+}
+
+/// What to do with the value in an `any P`.
+pub(super) struct Doing {
+    /// The parameters: the first is the `any P`, unless `me` is another.
+    pub params: Vec<(Type, bool)>,
+    /// Which of them is the `any P`.
+    pub me: usize,
+    pub ret: Type,
+    pub throws: Option<Type>,
+    pub is_async: bool,
+    /// The expression (or an assignment), in which `__c` is the value and
+    /// `__a1` the parameter with that index.
+    pub body: String,
+    /// The function that `__callee` in `body` calls.
+    pub callee: String,
+    /// The type whose method or static method (`false`) `__cN` is to be. A
+    /// method's `self` is the first parameter.
+    pub owner: Option<((StructId, bool), bool)>,
+}
+
+/// Whether `r` is a requirement `__wN`.
+pub(super) fn is_opened(r: &Req) -> bool {
+    r.name.starts_with("__w")
+}
+
+/// `src` as declarations with every token at `span`, and `callee` for the
+/// name `__callee`.
+pub(super) fn parsed(src: &str, callee: &str, span: Span) -> Vec<FuncDecl> {
+    let mut tokens = crate::lexer::lex(src).expect("generated code lexes");
+    for t in &mut tokens {
+        t.span = span;
+        if matches!(&t.tok, Tok::Ident(n) if n == "__callee") {
+            t.tok = Tok::Ident(callee.to_string());
+        }
+    }
+    let program = crate::parser::parse(tokens).expect("generated code parses");
+    let funcs = program.items.into_iter().map(|i| match i {
+        Item::Func(f) => f,
+        _ => unreachable!(),
+    });
+    funcs.collect()
+}
+
+/// The arguments `(a: __a1, __a2)` for `params`, from the parameter `first`.
+pub(super) fn arguments_text(labels: &[Option<String>], inouts: &[bool], first: usize) -> String {
+    let args = labels.iter().enumerate().map(|(i, l)| {
+        let label = l.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
+        format!("{label}{}__a{}", if inouts[i] { "&" } else { "" }, first + i)
+    });
+    args.collect::<Vec<_>>().join(", ")
+}
+
+impl Checker {
+    /// Whether the values of the `any P` type `t` are objects.
+    pub(super) fn holds_objects(&self, t: Type) -> bool {
+        let Some(ps) = t.existential_protos() else { return false };
+        self.protocol_closure(ps).iter().any(|p| p == "AnyObject" || self.user_classes.contains(p))
+    }
+
+    fn any_has(&self, any: Type, p: &str) -> bool {
+        any.existential_protos().is_some_and(|ps| self.protocol_closure(ps).iter().any(|q| q == p))
+    }
+
+    /// The function `__cN` that does `doing`, which `key` names among those
+    /// of the `any P` type.
+    pub(super) fn opened(&mut self, key: String, doing: Doing, span: Span) -> Result<FuncSig> {
+        let any = doing.params[doing.me].0;
+        let Type::Existential(tid) = any else { unreachable!() };
+        if let Some(s) = self.opened_calls.get(&(tid, key.clone())) {
+            return Ok(self.all_sigs[s].clone());
+        }
+        self.existential_reqs(any)?;
+        let n = self.opened_calls.len();
+        let changes = doing.params[doing.me].1;
+        let mut names = HashMap::from([("__R".to_string(), doing.ret)]);
+        if let Some(t) = doing.ret.optional_inner() {
+            names.insert("__T".into(), t);
+        }
+        if let Some(((id, _), _)) = doing.owner {
+            names.insert("__S".into(), self.struct_info(id).self_type(id));
+        }
+        let (mut types, mut closure, mut own, mut args) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (i, (t, inout)) in doing.params.iter().enumerate() {
+            names.insert(format!("__A{i}"), *t);
+            let name = if i == doing.me { HELD.to_string() } else { format!("__a{i}") };
+            let written = format!("{}__A{i}", if *inout { "inout " } else { "" });
+            closure.push(format!("{name}: {written}"));
+            let is_self = i == 0 && matches!(doing.owner, Some((_, true)));
+            if !is_self {
+                own.push(format!("_ {name}: {written}"));
+            }
+            args.push(format!("{}{}", if *inout { "&" } else { "" }, if is_self { "self" } else { &name }));
+            types.push(written);
+        }
+        let mut effects = String::new();
+        let mut before = String::from(if doing.ret == Type::Void { "" } else { "return " });
+        let result = if doing.ret == Type::Void { "" } else { "-> __R " };
+        if doing.is_async {
+            effects.push_str("async ");
+        }
+        if doing.throws.is_some() {
+            effects.push_str("throws ");
+            before.push_str("try ");
+        }
+        if doing.is_async {
+            before.push_str("await ");
+        }
+        let take = match changes {
+            true => format!("var __c = {HELD} as! __X\n{HELD} = {NOTHING}\ndefer {{\n{HELD} = __c\n}}"),
+            false => format!("let __c = {HELD} as! __X"),
+        };
+        let (types, closure, own, args) = (types.join(", "), closure.join(", "), own.join(", "), args.join(", "));
+        let body = &doing.body;
+        let src = format!(
+            "func __w{n}<__X>(_ __x: __X) -> ({types}) {effects}-> {} {{
+return {{ ({closure}) {effects}{result}in
+{take}
+{before}{body}
+}}
+}}
+func __c{n}({own}) {effects}{result}{{
+{before}{HELD}.__w{n}()({args})
+}}
+",
+            if doing.ret == Type::Void { "Void" } else { "__R" }
+        );
+        let [witness, mut call] = <[FuncDecl; 2]>::try_from(parsed(&src, &doing.callee, span)).expect("two functions");
+        let ret = self.within_names(&names, |c| c.resolve_type(witness.ret.as_ref().unwrap()))?;
+        let owner = doing.owner.map(|(o, method)| {
+            call.kind = if method { FuncKind::Normal } else { FuncKind::Static };
+            call.mutating = method && doing.params[0].1;
+            o
+        });
+        let sig = self.instance(&call, owner, &names, HashMap::new(), span)?;
+        self.opened_calls.insert((tid, key), sig.clone());
+        let slot = self.existentials[&tid].len();
+        self.existentials.get_mut(&tid).unwrap().push(Req {
+            name: witness.name.clone(),
+            kind: FuncKind::Normal,
+            labels: vec![],
+            params: vec![],
+            ret,
+            mutating: false,
+            implicit: false,
+            throws: None,
+        });
+        self.opened_reqs.insert((tid, slot), Opened { decl: witness, names });
+        Ok(self.all_sigs[&sig].clone())
+    }
+
+    fn within_names<T>(&mut self, names: &HashMap<String, Type>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let mut inner = self.type_params.clone();
+        inner.extend(names.iter().map(|(k, v)| (k.clone(), *v)));
+        let saved = std::mem::replace(&mut self.type_params, inner);
+        let r = f(self);
+        self.type_params = saved;
+        r
+    }
+
+    /// Meets the requirements `__wN` for the types whose values became an
+    /// `any P` so far. Whether that made any function.
+    pub(super) fn fill_witnesses(&mut self) -> Result<bool> {
+        let mut some = false;
+        loop {
+            self.widen_tables()?;
+            let mut open: Vec<(StructId, TyId)> = self
+                .witnesses
+                .iter()
+                .filter(|((_, tid), table)| table.len() < self.existentials[tid].len())
+                .map(|(k, _)| *k)
+                .collect();
+            if open.is_empty() {
+                return Ok(some);
+            }
+            open.sort_by_key(|(id, tid)| (id.0, tid.0));
+            for (id, tid) in open {
+                let slot = self.witnesses[&(id, tid)].len();
+                let Opened { decl, names } = self.opened_reqs[&(tid, slot)].clone();
+                let bound = HashMap::from([("__X".to_string(), self.struct_info(id).self_type(id))]);
+                let symbol = self.instance(&decl, None, &names, bound, decl.name_span)?;
+                self.witnesses.get_mut(&(id, tid)).unwrap().push(Witness::Method(symbol));
+                some = true;
+            }
+        }
+    }
+
+    /// `t`, a type in the declaration of a member of the protocols of `any`,
+    /// as `any` gives it: `Self` is `any` and an associated type the `any Q`
+    /// of what it conforms to. `None` for one of another type made of those.
+    fn covariant(&mut self, t: &TypeRef, any: Type) -> Option<Type> {
+        match &t.kind {
+            TypeRefKind::Name(n) if n == "Self" => return Some(any),
+            TypeRefKind::Name(n) => {
+                if let Some(q) = self.assoc_bound(n, any) {
+                    return Some(q);
+                }
+            }
+            TypeRefKind::Member(base, n) if matches!(&base.kind, TypeRefKind::Name(s) if s == "Self") => {
+                return self.assoc_bound(n, any);
+            }
+            TypeRefKind::Optional(inner, _) => return Some(Type::optional(self.covariant(inner, any)?)),
+            _ => {}
+        }
+        (!self.of_self(t, any)).then(|| self.resolve_type(t).ok()).flatten()
+    }
+
+    /// Whether the type `t` in a member of the protocols of `any` has `Self`
+    /// or an associated type in it.
+    pub(super) fn of_self(&self, t: &TypeRef, any: Type) -> bool {
+        let mut names = HashSet::from(["Self".to_string()]);
+        for p in self.protocol_closure(any.existential_protos().unwrap_or_default()) {
+            names.extend(self.protocols.get(&p).iter().flat_map(|d| d.assoc.iter().map(|a| a.name.clone())));
+        }
+        fn has(t: &TypeRef, names: &HashSet<String>) -> bool {
+            match &t.kind {
+                TypeRefKind::Name(n) => names.contains(n),
+                TypeRefKind::Optional(i, _) | TypeRefKind::Array(i) | TypeRefKind::Member(i, _) => has(i, names),
+                TypeRefKind::Dict(k, v) => has(k, names) || has(v, names),
+                TypeRefKind::Tuple(es) => es.iter().any(|(_, t)| has(t, names)),
+                TypeRefKind::Func(ps, r, ..) => ps.iter().any(|p| has(p, names)) || has(r, names),
+                TypeRefKind::Generic(_, args) => args.iter().any(|a| has(a, names)),
+                TypeRefKind::Opaque(..) | TypeRefKind::Existential(_) => false,
+            }
+        }
+        has(t, &names)
+    }
+
+    /// The `any Q` that the associated type `name` of `any` is known to be.
+    fn assoc_bound(&mut self, name: &str, any: Type) -> Option<Type> {
+        let mut found = false;
+        let mut all: Vec<(String, Span)> = Vec::new();
+        for p in self.protocol_closure(any.existential_protos()?) {
+            let Some(d) = self.protocols.get(&p) else { continue };
+            for a in d.assoc.iter().filter(|a| a.name == name) {
+                found = true;
+                all.extend(a.constraints.iter().cloned());
+            }
+        }
+        all.retain(|(p, _)| p != "Sendable");
+        if !found {
+            return None;
+        }
+        self.existential_type(&all).ok()
+    }
+
+    /// The members named `name` that the protocols of `any` require or have
+    /// from an extension.
+    fn protocol_members(&self, any: Type, name: &str) -> Vec<FuncDecl> {
+        let ps = self.protocol_closure(any.existential_protos().unwrap_or_default());
+        let required = ps.iter().filter_map(|p| self.protocols.get(p)).flat_map(|d| d.funcs.iter());
+        let added = ps.iter().filter_map(|p| self.proto_ext_members.get(p)).flatten();
+        required.chain(added).filter(|f| is_named(&f.name, name)).cloned().collect()
+    }
+
+    /// The property `name` that the protocols of `any` require.
+    fn required_property(&self, any: Type, name: &str) -> Option<PropReq> {
+        let ps = self.protocol_closure(any.existential_protos()?);
+        let all = ps.iter().filter_map(|p| self.protocols.get(p)).flat_map(|d| d.props.iter());
+        let mut all = all.filter(|p| p.name == name && !p.is_static);
+        let first = all.next()?;
+        Some(all.find(|p| p.settable).unwrap_or(first).clone())
+    }
+
+    /// The error for a member that needs to know what an `any P` holds.
+    fn unusable(&self, any: Type, name: &str, span: Span) -> Diagnostic {
+        Diagnostic::error(
+            span,
+            format!(
+                "member '{name}' cannot be used on value of type '{any}'; consider using a generic constraint instead"
+            ),
+        )
+    }
+
+    /// `p.name(...)`, `p[...]` (`name` is `subscript`) or `p.name` for what
+    /// has no entry of its own in the witness table: the function to call
+    /// with `p` and the arguments. `None` if there is no such member.
+    pub(super) fn opened_member(
+        &mut self,
+        any: Type,
+        name: &str,
+        labels: Option<&[Option<String>]>,
+        span: Span,
+    ) -> Result<Option<FuncSig>> {
+        let objects = self.holds_objects(any);
+        if name == WEAKLY {
+            let doing = Doing {
+                params: vec![(any, false)],
+                me: 0,
+                ret: Type::func(vec![], Type::optional(any)),
+                throws: None,
+                is_async: false,
+                body: "{ [weak __c] in __c }".into(),
+                callee: String::new(),
+                owner: None,
+            };
+            return self.opened(WEAKLY.into(), doing, span).map(Some);
+        }
+        let Some(labels) = labels else {
+            let ty = match self.required_property(any, name) {
+                Some(p) => p.ty,
+                None if name == "hashValue" && self.any_has(any, "Hashable") => {
+                    TypeRef { kind: TypeRefKind::Name("Int".into()), span }
+                }
+                None => match self.protocol_members(any, name).into_iter().find(|f| f.kind == FuncKind::Getter) {
+                    Some(f) if f.requires.is_empty() => f.ret.unwrap(),
+                    _ => return Ok(None),
+                },
+            };
+            let Some(ret) = self.covariant(&ty, any) else { return Err(self.unusable(any, name, span)) };
+            let doing = Doing {
+                params: vec![(any, false)],
+                me: 0,
+                ret,
+                throws: None,
+                is_async: false,
+                body: "__c.__callee".into(),
+                callee: name.to_string(),
+                owner: None,
+            };
+            return self.opened(format!("get {name}"), doing, span).map(Some);
+        };
+        let subscript = name == "subscript";
+        let kind = if subscript { FuncKind::Getter } else { FuncKind::Normal };
+        let all = self.protocol_members(any, name);
+        let f = all.into_iter().find(|f| f.kind == kind && f.requires.is_empty() && param_labels(f) == labels);
+        let Some(f) = f else { return Ok(None) };
+        if !f.generics.is_empty() {
+            let message = format!("calling generic member '{name}' of an 'any' value is not supported yet");
+            return Err(Diagnostic::error(span, message));
+        }
+        let mut params = vec![(any, f.mutating && !objects)];
+        for p in &f.params {
+            if self.of_self(&p.ty, any) || p.variadic {
+                return Err(self.unusable(any, name, span));
+            }
+            params.push((self.resolve_value_type(&p.ty)?, p.inout));
+        }
+        let ret = match &f.ret {
+            Some(t) => self.covariant(t, any).ok_or_else(|| self.unusable(any, name, span))?,
+            None => Type::Void,
+        };
+        let throws = match &f.throws {
+            Some(Some(t)) if self.of_self(t, any) => Some(self.error_type(span)?),
+            Some(Some(t)) => Some(self.resolve_type(t)?),
+            Some(None) => Some(self.error_type(span)?),
+            None => None,
+        };
+        let inouts: Vec<bool> = f.params.iter().map(|p| p.inout).collect();
+        let args = arguments_text(labels, &inouts, 1);
+        let body = if subscript { format!("__c[{args}]") } else { format!("__c.__callee({args})") };
+        let key = format!("{name}({}){}", labels_str(labels), if params[0].1 { " mutating" } else { "" });
+        let doing =
+            Doing { params, me: 0, ret, throws, is_async: f.is_async, body, callee: name.to_string(), owner: None };
+        self.opened(key, doing, span).map(Some)
+    }
+
+    /// Whether the property `name` of `any` can be set.
+    pub(super) fn sets_opened(&self, any: Type, name: &str) -> bool {
+        self.required_property(any, name).is_some_and(|p| p.settable && !self.of_self(&p.ty, any))
+    }
+
+    /// The function that sets the property `name` of `any`, which is a `t`.
+    pub(super) fn opened_setter(&mut self, any: Type, name: &str, t: Type, span: Span) -> Result<FuncSig> {
+        let doing = Doing {
+            params: vec![(any, !self.holds_objects(any)), (t, false)],
+            me: 0,
+            ret: Type::Void,
+            throws: None,
+            is_async: false,
+            body: "__c.__callee = __a1".into(),
+            callee: name.to_string(),
+            owner: None,
+        };
+        self.opened(format!("set {name}"), doing, span)
+    }
+
+    /// The call of `sig`, a function that `opened` made, with `any` and
+    /// `args`, all checked.
+    pub(super) fn opened_call(&self, sig: &FuncSig, any: Expr, mut args: Vec<Arg>, span: Span) -> Result<Expr> {
+        let value = match sig.inouts[0] {
+            true => {
+                self.check_assignable(&any, "use mutating member on immutable")?;
+                let (t, at) = (any.ty, any.span);
+                let mut value = Expr::new(ExprKind::InOut(Box::new(any)), at);
+                value.ty = t;
+                value
+            }
+            false => any,
+        };
+        args.insert(0, Arg { label: None, value });
+        args.iter_mut().for_each(|a| a.label = None);
+        let callee = Callee::Name(sig.name.clone(), span);
+        let mut call = Expr::new(ExprKind::Call { callee, args, target: CallTarget::Func(sig.symbol.clone()) }, span);
+        call.ty = sig.ret;
+        Ok(call)
+    }
+
+    /// `opened_call` with the arguments `args` of the member `name`, which
+    /// are not checked yet.
+    pub(super) fn opened_with(
+        &mut self,
+        sig: &FuncSig,
+        any: Expr,
+        name: &str,
+        labels: &[Option<String>],
+        mut args: Vec<Arg>,
+        span: Span,
+    ) -> Result<Expr> {
+        let mut rest = sig.clone();
+        rest.params.remove(0);
+        rest.inouts.remove(0);
+        rest.escaping.remove(0);
+        rest.passing.remove(0);
+        rest.defaults.remove(0);
+        rest.owned.remove(0);
+        rest.labels = labels.to_vec();
+        rest.name = name.to_string();
+        self.check_args(&mut args, &rest)?;
+        self.opened_call(sig, any, args, span)
+    }
+
+    /// `p[i]`, of which the base is checked.
+    pub(super) fn existential_subscript(&mut self, e: &mut Expr, any: Type) -> Result<Type> {
+        let span = e.span;
+        let ExprKind::Subscript(base, index) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
+        let args: Vec<Arg> = match index.kind {
+            ExprKind::Tuple(elems) => elems.into_iter().map(|(label, value)| Arg { label, value }).collect(),
+            _ => vec![Arg { label: None, value: *index }],
+        };
+        let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
+        let Some(sig) = self.opened_member(any, "subscript", Some(&labels), span)? else {
+            return Err(Diagnostic::error(span, format!("value of type '{any}' has no subscripts")));
+        };
+        *e = self.opened_with(&sig, *base, "subscript", &labels, args, span)?;
+        Ok(e.ty)
+    }
+
+    /// The instance of the generic function `decl` that takes, as its type
+    /// parameter `open`, what the `any P` holds to which `bound` binds that:
+    /// the symbol of a function that takes the `any P`. `None` if Swift
+    /// would not open it either, or this can't yet.
+    pub(super) fn opened_generic(
+        &mut self,
+        decl: &FuncDecl,
+        owner: Option<(StructId, bool)>,
+        outer: &HashMap<String, Type>,
+        bound: &HashMap<String, Type>,
+        open: &str,
+        span: Span,
+    ) -> Result<Option<String>> {
+        let any = bound[open];
+        let is_open = |t: &TypeRef| matches!(&t.kind, TypeRefKind::Name(n) if n == open);
+        let holds = |t: &TypeRef| standins::mentions(t, open);
+        let named: Vec<usize> =
+            (0..decl.params.len()).filter(|i| is_open(&decl.params[*i].ty) || holds(&decl.params[*i].ty)).collect();
+        let [at] = named[..] else { return Ok(None) };
+        if !is_open(&decl.params[at].ty)
+            || decl.params.iter().any(|p| p.variadic || p.autoclosure)
+            || !matches!(decl.kind, FuncKind::Normal | FuncKind::Static)
+        {
+            return Ok(None);
+        }
+        let mut names = outer.clone();
+        names.extend(bound.iter().map(|(k, v)| (k.clone(), *v)));
+        let ret = match &decl.ret {
+            None => Type::Void,
+            Some(t) => match &t.kind {
+                TypeRefKind::Name(n) if n == open => any,
+                TypeRefKind::Optional(t, _) if is_open(t) => Type::optional(any),
+                TypeRefKind::Member(t, m) if is_open(t) => match self.assoc_bound(m, any) {
+                    Some(t) => t,
+                    None => return Ok(None),
+                },
+                _ if holds(t) => return Ok(None),
+                _ => self.within_names(&names, |c| c.resolve_type(t))?,
+            },
+        };
+        let throws = match &decl.throws {
+            None => None,
+            Some(None) => Some(self.error_type(span)?),
+            Some(Some(t)) => Some(self.within_names(&names, |c| c.resolve_type(t))?),
+        };
+        let mut params = Vec::new();
+        let method = owner.is_some() && decl.kind == FuncKind::Normal;
+        if let Some((id, _)) = owner.filter(|_| method) {
+            params.push((self.struct_info(id).self_type(id), decl.mutating && !self.struct_info(id).is_class));
+        }
+        let first = params.len();
+        for p in &decl.params {
+            params.push((self.within_names(&names, |c| c.resolve_value_type(&p.ty))?, p.inout));
+        }
+        let args = decl.params.iter().enumerate().map(|(i, p)| {
+            let label = p.label.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
+            let value = if i == at { "__c".to_string() } else { format!("__a{}", first + i) };
+            format!("{label}{}{value}", if p.inout { "&" } else { "" })
+        });
+        let args = args.collect::<Vec<_>>().join(", ");
+        let on = match owner {
+            Some(_) if method => "__a0.",
+            Some(_) => "__S.",
+            None => "",
+        };
+        let mut types: Vec<String> = bound.iter().map(|(k, t)| format!("{k}: {t}")).collect();
+        types.sort();
+        let of = owner.map(|(id, _)| self.struct_info(id).name.clone()).unwrap_or_default();
+        let labels = param_labels(decl);
+        let key = format!("{of} {:?} {}({}) {}", decl.kind, decl.name, labels_str(&labels), types.join(", "));
+        let doing = Doing {
+            params,
+            me: first + at,
+            ret,
+            throws,
+            is_async: decl.is_async,
+            body: format!("{on}__callee({args})"),
+            callee: decl.name.clone(),
+            owner: owner.map(|o| (o, method)),
+        };
+        let mut sig = self.opened(key, doing, span)?;
+        (sig.labels, sig.name) = (labels, decl.name.clone());
+        let symbol = sig.symbol.clone();
+        self.all_sigs.insert(symbol.clone(), sig);
+        Ok(Some(symbol))
+    }
+
+    /// `p as? any Q` (or `is`, `as!`), of which the value is checked.
+    pub(super) fn cast_between(&mut self, e: &mut Expr, any: Type, want: Type, kind: CastKind) -> Result<Type> {
+        let span = e.span;
+        let ExprKind::Cast { value, .. } = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
+        let some = Type::optional(want);
+        let doing = Doing {
+            params: vec![(any, false)],
+            me: 0,
+            ret: some,
+            throws: None,
+            is_async: false,
+            body: format!("{AS_ANY}(__c)"),
+            callee: String::new(),
+            owner: None,
+        };
+        let sig = self.opened(format!("as {want}"), doing, span)?;
+        let found = checked(self.opened_call(&sig, *value, vec![], span)?, some);
+        let kind = match kind {
+            CastKind::Is => ExprKind::Binary(BinOp::Ne, Box::new(found), Box::new(Expr::new(ExprKind::Nil, span))),
+            CastKind::AsOptional => found.kind,
+            _ => ExprKind::ForceUnwrap(Box::new(found)),
+        };
+        *e = Expr::new(kind, span);
+        let r = self.expr(e, None);
+        strip_checked(e);
+        r
+    }
+
+    /// `__asAny(c)` in what `cast_between` makes: the value `c`, whose type
+    /// is known, as the `any Q` or `nil` that is the result.
+    pub(super) fn as_any(&mut self, e: &mut Expr, value: Expr) -> Result<Type> {
+        let (some, span) = (self.param("__R").expect("a result"), e.span);
+        let any = some.optional_inner().expect("an optional result");
+        let mut value = value;
+        let t = self.expr(&mut value, None)?;
+        *e = Expr::new(ExprKind::Nil, span);
+        if t == any || self.upcastable(t, any) || self.erasable(t, any) {
+            *e = value;
+            self.convert(e, some)?;
+            return Ok(some);
+        }
+        if let (Type::Class(id), Type::Class(to)) = (t, any) {
+            if self.is_subclass(to, id) {
+                let ty = TypeRef { kind: TypeRefKind::Name("__T".into()), span };
+                let value = Box::new(checked(value, t));
+                *e = Expr::new(ExprKind::Cast { value, kind: CastKind::AsOptional, ty, target: any }, span);
+                return self.expr(e, Some(some));
+            }
+        } else if let Type::Class(id) = t {
+            let subclasses = (0..self.structs.len() as u32).map(StructId).filter(|s| self.is_subclass(*s, id));
+            for s in subclasses.collect::<Vec<_>>() {
+                if self.erasable(self.nominal_type(s), any) {
+                    let message = format!(
+                        "casting to '{any}' is not supported yet when the value may be a '{t}', which only its subclass '{}' conforms to",
+                        self.nominal_type(s)
+                    );
+                    return Err(Diagnostic::error(span, message));
+                }
+            }
+        }
+        // What an optional holds.
+        if t.optional_inner().is_some() {
+            let value = Expr::new(ExprKind::BindOptional(Box::new(checked(value, t))), span);
+            let args = vec![Arg { label: None, value }];
+            let callee = Callee::Name(AS_ANY.into(), span);
+            let call = Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span);
+            *e = Expr::new(ExprKind::OptionalEval(Box::new(call)), span);
+            return self.expr(e, Some(some));
+        }
+        let alike = t.array_elem().is_some() == any.array_elem().is_some();
+        if t.is_collection() && any.is_collection() && alike {
+            let message = format!("casting to '{any}' is not supported yet when the value may be of type '{t}'");
+            return Err(Diagnostic::error(span, message));
+        }
+        e.ty = some;
+        Ok(some)
+    }
+
+    /// `x.d`, checked, for a `weak var d: (any P)?`: calls the function of
+    /// type `t` that it holds.
+    pub(super) fn read_weak(&mut self, e: &mut Expr, t: Type) -> Result<Type> {
+        let span = e.span;
+        let held = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
+        let some = Expr::new(ExprKind::BindOptional(Box::new(checked(held, t))), span);
+        let callee = Callee::Value(Box::new(some));
+        let call = ExprKind::Call { callee, args: vec![], target: CallTarget::Unresolved };
+        *e = Expr::new(ExprKind::OptionalEval(Box::new(Expr::new(call, span))), span);
+        let r = self.expr(e, None);
+        strip_checked(e);
+        r
+    }
+
+    /// Makes `value`, assigned to a `weak var d: (any P)?` if `target` is
+    /// one, the function that it holds.
+    pub(super) fn weak_value(&mut self, target: &Expr, value: &mut Expr) -> Result<()> {
+        let ExprKind::Member(base, name, _) = &target.kind else { return Ok(()) };
+        let (Type::Struct(id) | Type::Class(id)) = base.ty else { return Ok(()) };
+        let Some(any) = self.struct_info(id).field(name).and_then(|f| f.1.weak_any) else { return Ok(()) };
+        self.expr(value, Some(any))?;
+        self.convert(value, any)?;
+        if matches!(value.kind, ExprKind::Nil) {
+            return Ok(());
+        }
+        let span = value.span;
+        let given = std::mem::replace(value, Expr::new(ExprKind::Nil, span));
+        let some = Expr::new(ExprKind::BindOptional(Box::new(checked(given, any))), span);
+        let member = Expr::new(ExprKind::Member(Box::new(some), WEAKLY.into(), span), span);
+        *value = Expr::new(ExprKind::OptionalEval(Box::new(member)), span);
+        Ok(())
+    }
+}
+
+/// `e`, which is checked and a `t`, as part of what is not.
+fn checked(mut e: Expr, t: Type) -> Expr {
+    let span = e.span;
+    e.ty = t;
+    let mut c = Expr::new(ExprKind::Checked(Box::new(e)), span);
+    c.ty = t;
+    c
+}

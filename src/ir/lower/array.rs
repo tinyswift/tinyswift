@@ -841,6 +841,7 @@ impl<'a> FnBuilder<'a> {
         let n = self.array_count(p);
         let out = match name {
             "count" => vec![n],
+            "__capacity" => vec![self.load_or_zero(p, CAP)],
             "isEmpty" => {
                 let zero = self.int(0);
                 vec![self.emit(Type::Bool, Op::Binary(BinOp::Eq, n, zero))]
@@ -1066,6 +1067,15 @@ impl<'a> FnBuilder<'a> {
                 self.write_place(&pl, vec![p]);
                 self.end_place(&pl);
                 Ok(v)
+            }
+            "Array.reserve" => {
+                let n = self.one(&args[0].value)?;
+                let pl = self.place(recv)?;
+                let p = self.read_place(&pl)[0];
+                let p = self.emit_call(&reserve_name(kind), vec![p, n], &[recv.ty])[0];
+                self.write_place(&pl, vec![p]);
+                self.end_place(&pl);
+                Ok(vec![])
             }
             "Array.swapAt" => {
                 let i = self.one(&args[0].value)?;

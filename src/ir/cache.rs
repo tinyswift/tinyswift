@@ -268,6 +268,10 @@ impl Labels {
                     w.u64(6 | (*mutable as u64) << 3);
                     l.write(&mut w, *t);
                 }
+                Composite::InOut(t) => {
+                    w.u64(7);
+                    l.write(&mut w, *t);
+                }
             }
             l.composites.push(hash(&w.0));
         }
@@ -280,7 +284,7 @@ impl Labels {
             Composite::Dict(..) => Type::Dict(id),
             Composite::Func(..) => Type::Func(id),
             Composite::Existential(_) => Type::Existential(id),
-            Composite::Pointer(..) => Type::Pointer(id),
+            Composite::Pointer(..) | Composite::InOut(_) => Type::Pointer(id),
         });
         for t in SIMPLE_TYPES.into_iter().chain(nominal).chain(structural) {
             let mut w = Writer::default();

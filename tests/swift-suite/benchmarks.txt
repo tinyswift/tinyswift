@@ -7,10 +7,12 @@ ArrayLiteral
 ArrayOfGenericRef
 ArrayOfPOD
 ArrayOfRef
+ArrayRemoveAll
 ArraySetElement
 ArraySubscript
 COWArrayGuaranteedParameterOverhead
 Calculator
+ChainedFilterMap
 CharacterLiteralsLarge
 CharacterLiteralsSmall
 Chars
@@ -22,6 +24,7 @@ DictTest3
 DictTest4
 DictTest4Legacy
 DictionaryLiteralTest
+DictionarySubscriptDefault
 Exclusivity
 Fibonacci
 FlattenList
@@ -38,6 +41,8 @@ NopDeinit
 ObjectAllocation
 ObserverClosure
 ObserverForwarderStruct
+ObserverPartiallyAppliedMethod
+ObserverUnappliedMethod
 OpenClose
 Phonebook
 PolymorphicCalls
@@ -45,6 +50,7 @@ Prims
 ProtocolDispatch
 ProtocolDispatch2
 RC4
+RangeIteration
 RangeOverlaps
 RecursiveOwnedParameter
 Sim2DArray

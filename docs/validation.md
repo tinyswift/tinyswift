@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 10,507 | 5,387 | 128 |
-| Unit tests of the standard library | 143 | 786 | 1 |
-| Programs whose output is checked | 60 | 171 | 2 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 10,887 | 4,998 | 137 |
+| Unit tests of the standard library | 160 | 769 | 1 |
+| Programs whose output is checked | 67 | 163 | 3 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -39,7 +39,7 @@ small programs, and runs each with tinyswift. No test file is copied here.
 ## Swift's own benchmarks
 
 `scripts/swift-bench.py` builds them with the LLVM, C and Cranelift back ends:
-61 of 182 files run and give the right results, and the others use something
+67 of 182 files run and give the right results, and the others use something
 that is not supported.
 
 `--time` compares their speed with `swiftc -O`, as the workflow "Swift's own
@@ -63,20 +63,15 @@ pull it down. Much slower than Swift:
 
 The features that Swift's tests use most and tinyswift lacks:
 
-* **Types:** optionals, tuples and functions as an `Any`, `AnyHashable`,
-  `AnyObject` values, types of protocols (`P.Type`) and of objects whose
-  class has subclasses as values, key paths, `Substring`,
-  `ContiguousArray`, generic types nested in generic ones,
+* **Types:** tuples and functions as an `Any`, `AnyHashable`,
+  types of protocols (`P.Type`) and of objects whose
+  class has subclasses as values, `Substring`, `ContiguousArray`, generic types nested in generic ones,
   parameter packs.
 * **Protocols:** the `Collection` family, extensions of `Sequence`,
   `CodingKey` and hand-written `Codable`, custom `StringInterpolation` types.
-* **Declarations:** `willSet` and `didSet` of variables and static
-  properties, property wrappers, result builders, macros.
-* **Expressions:** `inout` in function types (so no
-  `reduce(into:)`), names of types used as functions (`map(String.init)`).
-* **Patterns:** one-sided ranges (`case 1...:`), loops over `1...`.
-* **Numbers:** `Double.nan`, `magnitude`, arithmetic that reports overflow,
-  `Int(exactly:)`, `UInt32(bitPattern:)`.
+* **Declarations:** result builders, macros; several property wrappers on
+  one variable, and wrappers of parameters.
+* **Constraints:** instances of generic classes (`T: Base<Int>`).
 * **Unsafe memory:** `withUnsafeBufferPointer` and its relatives.
 
 Each gives an error at compile time.

@@ -295,7 +295,7 @@ func __arrHash<T>(_ xs: [T]) -> Int {
 }
 
 func __arrAppendAll<T>(_ xs: inout [T], _ ys: [T]) {
-    if xs.isEmpty {
+    if xs.__capacity == 0 {
         xs = ys
         return
     }
@@ -305,6 +305,12 @@ func __arrAppendAll<T>(_ xs: inout [T], _ ys: [T]) {
     __irRoom(&xs, ys.count)
     for y in ys {
         xs.append(y)
+    }
+}
+
+func __arrReserve<T>(_ xs: inout [T], _ n: Int) {
+    if n > xs.count {
+        __irRoom(&xs, n - xs.count)
     }
 }
 

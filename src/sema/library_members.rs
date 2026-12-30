@@ -76,18 +76,19 @@ impl Checker {
         None
     }
 
-    /// What the library's functions for the members of `t` start with.
-    fn library_prefix(&self, t: Type) -> Option<&'static str> {
-        match t {
-            Type::String => Some("String"),
-            Type::Character => Some("Character"),
-            Type::Double => Some("Double"),
-            Type::Int => Some("Int"),
-            t if t.array_elem().is_some() => Some("Array"),
-            t if t.dict_types().is_some() => Some("Dictionary"),
-            t if t.optional_inner().is_some() => Some("Optional"),
-            _ => None,
-        }
+    /// What the library's functions for the members of `t` start with:
+    /// its own, then those of all integer types.
+    fn library_prefixes(&self, t: Type) -> Vec<String> {
+        let own = match t {
+            Type::String | Type::Character => t.to_string(),
+            t if t.is_integer() => return vec![t.to_string(), "Integer".into()],
+            t if t.is_numeric() => t.to_string(),
+            t if t.array_elem().is_some() => "Array".into(),
+            t if t.dict_types().is_some() => "Dictionary".into(),
+            t if t.optional_inner().is_some() => "Optional".into(),
+            _ => return Vec::new(),
+        };
+        vec![own]
     }
 
     /// The library call for `recv.name(args)`, whose receiver has type `t`.
@@ -105,8 +106,10 @@ impl Checker {
         if name == "joined" && t.array_elem() == Some(Type::String) {
             return None;
         }
-        let function = format!("__{}_{name}", self.library_prefix(t)?);
-        let changes = self.library_function(&function, args, 1)?;
+        let (function, changes) = self.library_prefixes(t).iter().find_map(|p| {
+            let function = format!("__{p}_{name}");
+            self.library_function(&function, args, 1).map(|changes| (function, changes))
+        })?;
         let span = recv.span;
         let mut first = match unchecked {
             Some(e) => e.clone(),
@@ -127,8 +130,10 @@ impl Checker {
 
     /// The library function for the property `name` of a `t`.
     pub(super) fn library_getter(&self, t: Type, name: &str) -> Option<String> {
-        let function = format!("__{}_get_{name}", self.library_prefix(t)?);
-        self.library_function(&function, &mut [], 1).map(|_| function)
+        self.library_prefixes(t)
+            .iter()
+            .map(|p| format!("__{p}_get_{name}"))
+            .find(|f| self.library_function(f, &mut [], 1).is_some())
     }
 
     /// The library function for `type_name(args)`.
@@ -137,9 +142,31 @@ impl Checker {
         self.library_function(&function, args, 0).map(|_| function)
     }
 
+    /// The function for an initializer that depends on what it is given:
+    /// `Int(exactly: x)` with a fraction is `__Int_init_exact`, which takes
+    /// a `Double`, and `Int(bitPattern: p)` with a pointer none of these.
+    pub(super) fn number_init(&mut self, function: String, args: &mut Vec<Arg>) -> Option<String> {
+        let [Arg { label: Some(l), value }] = &mut args[..] else { return Some(function) };
+        if l != "exactly" && l != "bitPattern" {
+            return Some(function);
+        }
+        let t = self.expr(&mut value.clone(), None);
+        if l == "bitPattern" {
+            return (!matches!(t, Ok(t) if !t.is_numeric())).then_some(function);
+        }
+        if !matches!(t, Ok(Type::Double | Type::Float)) {
+            return Some(function);
+        }
+        let span = value.span;
+        let number = std::mem::replace(value, Expr::new(ExprKind::Nil, span));
+        let double = library_call("Double".into(), vec![Arg { label: None, value: number }], span);
+        *args = vec![Arg { label: None, value: Expr::new(double, span) }];
+        Some(function + "_exact")
+    }
+
     /// The same for an initializer of the type `t`, written out.
     pub(super) fn library_type_init(&self, t: Type, args: &mut [Arg]) -> Option<String> {
-        self.library_init(self.library_prefix(t)?, args)
+        self.library_init(self.library_prefixes(t).first()?, args)
     }
 }
 

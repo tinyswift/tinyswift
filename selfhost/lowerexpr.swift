@@ -134,7 +134,7 @@ extension Lower {
 
     // `e0` with what it stands for, as the checker sees it.
     func prepared(_ e0: Expr) throws -> Expr {
-        var e = try c.withTypes(c.magic(c.hasNested ? c.qualifyNested(e0) : e0))
+        var e = try c.withTypes(c.withKeyPaths(c.magic(c.hasNested ? c.qualifyNested(e0) : e0)))
         if c.functionSubscripts, let call = c.staticSubscript(e) {
             e = call
         }
@@ -232,7 +232,7 @@ extension Lower {
         case .selfRef:
             return read(localNamed("self")!)
         case .name(let n):
-            return try name(n, t)
+            return n == nothingName ? Val(id: int(0), ty: t) : try name(n, t)
         case .unary(let o, let x):
             let v = try value(x, t)
             return Val(id: op(irType(t), "\(o == "-" ? "neg" : o == "!" ? "not" : "bitnot") %\(v.id)"), ty: t)
@@ -333,7 +333,7 @@ extension Lower {
             if let inner = optionalInner(t), name == "none" {
                 return nilValue(inner)
             }
-            let number = optionalInner(expected ?? t) ?? expected ?? t
+            let number = withoutOptionals(expected) ?? t
             if isNumeric(number), !c.hasStatic(swiftTypeName(number), name) {
                 return Val(id: op(irType(t), "const " + numericConstant(number, name)), ty: t)
             }
@@ -342,10 +342,7 @@ extension Lower {
             }
             // A static property's type may differ from the context's.
             var owner = n
-            var plain = expected
-            if let w = expected, let inner = optionalInner(w) {
-                plain = inner
-            }
+            let plain = withoutOptionals(expected)
             if let w = plain, let m = c.memberOwner(w) {
                 owner = m
             }
@@ -492,7 +489,7 @@ extension Lower {
             break
         }
         for sig in c.localFuncs(n) {
-            if case .function(let ps, let r, _) = t, sameTypes(ps, sig.params), same(r, sig.ret),
+            if case .function(let ps, let r, _) = t, sameTypes(ps, sig.valueParams), same(r, sig.ret),
                 let uid = localFuncs[sig.unique]
             {
                 if !locals[uid].flat.isEmpty {
@@ -532,8 +529,18 @@ extension Lower {
                 params.append("%\(k + 1): \(irType(sig.params[k]))")
                 args.append(k + 1)
             }
-            let results = resultTypes(sig.ret, [])
-            let result = results.isEmpty ? "" : "%\(args.count + 1)"
+            var finals: [Ty] = []
+            for k in 0..<sig.inouts.count where sig.inouts[k] {
+                finals.append(sig.params[k])
+            }
+            let results = resultTypes(sig.ret, finals)
+            var given: [String] = []
+            var typed: [String] = []
+            for k in 0..<results.count {
+                given.append("%\(args.count + 1 + k)")
+                typed.append(given[k] + ": " + results[k])
+            }
+            let result = given.joined(separator: ", ")
             let n = irName(name)
             out.append(
                 Code(
@@ -541,7 +548,7 @@ extension Lower {
                     lines: [
                         "func \(n)(\(types.joined(separator: ", "))) -> (\(results.joined(separator: ", "))) {",
                         "b0(\(params.joined(separator: ", "))):",
-                        "    \(results.isEmpty ? "" : "\(result): \(results[0]) = ")\(target)(\(list(args)))",
+                        "    \(results.isEmpty ? "" : typed.joined(separator: ", ") + " = ")\(target)(\(list(args)))",
                         "    return\(results.isEmpty ? "" : " " + result)", "}\n",
                     ], next: 0, calls: [String(target.dropFirst(5)): true], accesses: [], sites: []))
         }
@@ -662,14 +669,16 @@ extension Lower {
             return float ? "3.1415925" : "3.141592653589793"
         case "infinity":
             return "inf"
+        case "nan", "signalingNaN":
+            return "nan"
         case "greatestFiniteMagnitude":
             return float ? "3.4028235e38" : "1.7976931348623157e308"
         case "ulpOfOne":
-            return "2.220446049250313e-16"
+            return float ? "1.1920929e-07" : "2.220446049250313e-16"
         case "leastNormalMagnitude":
-            return "2.2250738585072014e-308"
+            return float ? "1.1754944e-38" : "2.2250738585072014e-308"
         default:
-            return "5e-324"
+            return float ? "1e-45" : "5e-324"
         }
     }
 
@@ -769,6 +778,14 @@ extension Lower {
                 let n = callRaw("$count", [v.id], ["Int"])[0]
                 drop(v)
                 return Val(id: binary("Bool", "eq", n, int(0)), ty: t)
+            case "__capacity":
+                let depth = f.env.count
+                let none = branch(binary("Bool", "ne", v.id, int(0)))
+                let some = edge(load(.int, v.id, 24))
+                resume(none)
+                let r = join([some, edge(int(0))], depth, "Int")
+                drop(v)
+                return Val(id: r, ty: t)
             case "span":
                 return try library("__tsSpan", [v])
             default:
@@ -1316,7 +1333,8 @@ extension Lower {
             let p = try pointee(base, index)
             return try readSlot(open(p, 0).slot, t)
         case .string:
-            return try lower(.call(.name("__tsStrCharAt"), [unlabeled(base), unlabeled(index)]), nil)
+            let part = c.stringPart(try typeOf(index, nil)) ?? ""
+            return try lower(.call(.name(part), [unlabeled(base), unlabeled(index)]), nil)
         case .array(let elem):
             var a = try lower(base, nil)
             if !isSimple(index) {
@@ -1442,7 +1460,8 @@ extension Lower {
             x.body.insert(.tupleDecl(false, bound, .name("$tuple")), at: 0)
             single = false
         }
-        try closureBody(name, names, params, [], ret, x.body, single, -1, x.params.map { $0.type })
+        let (types, inouts) = splitInouts(params)
+        try closureBody(name, names, types, inouts, ret, x.body, single, -1, x.params.map { $0.type })
         if x.mainActor {
             out[out.count - 1].needsMain = true
         }

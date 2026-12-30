@@ -442,7 +442,7 @@ final class SourcePrinter {
                 && !items[i + 1].space
             return !selector
         }
-        if a == "." {
+        if a == "." || a == "\\" {
             return false
         }
         if b == "." {

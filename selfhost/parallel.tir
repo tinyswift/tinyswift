@@ -66,7 +66,7 @@ b1:
 b2:
     %5: Int = const 1
     %6: Int = atomic.add [%3], %5
-    %7: Int = const 549755813888
+    %7: Int = const 137438953472
     %8: Bool = gt %6, %1
     %9: Bool = lt %6, %7
     %10: Bool = and %8, %9
@@ -123,6 +123,7 @@ b0(%0: Int):
 b1:
     call @c:ts_par_weak_lock()
     store [%2 + 16], %1
+    store [%0 + 16], %1
     call @c:ts_par_weak_unlock()
     call @$release(%2)
     return

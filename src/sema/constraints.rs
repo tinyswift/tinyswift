@@ -10,7 +10,7 @@ use super::*;
 
 /// Protocols of Swift's number types. They can be used in constraints;
 /// only the built-in number types conform to them.
-const NUMBER_PROTOCOLS: [&str; 10] = [
+const NUMBER_PROTOCOLS: [&str; 11] = [
     "AdditiveArithmetic",
     "Numeric",
     "SignedNumeric",
@@ -21,7 +21,11 @@ const NUMBER_PROTOCOLS: [&str; 10] = [
     "FloatingPoint",
     "BinaryFloatingPoint",
     "Strideable",
+    INTEGER,
 ];
+
+/// `BinaryInteger` in the library, where a program may declare its own.
+const INTEGER: &str = "__Integer";
 
 /// In place of the protocols of a placeholder: it may have any member type.
 pub(super) const ANY_MEMBER: &str = "?";
@@ -125,7 +129,18 @@ fn same_member(a: &FuncDecl, b: &FuncDecl) -> bool {
 impl Checker {
     /// Whether `p` can be used in a constraint.
     pub(super) fn is_constraint(&self, p: &str) -> bool {
-        self.is_protocol_name(p) || NUMBER_PROTOCOLS.contains(&p) && !self.user_types.contains(p)
+        self.is_protocol_name(p)
+            || self.user_classes.contains(p)
+            || NUMBER_PROTOCOLS.contains(&p) && !self.user_types.contains(p)
+    }
+
+    /// Why `T: name` is wrong, if `name` is no constraint.
+    pub(super) fn not_constraint(&self, parameter: &str, name: &str) -> String {
+        if is_builtin_type(name) || self.user_types.contains(name) {
+            format!("type '{parameter}' constrained to non-protocol, non-class type '{name}'")
+        } else {
+            format!("cannot find type '{name}' in scope")
+        }
     }
 
     /// Whether the number type `t` conforms to the number protocol `p`.
@@ -136,7 +151,7 @@ impl Checker {
         let signed = t.int_info().map(|(_, signed)| signed);
         match p {
             "SignedNumeric" => t.is_numeric() && signed != Some(false),
-            "BinaryInteger" | "FixedWidthInteger" => t.is_integer(),
+            INTEGER | "BinaryInteger" | "FixedWidthInteger" => t.is_integer(),
             "SignedInteger" => signed == Some(true),
             "UnsignedInteger" => signed == Some(false),
             "FloatingPoint" | "BinaryFloatingPoint" => t.is_numeric() && !t.is_integer(),
@@ -375,6 +390,7 @@ impl Checker {
             match &r.kind {
                 RequirementKind::Conforms(ps) => {
                     if let Some((p, _)) = ps.iter().find(|(p, _)| !self.conforms_to(t, p)) {
+                        let p = if p == INTEGER { "BinaryInteger" } else { p };
                         return Ok(Some((format!("requires that '{t}' conform to '{p}'"), note)));
                     }
                 }

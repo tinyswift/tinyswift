@@ -55,11 +55,11 @@ func decodeText(_ t: TypeRef, _ depth: Int) -> String {
 func encodeFields(_ fields: [Field]) -> String {
     var out = ""
     for f in fields {
-        if case .optional(let i) = f.type!.kind {
+        if case .optional(let i) = codedType(f)!.kind {
             // `nil` properties are left out.
             out += "if let v = self.\(f.name) {\nw.key(\"\(f.name)\")\n\(encodeText(i, "v", 0))}\n"
         } else {
-            out += "w.key(\"\(f.name)\")\n\(encodeText(f.type!, "self." + f.name, 0))"
+            out += "w.key(\"\(f.name)\")\n\(encodeText(codedType(f)!, "self." + f.name, 0))"
         }
     }
     return out
@@ -82,14 +82,14 @@ func structCoding(_ d: TypeDecl, _ encodable: Bool, _ decodable: Bool) -> String
     // `let x: T = value` is encoded, never decoded.
     for f in d.body.fields where f.mutable || f.defaultValue == nil {
         let n = f.name
-        let text = typeText(f.type!)
-        if case .optional(let i) = f.type!.kind {
+        let text = typeText(codedType(f)!)
+        if case .optional(let i) = codedType(f)!.kind {
             vars += "var f_\(n): \(text) = nil\n"
             keys += "if key == \"\(n)\" {\nif !p.isNull() {\nf_\(n) = \(decodeText(i, 0))\n}\n} else "
             args.append("\(n): f_\(n)")
         } else {
             vars += "var f_\(n): \(text)? = nil\n"
-            keys += "if key == \"\(n)\" {\nf_\(n) = \(decodeText(f.type!, 0))\n} else "
+            keys += "if key == \"\(n)\" {\nf_\(n) = \(decodeText(codedType(f)!, 0))\n} else "
             checks += "guard let v_\(n) = f_\(n) else {\np.fail(\"No value associated with key \\\"\(n)\\\".\")\nreturn nil\n}\n"
             args.append("\(n): v_\(n)")
         }
@@ -150,4 +150,32 @@ func codingCall(_ coder: Expr, _ t: String, _ x: Expr, _ encodes: Bool) throws -
     }
     let f = encodes ? "__tsJSONEncodeTop" : "__tsJSONDecodeTop"
     return .call(.name(f), [unlabeled(coder), unlabeled(x), unlabeled(made!)])
+}
+
+// The type of a field: written, or that of its literal in `var x = 1`.
+func codedType(_ f: Field) -> TypeRef? {
+    if let t = f.type {
+        return t
+    }
+    guard let v = f.defaultValue else {
+        return nil
+    }
+    var e = v
+    if case .unary("-", let x) = e.kind {
+        e = x
+    }
+    var name = ""
+    switch e.kind {
+    case .int, .bigInt:
+        name = "Int"
+    case .float:
+        name = "Double"
+    case .bool:
+        name = "Bool"
+    case .str:
+        name = "String"
+    default:
+        return nil
+    }
+    return TypeRef(kind: .name(name), at: v.at, end: v.end)
 }

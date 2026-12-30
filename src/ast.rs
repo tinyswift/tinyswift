@@ -2,7 +2,7 @@
 
 use crate::diag::Span;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 thread_local! {
@@ -29,6 +29,8 @@ pub enum Composite {
     Existential(Vec<String>),
     /// `UnsafeMutablePointer<T>` (mutable) or `UnsafePointer<T>`.
     Pointer(Type, bool),
+    /// `inout T`, for a parameter of a function type.
+    InOut(Type),
 }
 
 fn intern(c: Composite) -> TyId {
@@ -127,12 +129,30 @@ impl Type {
         Type::Pointer(intern(Composite::Pointer(pointee, mutable)))
     }
 
+    /// `inout T`, which only parameters of function types are. A kind of
+    /// pointer: C takes the variable's address, and tinyIR its value, which
+    /// the function returns.
+    pub fn in_out(t: Type) -> Type {
+        Type::Pointer(intern(Composite::InOut(t)))
+    }
+
+    /// For `inout T`, returns `T`.
+    pub fn inout_type(self) -> Option<Type> {
+        match self {
+            Type::Pointer(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
+                Composite::InOut(t) => Some(*t),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
     /// For a pointer type: the pointee type and whether it is mutable.
     pub fn pointer_info(self) -> Option<(Type, bool)> {
         match self {
             Type::Pointer(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
                 Composite::Pointer(t, m) => Some((*t, *m)),
-                _ => unreachable!(),
+                _ => None,
             }),
             _ => None,
         }
@@ -178,7 +198,7 @@ impl Type {
         if self == t {
             return true;
         }
-        if let Some(i) = self.optional_inner().or(self.array_elem()) {
+        if let Some(i) = self.optional_inner().or(self.array_elem()).or(self.inout_type()) {
             return i.mentions(t);
         }
         if let Some((k, v)) = self.dict_types() {
@@ -204,6 +224,15 @@ impl Type {
     }
 
     /// For `T?`, returns `T`.
+    /// `T` for `T`, `T?`, `T??` ...
+    pub fn without_optionals(self) -> Type {
+        let mut t = self;
+        while let Some(inner) = t.optional_inner() {
+            t = inner;
+        }
+        t
+    }
+
     pub fn optional_inner(self) -> Option<Type> {
         match self {
             Type::Optional(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
@@ -315,6 +344,11 @@ impl Type {
         matches!(self, Type::Float | Type::Double)
     }
 
+    /// Whether range patterns match values of this type.
+    pub fn has_range_patterns(self) -> bool {
+        self.is_numeric() || matches!(self, Type::String | Type::Character)
+    }
+
     pub fn is_numeric(self) -> bool {
         self.is_integer() || self.is_float()
     }
@@ -359,18 +393,24 @@ impl fmt::Display for Type {
                 return match inner {
                     Type::Optional(_) => write!(f, "Optional<{inner}>"),
                     Type::Func(_) => write!(f, "({inner})?"),
-                    _ => write!(f, "{inner}?"),
+                    _ => match format!("{inner}") {
+                        t if t.starts_with("any ") => write!(f, "({t})?"),
+                        t => write!(f, "{t}?"),
+                    },
                 };
             }
             Type::Array(_) => return write!(f, "[{}]", self.array_elem().unwrap()),
             Type::Existential(_) => {
                 return match self.existential_protos().unwrap() {
                     ps if ps.is_empty() => write!(f, "Any"),
+                    ps if ps == ["AnyObject"] => write!(f, "AnyObject"),
                     ps => write!(f, "any {}", ps.join(" & ")),
                 };
             }
             Type::Pointer(_) => {
-                let (t, m) = self.pointer_info().unwrap();
+                let Some((t, m)) = self.pointer_info() else {
+                    return write!(f, "inout {}", self.inout_type().unwrap());
+                };
                 let m = if m { "Mutable" } else { "" };
                 if t == Type::Void {
                     return write!(f, "Unsafe{m}RawPointer");
@@ -415,6 +455,10 @@ pub struct TypeRef {
     pub kind: TypeRefKind,
     pub span: Span,
 }
+
+/// `inout T` as a parameter of a function type is the generic type `inout<T>`
+/// (no type can have that name).
+pub const INOUT: &str = "inout";
 
 #[derive(Clone, Debug)]
 pub enum TypeRefKind {
@@ -709,7 +753,13 @@ impl Closure {
     /// The closure that an `@autoclosure` parameter gets for `value`.
     pub fn delaying(value: Expr) -> Expr {
         let span = value.span;
-        let c = Closure {
+        Expr::new(ExprKind::Closure(Box::new(Closure::of(value))), span)
+    }
+
+    /// `{ value }`.
+    pub fn of(value: Expr) -> Closure {
+        let span = value.span;
+        Closure {
             params: Vec::new(),
             implicit_params: true,
             used_params: 0,
@@ -723,8 +773,7 @@ impl Closure {
             captures: Vec::new(),
             param_types: Vec::new(),
             ret_type: Type::Unknown,
-        };
-        Expr::new(ExprKind::Closure(Box::new(c)), span)
+        }
     }
 }
 
@@ -754,6 +803,15 @@ pub struct Expr {
 }
 
 impl Expr {
+    /// What stands for the missing bound of a one-sided range pattern.
+    pub fn no_bound(at: usize) -> Expr {
+        Expr::new(ExprKind::Nil, Span { start: at, end: at })
+    }
+
+    pub fn is_no_bound(&self) -> bool {
+        matches!(self.kind, ExprKind::Nil) && self.span.start == self.span.end
+    }
+
     pub fn new(kind: ExprKind, span: Span) -> Self {
         Expr { kind, span, ty: Type::Unknown }
     }
@@ -1004,8 +1062,9 @@ impl Passing {
 impl TypeRef {
     /// Whether the type is known to hold no function: a trailing closure
     /// belongs to another parameter.
-    fn is_data(&self) -> bool {
+    pub fn is_data(&self) -> bool {
         match &self.kind {
+            TypeRefKind::Generic(n, _) => n != INOUT,
             TypeRefKind::Array(_) | TypeRefKind::Dict(..) | TypeRefKind::Tuple(_) => true,
             TypeRefKind::Optional(t, _) => t.is_data(),
             TypeRefKind::Name(n) => {
@@ -1397,6 +1456,8 @@ pub struct Program {
     /// Where the program's files start, and their modules (without a name
     /// if there are no dependencies).
     pub file_modules: Vec<(usize, String)>,
+    /// Where the variables are that hold the wrappers of others.
+    pub wrapped: HashSet<usize>,
     /// Where `@main` is written.
     pub mains: Vec<Span>,
     /// For `#line` and the like.
@@ -1420,6 +1481,8 @@ pub struct Program {
     pub unsafe_decls: Vec<Span>,
     /// The counts of the `InlineArray<N, T>` types written, sorted.
     pub inline_arrays: Vec<u64>,
+    /// Whether it names `Codable`, `Encodable` or `Decodable`.
+    pub codable: bool,
     /// The types declared (or extended) `@unchecked Sendable`.
     pub unchecked_sendable: Vec<(String, Span)>,
     /// The classes declared `final`.

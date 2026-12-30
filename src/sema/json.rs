@@ -13,7 +13,7 @@
 
 use super::{Checker, Type};
 use crate::ast::{
-    Arg, CallTarget, Callee, EnumDecl, Expr, ExprKind, FuncDecl, Item, StmtKind, StructDecl, TypeRef, TypeRefKind,
+    Arg, CallTarget, Callee, EnumDecl, Expr, ExprKind, FuncDecl, Item, StmtKind, StructDecl, TypeRef, TypeRefKind, UnOp,
 };
 use crate::diag::{Diagnostic, Result, Span};
 
@@ -157,6 +157,19 @@ fn parse_expr(src: &str, span: Span) -> Expr {
     unreachable!()
 }
 
+/// The type of `var x = 1`, whose value is a literal.
+fn literal_type(e: &Expr) -> Option<TypeRef> {
+    let name = match &e.kind {
+        ExprKind::Int(_) => "Int",
+        ExprKind::Float(_) => "Double",
+        ExprKind::Bool(_) => "Bool",
+        ExprKind::Str(_) => "String",
+        ExprKind::Unary(UnOp::Neg, x) => return literal_type(x),
+        _ => return None,
+    };
+    Some(TypeRef { kind: TypeRefKind::Name(name.into()), span: e.span })
+}
+
 /// Adds the members of `Encodable` and `Decodable` to a struct.
 pub(super) fn synthesize_struct(s: &mut StructDecl, encodable: bool, decodable: bool) -> Result<()> {
     if s.is_class {
@@ -167,7 +180,13 @@ pub(super) fn synthesize_struct(s: &mut StructDecl, encodable: bool, decodable: 
     }
     let mut fields = Vec::new();
     for f in &s.fields {
-        let Some(t) = &f.ty else {
+        if f.name == "CodingKeys" {
+            let proto = if encodable { "Encodable" } else { "Decodable" };
+            let message = format!("type '{}' does not conform to protocol '{proto}'", s.name);
+            return Err(Diagnostic::error(s.name_span, message).with_note("'CodingKeys' is not an enum"));
+        }
+        let of_literal = f.default.as_ref().and_then(literal_type);
+        let Some(t) = f.ty.as_ref().or(of_literal.as_ref()) else {
             return Err(Diagnostic::error(f.span, format!("add a type annotation to '{}' to encode it", f.name)));
         };
         // `let x: T = value` is encoded, never decoded (as in Swift).

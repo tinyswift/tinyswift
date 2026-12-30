@@ -1,0 +1,603 @@
+//! Property wrappers. `@Clamped(0...9) var x: Int = 3` is read as
+//!
+//! ```swift
+//! var _x: Clamped<Int> = Clamped<Int>(wrappedValue: 3, 0...9)
+//! var x: Int { get { _x.wrappedValue } set { _x.wrappedValue = newValue } }
+//! ```
+//!
+//! and a property `$x` for `_x.projectedValue` if there is one. This finds
+//! the declarations of the wrappers and makes those tokens; the parser (see
+//! `Parser::wrapped`) puts them in the place of the variable, gives the
+//! struct its memberwise initializer, and turns `x = v` in an initializer
+//! into `_x = Clamped<Int>(wrappedValue: v, 0...9)`. As
+//! selfhost/wrappers.swift.
+
+use crate::ast::BinOp;
+use crate::diag::{Diagnostic, Result, Span};
+use crate::lexer::{Tok, Token};
+use std::collections::HashMap;
+
+/// `wrappedValue` or `projectedValue` of a wrapper.
+#[derive(Clone, Debug, Default)]
+pub struct Value {
+    found: bool,
+    /// Its type as written; empty if it is not.
+    ty: Vec<Token>,
+    settable: bool,
+    /// Setting it does not change the wrapper.
+    nonmutating: bool,
+    /// Where its getter says that it throws or waits.
+    effect: Option<Span>,
+}
+
+/// A type marked `@propertyWrapper`.
+#[derive(Clone, Debug, Default)]
+pub struct Wrapper {
+    name: String,
+    generics: Vec<String>,
+    value: Value,
+    projected: Option<Value>,
+    /// The labels of its initializers, each with whether there is a default.
+    inits: Vec<Vec<(String, bool)>>,
+}
+
+/// A variable that has a wrapper, as written.
+#[derive(Clone, Debug, Default)]
+pub struct Wrapped {
+    pub name: String,
+    /// Where the attribute and the name are.
+    pub at: Span,
+    pub name_span: Span,
+    /// `static` and the like.
+    pub modifiers: Vec<Token>,
+    /// `<Int>` and `(0...9)` after the attribute's name, without brackets.
+    pub type_args: Option<Vec<Token>>,
+    pub args: Option<Vec<Token>>,
+    /// The type and the initial value.
+    pub ty: Vec<Token>,
+    pub init: Option<Vec<Token>>,
+}
+
+/// How the variable of a wrapper starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Start {
+    /// With the value given to the variable.
+    Value,
+    /// As the attribute says, or as the wrapper starts without any.
+    Own,
+    /// With the first value that an initializer gives it.
+    Later,
+}
+
+/// What stands for a wrapped variable.
+pub struct Made {
+    pub tokens: Vec<Token>,
+    pub start: Start,
+    /// `Clamped<Int>(wrappedValue: $value, 0...9)`
+    pub from_value: Vec<Token>,
+}
+
+/// What may stand before the declaration of a type.
+const BEFORE: [&str; 9] =
+    ["public", "package", "internal", "fileprivate", "private", "open", "final", "indirect", "nonisolated"];
+
+fn word(t: Option<&Token>) -> &str {
+    match t.map(|t| &t.tok) {
+        Some(Tok::Ident(n)) => n,
+        _ => "",
+    }
+}
+
+fn is(t: Option<&Token>, tok: &Tok) -> bool {
+    t.is_some_and(|t| t.tok == *tok)
+}
+
+/// `text` as tokens that stand at `at`.
+pub fn quote(text: &str, at: Span) -> Vec<Token> {
+    let mut all = crate::lexer::lex(text).expect("plain tokens");
+    all.pop();
+    // (The start of a text counts as after a new line.)
+    (all[0].space_before, all[0].newline_before) = (false, false);
+    for t in &mut all {
+        t.span = at;
+        // (Names with `$` are for the compiler and the properties here.)
+        if let Tok::Ident(n) = &mut t.tok
+            && let Some(rest) = n.strip_prefix("ts__")
+        {
+            *n = format!("${rest}");
+        }
+    }
+    all
+}
+
+/// Where the bracket that is open at `from` closes.
+pub fn close(tokens: &[Token], from: usize) -> usize {
+    let mut depth = 0;
+    for (k, t) in tokens.iter().enumerate().skip(from) {
+        match t.tok {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+            Tok::RParen | Tok::RBracket | Tok::RBrace => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return k;
+        }
+    }
+    tokens.len() - 1
+}
+
+/// Where the `<` at `from` closes.
+pub fn close_angle(tokens: &[Token], from: usize) -> usize {
+    let mut depth = 0;
+    for (k, t) in tokens.iter().enumerate().skip(from) {
+        match t.tok {
+            Tok::Lt => depth += 1,
+            Tok::Gt => depth -= 1,
+            Tok::Op(BinOp::Shr) => depth -= 2,
+            _ => {}
+        }
+        if depth <= 0 {
+            return k;
+        }
+    }
+    tokens.len() - 1
+}
+
+/// Takes the marks `@propertyWrapper` out of `tokens` and says what the
+/// types that have them are like, by name.
+pub fn find(tokens: &mut Vec<Token>) -> Result<HashMap<String, Wrapper>> {
+    let mut found: HashMap<String, Wrapper> = HashMap::new();
+    for (k, t) in tokens.iter().enumerate().skip(1) {
+        if let Tok::Ident(n) = &t.tok
+            && n.starts_with('$')
+            && !n[1..].starts_with(|c: char| c.is_ascii_digit())
+            && (matches!(tokens[k - 1].tok, Tok::Var | Tok::Let | Tok::Func | Tok::Struct | Tok::Enum)
+                || word(tokens.get(k - 1)) == "class")
+        {
+            return Err(Diagnostic::error(t.span, format!("cannot declare entity named '{n}'")));
+        }
+    }
+    let marks: Vec<Span> = tokens.iter().filter(|t| word(Some(t)) == "@propertyWrapper").map(|t| t.span).collect();
+    if marks.is_empty() {
+        return Ok(found);
+    }
+    let mut newline = false;
+    tokens.retain_mut(|t| {
+        if marks.contains(&t.span) {
+            newline |= t.newline_before;
+            return false;
+        }
+        t.newline_before |= std::mem::take(&mut newline);
+        true
+    });
+    for mark in marks {
+        let mut i = tokens.partition_point(|t| t.span.start < mark.start);
+        // Other attributes, `public` and `final`.
+        loop {
+            let attribute = word(tokens.get(i)).starts_with('@');
+            if attribute && is(tokens.get(i + 1), &Tok::LParen) && !tokens[i + 1].space_before {
+                i = close(tokens, i + 1);
+            } else if !attribute && !BEFORE.contains(&word(tokens.get(i))) {
+                break;
+            }
+            i += 1;
+        }
+        let nominal = matches!(tokens[i].tok, Tok::Struct | Tok::Enum) || word(tokens.get(i)) == "class";
+        let name = word(tokens.get(i + 1)).to_string();
+        if !nominal || name.is_empty() {
+            let message = "'@propertyWrapper' attribute cannot be applied to this declaration";
+            return Err(Diagnostic::error(mark, message));
+        }
+        let in_class = word(tokens.get(i)) == "class";
+        let mut wrapper = Wrapper { name: name.clone(), ..Wrapper::default() };
+        let at = tokens[i + 1].span;
+        i += 2;
+        if is(tokens.get(i), &Tok::Lt) {
+            let end = close_angle(tokens, i);
+            let mut k = i + 1;
+            while k < end {
+                wrapper.generics.push(word(tokens.get(k)).to_string());
+                while k < end && tokens[k].tok != Tok::Comma {
+                    k += 1;
+                }
+                k += 1;
+            }
+            i = end;
+        }
+        while i < tokens.len() - 1 && tokens[i].tok != Tok::LBrace {
+            i += 1;
+        }
+        let mut stored = Vec::new();
+        members(tokens, i, in_class, &mut wrapper, &mut stored);
+        if wrapper.inits.is_empty() {
+            wrapper.inits.push(stored);
+        }
+        for k in 0..tokens.len() {
+            if word(tokens.get(k)) == "extension" && word(tokens.get(k + 1)) == name {
+                let mut open = k;
+                while open < tokens.len() - 1 && tokens[open].tok != Tok::LBrace {
+                    open += 1;
+                }
+                members(tokens, open, in_class, &mut wrapper, &mut Vec::new());
+            }
+        }
+        if wrapper.value.found && wrapper.value.ty.is_empty() {
+            let message = "'wrappedValue' of a property wrapper needs a type annotation here";
+            return Err(Diagnostic::error(at, message));
+        }
+        if !wrapper.value.found {
+            let message = format!(
+                "property wrapper type '{}' does not contain a non-static property named 'wrappedValue'",
+                crate::modules::plain(&name)
+            );
+            return Err(Diagnostic::error(at, message));
+        }
+        if let Some(at) = wrapper.value.effect {
+            let message = "property wrapper's 'wrappedValue' property cannot define an 'async' or 'throws' getter";
+            return Err(Diagnostic::error(at, message));
+        }
+        if found.insert(crate::modules::plain(&name).into_owned(), wrapper).is_some() {
+            return Err(Diagnostic::error(at, "two property wrappers of the same name are not supported yet"));
+        }
+    }
+    Ok(found)
+}
+
+/// Reads the members of `wrapper` in the braces that open at `open`; the
+/// stored ones go to `stored` as parameters.
+fn members(tokens: &[Token], open: usize, in_class: bool, wrapper: &mut Wrapper, stored: &mut Vec<(String, bool)>) {
+    let end = close(tokens, open);
+    let mut i = open + 1;
+    let mut is_static = false;
+    while i < end {
+        let t = &tokens[i];
+        match &t.tok {
+            Tok::LBrace | Tok::LParen | Tok::LBracket => i = close(tokens, i),
+            Tok::Ident(n) if n == "static" => {
+                is_static = true;
+                i += 1;
+                continue;
+            }
+            Tok::Var | Tok::Let if !is_static => {
+                let name = word(tokens.get(i + 1)).to_string();
+                let mut k = i + 2;
+                let mut value = Value { found: true, nonmutating: in_class, ..Value::default() };
+                if is(tokens.get(k), &Tok::Colon) {
+                    k += 1;
+                    let from = k;
+                    while k < end && !matches!(tokens[k].tok, Tok::Assign | Tok::LBrace | Tok::Semi) {
+                        if k > from && tokens[k].newline_before && !matches!(tokens[k - 1].tok, Tok::Arrow | Tok::Comma)
+                        {
+                            break;
+                        }
+                        k = match tokens[k].tok {
+                            Tok::LParen | Tok::LBracket => close(tokens, k) + 1,
+                            _ => k + 1,
+                        };
+                    }
+                    value.ty = tokens[from..k].to_vec();
+                }
+                let given = is(tokens.get(k), &Tok::Assign);
+                value.settable = t.tok == Tok::Var;
+                let mut computed = false;
+                if is(tokens.get(k), &Tok::LBrace) {
+                    let last = close(tokens, k);
+                    let first = word(tokens.get(k + 1));
+                    let observed = first == "willSet" || first == "didSet";
+                    computed = !observed;
+                    if computed {
+                        let mut set = None;
+                        value.effect = (first == "get")
+                            .then(|| tokens.get(k + 2))
+                            .flatten()
+                            .filter(|t| matches!(word(Some(t)), "async" | "throws"))
+                            .map(|t| t.span);
+                        let mut j = k + 1;
+                        while j < last {
+                            if word(tokens.get(j)) == "set"
+                                && matches!(tokens.get(j + 1).map(|t| &t.tok), Some(Tok::LBrace | Tok::LParen))
+                            {
+                                set = Some(word(tokens.get(j - 1)) == "nonmutating");
+                            }
+                            j = match tokens[j].tok {
+                                Tok::LBrace => close(tokens, j) + 1,
+                                _ => j + 1,
+                            };
+                        }
+                        value.settable = set.is_some();
+                        value.nonmutating |= set == Some(true);
+                    }
+                    k = last;
+                }
+                if !computed && !(t.tok == Tok::Let && given) {
+                    stored.push((name.clone(), given));
+                }
+                match name.as_str() {
+                    "wrappedValue" => wrapper.value = value,
+                    "projectedValue" => wrapper.projected = Some(value),
+                    _ => {}
+                }
+                i = k;
+                if !is(tokens.get(k), &Tok::RBrace) {
+                    continue;
+                }
+            }
+            Tok::Init if !is(tokens.get(i.wrapping_sub(1)), &Tok::Dot) => {
+                let mut k = i + 1;
+                while k < end && tokens[k].tok != Tok::LParen {
+                    k += 1;
+                }
+                let last = close(tokens, k);
+                // (Nothing, if no parameters follow.)
+                wrapper.inits.push(params(tokens.get(k + 1..last).unwrap_or_default()));
+                i = last;
+            }
+            _ => {}
+        }
+        if !matches!(tokens[i].tok, Tok::Ident(_)) {
+            is_static = false;
+        }
+        i += 1;
+    }
+}
+
+/// The labels of `list`, the parameters or arguments between two
+/// parentheses, each with whether it has a default.
+fn params(list: &[Token]) -> Vec<(String, bool)> {
+    split(list)
+        .into_iter()
+        .map(|p| {
+            let named = p.iter().take(3).any(|t| t.tok == Tok::Colon);
+            let label = if named { word(p.first()).to_string() } else { String::new() };
+            let mut depth = 0;
+            let given = p.iter().any(|t| {
+                match t.tok {
+                    Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                    Tok::RParen | Tok::RBracket | Tok::RBrace => depth -= 1,
+                    _ => {}
+                }
+                depth == 0 && t.tok == Tok::Assign
+            });
+            (label, given)
+        })
+        .collect()
+}
+
+/// `list` at its commas.
+fn split(list: &[Token]) -> Vec<&[Token]> {
+    let mut out = Vec::new();
+    let (mut from, mut depth) = (0, 0);
+    for (k, t) in list.iter().enumerate() {
+        match t.tok {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+            Tok::RParen | Tok::RBracket | Tok::RBrace => depth -= 1,
+            Tok::Comma if depth == 0 => {
+                out.push(&list[from..k]);
+                from = k + 1;
+            }
+            _ => {}
+        }
+    }
+    if from < list.len() {
+        out.push(&list[from..]);
+    }
+    out
+}
+
+/// What the generic names in `pattern` stand for in `ty`, which is written
+/// in the same way.
+fn bind(pattern: &[Token], ty: &[Token], generics: &[String], bound: &mut HashMap<String, Vec<Token>>) {
+    let mut at = 0;
+    for (k, p) in pattern.iter().enumerate() {
+        let name = word(Some(p));
+        if !generics.iter().any(|g| g == name) {
+            at += 1;
+            continue;
+        }
+        let rest = &pattern[k + 1..];
+        let end = if rest.iter().any(|t| generics.iter().any(|g| g == word(Some(t)))) {
+            // Up to what comes next.
+            let mut j = at;
+            while j < ty.len() && !(j > at && ty[j].tok == rest[0].tok) {
+                j = match ty[j].tok {
+                    Tok::LParen | Tok::LBracket => close(ty, j) + 1,
+                    Tok::Lt => close_angle(ty, j) + 1,
+                    _ => j + 1,
+                };
+            }
+            j
+        } else {
+            ty.len().saturating_sub(rest.len())
+        };
+        if end <= at {
+            return;
+        }
+        bound.entry(name.to_string()).or_insert_with(|| ty[at..end].to_vec());
+        at = end;
+    }
+}
+
+impl Wrapper {
+    /// Whether an initializer takes arguments with these labels.
+    fn accepts(&self, labels: &[String]) -> bool {
+        self.inits.iter().any(|params| {
+            let mut given = labels.iter().peekable();
+            for (label, default) in params {
+                if given.peek().is_some_and(|g| *g == label) {
+                    given.next();
+                } else if !default {
+                    return false;
+                }
+            }
+            given.next().is_none()
+        })
+    }
+
+    /// `ty` with the type arguments `bound`; `None` if one is not known.
+    fn filled(&self, ty: &[Token], bound: &HashMap<String, Vec<Token>>, own: &[Token]) -> Option<Vec<Token>> {
+        let mut out = Vec::new();
+        for (k, t) in ty.iter().enumerate() {
+            let name = word(Some(t));
+            let member = k > 0 && ty[k - 1].tok == Tok::Dot;
+            if member {
+                out.push(t.clone());
+            } else if self.generics.iter().any(|g| g == name) {
+                out.extend(bound.get(name)?.iter().cloned());
+            } else if name == "Self" || (name == self.name && !is(ty.get(k + 1), &Tok::Lt)) {
+                out.extend(own.iter().cloned());
+            } else {
+                out.push(t.clone());
+            }
+        }
+        Some(out)
+    }
+
+    /// What stands for the variable `v`, which is a member of a type if
+    /// `member`, a struct's or an enum's if `in_value`.
+    pub fn make(&self, v: &Wrapped, member: bool, in_value: bool) -> Result<Made> {
+        let at = v.at;
+        let mut bound = HashMap::new();
+        if let Some(args) = &v.type_args {
+            for (g, a) in self.generics.iter().zip(split(args)) {
+                bound.insert(g.clone(), a.to_vec());
+            }
+        } else {
+            bind(&self.value.ty, &v.ty, &self.generics, &mut bound);
+        }
+        // (Other types may be the same by another name.)
+        if let [ty @ .., last] = &self.value.ty[..]
+            && last.tok == Tok::Question
+            && self.generics.is_empty()
+            && ty.iter().all(|t| matches!(t.tok, Tok::Ident(_) | Tok::Question))
+            && ty.iter().map(|t| &t.tok).eq(v.ty.iter().map(|t| &t.tok))
+        {
+            let shown = v.ty.iter().map(|t| if t.tok == Tok::Question { "?" } else { word(Some(t)) });
+            let shown = crate::modules::plain(&shown.collect::<String>()).into_owned();
+            let message = format!("property type '{shown}' does not match 'wrappedValue' type '{shown}?'");
+            return Err(Diagnostic::error(v.name_span, message));
+        }
+        let mut own = quote(&self.name, at);
+        if self.name.contains(crate::modules::MARK) {
+            own = vec![Token { tok: Tok::Ident(self.name.clone()), ..quote("x", at)[0].clone() }];
+        }
+        let known = self.generics.iter().all(|g| bound.contains_key(g));
+        if known && !self.generics.is_empty() {
+            for (k, g) in self.generics.iter().enumerate() {
+                out_extend(&mut own, if k == 0 { "<" } else { "," }, at);
+                own.extend(bound[g].iter().cloned());
+            }
+            out_extend(&mut own, ">", at);
+        }
+        let ty = match v.ty.is_empty() {
+            false => v.ty.clone(),
+            true => self.filled(&self.value.ty, &bound, &own).ok_or_else(|| {
+                Diagnostic::error(v.name_span, "a variable with a property wrapper needs a type annotation here")
+            })?,
+        };
+        let mut from_value = own.clone();
+        out_extend(&mut from_value, "(wrappedValue: ts__value", at);
+        if let Some(args) = v.args.as_ref().filter(|a| !a.is_empty()) {
+            out_extend(&mut from_value, ",", at);
+            from_value.extend(args.iter().cloned());
+        }
+        out_extend(&mut from_value, ")", at);
+        let labels: Vec<String> = v.args.as_deref().map(params).unwrap_or_default().into_iter().map(|p| p.0).collect();
+        // An optional starts as `nil`.
+        let optional = v.ty.last().is_some_and(|t| t.tok == Tok::Question) && !self.accepts(&labels);
+        let init = v.init.clone().or_else(|| optional.then(|| quote("nil", at)));
+        let start = if init.is_some() {
+            Start::Value
+        } else if self.accepts(&labels) {
+            Start::Own
+        } else if let Some(first) = v.args.as_ref().and_then(|a| a.first()) {
+            let message = "missing argument for parameter 'wrappedValue' in call";
+            return Err(Diagnostic::error(first.span, message));
+        } else {
+            Start::Later
+        };
+        let mut out = Vec::new();
+        let declare = |out: &mut Vec<Token>, name: String, span: Span| {
+            let from = out.len();
+            out.extend(v.modifiers.iter().cloned());
+            out_extend(out, "var x", at);
+            let last = out.last_mut().unwrap();
+            (last.tok, last.span) = (Tok::Ident(name), span);
+            out[from].newline_before = true;
+        };
+        declare(&mut out, format!("_{}", v.name), at);
+        if known {
+            out_extend(&mut out, ":", at);
+            out.extend(own.iter().cloned());
+        }
+        match (start, &init) {
+            (Start::Value, Some(init)) => {
+                out_extend(&mut out, "=", at);
+                out.extend(substituted(&from_value, init));
+            }
+            (Start::Own, _) => {
+                out_extend(&mut out, "=", at);
+                out.extend(own.iter().cloned());
+                out_extend(&mut out, "(", at);
+                out.extend(v.args.iter().flatten().cloned());
+                out_extend(&mut out, ")", at);
+            }
+            _ if !member => {
+                let message = "a variable with a property wrapper needs an initial value here";
+                return Err(Diagnostic::error(v.name_span, message));
+            }
+            _ if !known => {
+                let message = "the type arguments of this property wrapper could not be inferred";
+                return Err(Diagnostic::error(at, message));
+            }
+            _ => {}
+        }
+        let accessors = |out: &mut Vec<Token>, what: &str, value: &Value| {
+            let set = match (value.settable, value.nonmutating && in_value) {
+                (false, _) => String::new(),
+                (true, false) => format!("set {{ x.{what} = newValue }}"),
+                (true, true) => format!("nonmutating set {{ x.{what} = newValue }}"),
+            };
+            let mut new = quote(&format!("{{ get {{ return x.{what} }} {set} }}"), at);
+            for t in &mut new {
+                if word(Some(t)) == "x" {
+                    t.tok = Tok::Ident(format!("_{}", v.name));
+                }
+            }
+            out.append(&mut new);
+        };
+        declare(&mut out, v.name.clone(), v.name_span);
+        out_extend(&mut out, ":", at);
+        out.extend(ty);
+        accessors(&mut out, "wrappedValue", &self.value);
+        if let Some(p) = &self.projected {
+            let Some(ty) = self.filled(&p.ty, &bound, &own).filter(|t| !t.is_empty()) else {
+                return Err(Diagnostic::error(
+                    at,
+                    "'projectedValue' of a property wrapper needs a type annotation here",
+                ));
+            };
+            // (Its place is its own, for its access level.)
+            declare(&mut out, format!("${}", v.name), Span::new(at.start + 1, at.end));
+            out_extend(&mut out, ":", at);
+            out.extend(ty);
+            accessors(&mut out, "projectedValue", p);
+        }
+        Ok(Made { tokens: out, start, from_value })
+    }
+}
+
+fn out_extend(out: &mut Vec<Token>, text: &str, at: Span) {
+    out.extend(quote(text, at));
+}
+
+/// `from_value` for the value `init`.
+fn substituted(from_value: &[Token], init: &[Token]) -> Vec<Token> {
+    let mut out = Vec::new();
+    for t in from_value {
+        match word(Some(t)) {
+            "$value" => out.extend(init.iter().cloned()),
+            _ => out.push(t.clone()),
+        }
+    }
+    out
+}

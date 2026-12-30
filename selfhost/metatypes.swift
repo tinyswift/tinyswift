@@ -253,7 +253,7 @@ extension Checker {
             }
             let base = genericBase(n)
             if base == n {
-                return n == "Range" || n == "ClosedRange" ? "\(n)<Int>" : plain(unqualified(n))
+                return plain(unqualified(n))
             }
             var args: [String] = []
             for g in genericStructs[base]?.generics ?? genericEnums[base]?.generics ?? [] {

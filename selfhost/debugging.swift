@@ -22,7 +22,7 @@ extension Checker {
         if case .named(let n) = t {
             return isLibraryType(n)
                 && [
-                "Set", "ArraySlice", "Range", "ClosedRange", "__DoubleRange", "__DoubleClosedRange", "Unicode.Scalar",
+                "Set", "ArraySlice", "Range", "ClosedRange", "Unicode.Scalar",
             ].contains(genericBase(n))
         }
         return builtinDebug(t)

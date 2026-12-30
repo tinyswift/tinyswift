@@ -56,10 +56,10 @@ extension Checker {
             for k in 0..<g.constraints.count {
                 let p = g.constraints[k]
                 let at = placeAt(g.constraintsAt, k)
-                if !isConstraint(p) && !constraints.userTypes.contains(p) && !libraryProtocols.contains(p)
+                if !isConstraint(p) && !libraryProtocols.contains(p)
                     && !p.hasPrefix("ExpressibleBy") && at != noPlace
                 {
-                    throw CheckError(message: "cannot find type '\(p)' in scope", at: at)
+                    throw CheckError(message: notConstraint(g.name, p), at: at)
                 }
             }
         }

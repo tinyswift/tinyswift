@@ -46,6 +46,9 @@ impl Checker {
     }
 
     pub(super) fn is_settable(&self, e: &Expr) -> bool {
+        if let ExprKind::Call { callee: Callee::Method(recv, name, _), target: CallTarget::Witness(_), .. } = &e.kind {
+            return self.sets_opened(recv.ty, name);
+        }
         let ExprKind::Call { target: CallTarget::Method { symbol, .. } | CallTarget::Func(symbol), .. } = &e.kind
         else {
             return false;

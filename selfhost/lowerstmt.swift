@@ -221,6 +221,7 @@ extension Lower {
     // ---- assignments -----------------------------------------------------
 
     func assignment(_ written: Expr, _ o: String, _ value: Expr) throws {
+        let written = c.withPlainPath(written)
         let target = o == "=" ? c.withForced(written) : c.forced(written)
         if case .optional(let inner) = target.kind {
             try chainedAssignment(inner, o, value)
@@ -413,10 +414,12 @@ extension Lower {
             drop(x)
             return [branch(same)]
         case .range(let lo, let hi, let closed):
-            let a = try value(lo, v.ty)
-            let first = branch(binary("Bool", "le", a.id, v.id))
-            let b = try value(hi, v.ty)
-            return [first, branch(binary("Bool", closed ? "le" : "lt", v.id, b.id))]
+            var no: [Edge] = []
+            for (b, o) in [(lo, ">="), (hi, closed ? "<=" : "<")] where !isNoBound(b) {
+                let x = Val(id: v.id, ty: v.ty)
+                no.append(branch(try operate(o, x, try value(b, v.ty), .bool).id))
+            }
+            return no
         case .enumCase(let type, let name, _, let subs):
             if let e = c.staticPattern(type, name, v.ty), subs.isEmpty {
                 return try pattern(Pattern(kind: .expr(e.placed(p.at, end: p.end)), at: p.at, end: p.end), v, &bound)

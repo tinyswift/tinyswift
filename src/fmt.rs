@@ -501,7 +501,7 @@ impl<'a> Printer<'a> {
                 && line.get(j + 1).is_some_and(|&k| self.tok(k) == Some(&Tok::Colon) && !self.items[k].sp);
             return !selector;
         }
-        if a == Tok::Dot {
+        if a == Tok::Dot || a == Tok::Backslash {
             return false;
         }
         if b == Tok::Dot {

@@ -32,7 +32,7 @@
 use super::*;
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
-use crate::sema::{Checked, FuncSig, Nested, bound_before_arguments};
+use crate::sema::{Checked, FuncSig, Nested, bound_before_arguments, escaped_deinit};
 use std::collections::{HashMap, HashSet};
 
 mod array;
@@ -78,6 +78,9 @@ const CLASS_HEADER: u32 = 24;
 /// The reference count objects get while their `deinit` runs, so that
 /// retains and releases of `self` there cannot free them again.
 const DYING: i128 = 1 << 40;
+/// The reference count of an object while its deinitializers run: what they
+/// retain they must release again.
+const ENDING: i128 = 1 << 38;
 
 const NIL_MSG: &str = "Fatal error: Unexpectedly found nil while unwrapping an Optional value";
 
@@ -327,7 +330,10 @@ impl<'a> Ctx<'a> {
             // The box and the concrete type's id.
             Type::Existential(_) => out.extend([Type::Object, Type::Int]),
             // An address in linear memory.
-            Type::Pointer(_) => out.push(Type::Int),
+            Type::Pointer(_) => match t.inout_type() {
+                Some(t) => return self.collect_leaves(t, out, depth + 1),
+                None => out.push(Type::Int),
+            },
             Type::Void => {}
             Type::Tuple(_) => {
                 for (_, e) in t.tuple_elems().unwrap() {
@@ -1255,14 +1261,27 @@ fn arc_functions<'a>(cx: &'a Ctx<'a>) -> Vec<Function> {
             b.clear_weak(p);
         }
         // Deinitializers run from the class up to the root class.
-        let mut at = Some(id);
-        while let Some(c) = at {
-            let deinit =
-                cx.checked.funcs.values().find(|f| f.kind == FuncKind::Deinit && f.owner.is_some_and(|o| o.0 == c));
-            if let Some(d) = deinit {
+        let deinits = cx.checked.deinits(id);
+        if !deinits.is_empty() {
+            let ending = b.int(ENDING);
+            b.emit_void(Op::Store(p, ending, 0));
+            for d in deinits {
                 b.emit_call(&d.symbol, vec![p], &[]);
             }
-            at = cx.info(c).superclass;
+            // The weak ones that they made: nobody can use one after this.
+            if cx.uses_weak() {
+                b.clear_weak(p);
+            }
+            // A reference that is left would be to freed memory.
+            let count = b.emit(Type::Int, Op::Load(p, 0));
+            let same = b.emit(Type::Bool, Op::Binary(BinOp::Eq, count, ending));
+            let (fine, left) = (b.new_block(), b.new_block());
+            b.branch(same, fine, left);
+            b.enter(left);
+            b.terminate(Terminator::Trap(format!("Fatal error: {}", escaped_deinit(&cx.info(id).name))));
+            b.enter(fine);
+            let dying = b.int(DYING);
+            b.emit_void(Op::Store(p, dying, 0));
         }
         // Unowned references are not counted; a weak one holds a box.
         let mut i = 0;
@@ -3152,12 +3171,21 @@ impl<'a> FnBuilder<'a> {
                 eq
             }
             PatternKind::Range { lo, hi, inclusive } => {
-                let l = self.one(lo)?;
-                let h = self.one(hi)?;
-                let a = self.emit(Type::Bool, Op::Binary(BinOp::Ge, vals[0], l));
                 let op = if *inclusive { BinOp::Le } else { BinOp::Lt };
-                let b = self.emit(Type::Bool, Op::Binary(op, vals[0], h));
-                self.emit(Type::Bool, Op::Binary(BinOp::And, a, b))
+                let mut both = None;
+                for (b, op) in [(lo, BinOp::Ge), (hi, op)] {
+                    if b.is_no_bound() {
+                        continue;
+                    }
+                    let v = self.one(b)?;
+                    let test = self.compare(op, t, vals[0], v);
+                    self.release(&[v]);
+                    both = Some(match both {
+                        Some(a) => self.emit(Type::Bool, Op::Binary(BinOp::And, a, test)),
+                        None => test,
+                    });
+                }
+                both.expect("a range with a bound")
             }
             PatternKind::EnumCase { subpatterns, resolved: Some((id, idx)), .. } => {
                 let tag = self.int(*idx as i128);
@@ -3758,7 +3786,11 @@ impl<'a> FnBuilder<'a> {
                 // null when they are `nil`) compare as addresses.
                 let lv = self.expr(l)?;
                 let rv = self.expr(r)?;
-                let (a, b) = (*lv.last().expect("reference"), *rv.last().expect("reference"));
+                let reference = |t: Type, v: &[Value]| -> Result<Value> {
+                    let any = matches!(t.optional_inner().unwrap_or(t), Type::Existential(_));
+                    Ok(v[v.len() - if any { 2 } else { 1 }])
+                };
+                let (a, b) = (reference(l.ty, &lv)?, reference(r.ty, &rv)?);
                 let cmp = if *op == BinOp::Identical { BinOp::Eq } else { BinOp::Ne };
                 let res = self.emit(Type::Bool, Op::Binary(cmp, a, b));
                 self.release(&lv);
@@ -3784,12 +3816,7 @@ impl<'a> FnBuilder<'a> {
             {
                 let lv = self.one(l)?;
                 let rv = self.one(r)?;
-                // Everything follows from `<`: a > b is b < a, a <= b is !(b < a).
-                let (a, b) = if matches!(op, BinOp::Lt | BinOp::Ge) { (lv, rv) } else { (rv, lv) };
-                let mut res = self.emit_call("rt:_tsStrLess", vec![a, b], &[Type::Bool])[0];
-                if matches!(op, BinOp::Le | BinOp::Ge) {
-                    res = self.emit(Type::Bool, Op::Unary(UnaryOp::Not, res));
-                }
+                let res = self.compare(*op, l.ty, lv, rv);
                 self.release(&[lv, rv]);
                 vec![res]
             }
@@ -4446,6 +4473,17 @@ impl<'a> FnBuilder<'a> {
         self.enter(join);
         self.release(&[raw]);
         Ok(ps)
+    }
+
+    /// `l op r` for two numbers or texts of type `t`.
+    fn compare(&mut self, op: BinOp, t: Type, l: Value, r: Value) -> Value {
+        if !matches!(t, Type::String | Type::Character) {
+            return self.emit(Type::Bool, Op::Binary(op, l, r));
+        }
+        // Everything follows from `<`: a > b is b < a, a <= b is !(b < a).
+        let (a, b) = if matches!(op, BinOp::Lt | BinOp::Ge) { (l, r) } else { (r, l) };
+        let less = self.emit_call("rt:_tsStrLess", vec![a, b], &[Type::Bool])[0];
+        if matches!(op, BinOp::Le | BinOp::Ge) { self.emit(Type::Bool, Op::Unary(UnaryOp::Not, less)) } else { less }
     }
 
     /// Traps with a computed message.

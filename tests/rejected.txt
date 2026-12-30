@@ -992,7 +992,7 @@ func g(_ s: Int!) -> String { return s }
 // an observer beside a getter: 2:35 'didSet' cannot be provided together with a getter
 struct S { var x: Int { get { 1 } didSet { } } }
 
-// a constant with an observer: 2:12 'let' declarations cannot be observing properties
+// a constant with an observer: 2:22 'let' declarations cannot be observing properties
 struct S { let x = 1 { didSet {} } }
 
 // an old value of the wrong type: 4:34 cannot convert value of type 'Int' to specified type 'String'
@@ -1829,8 +1829,326 @@ struct S {
 // trailing closure with a wrong label: 3:1 no 'f' accepts the argument labels '(_:c:)'
 func f(a: () -> Void, b: () -> Void) {}
 f {} c: {}
+
+// a class constraint that is not met by the argument: 5:1 global function 'g' requires that 'B' inherit from 'A'
+class A { func f() {} }
+class B {}
+func g<T: A>(_ t: T) { t.f() }
+g(B())
+
+// a generic type with a class constraint: 5:13 'G' requires that 'B' inherit from 'A'
+class A {}
+class B {}
+struct G<T: A> { var t: T }
+func h(_ g: G<B>) {}
+
+// what the class of a constraint lacks: 3:26 value of type 'T' has no member 'nope'
+class A { func f() {} }
+func g<T: A>(_ t: T) { t.nope() }
+
+// the superclass in place of a type parameter: 3:36 cannot convert value of type 'A' to specified type 'T'
+class A { func f() {} }
+func g<T: A>(_ t: T) -> T { return A() }
+
+// a struct as a constraint: 3:12 type 'T' constrained to non-protocol, non-class type 'S'
+struct S {}
+class K<T: S> {}
+
+// a number type as a constraint: 2:28 type 'T' constrained to non-protocol, non-class type 'Int'
+func f<T>(_ t: T) where T: Int {}
+
+// an initializer that subclasses may not have: 3:35 constructing an object of class type 'T' with a metatype value must use a 'required' initializer
+class A { init() {} }
+func mk<T: A>(_ t: T.Type) -> T { T() }
+
+// two classes that are not related: 4:6 no type for 'T' can satisfy both 'T : B' and 'T : A'
+class A {}
+class B {}
+func f<T: A>(_ t: T) where T: B {}
+
+// a requirement of Self at an associated type: 3:37 constraint with subject type of 'Self' is not supported; consider adding requirement to protocol inheritance clause instead
+class A {}
+protocol P { associatedtype T where Self: A }
+
+// coding keys that are a property: 2:8 type 'S' does not conform to protocol 'Encodable'
+struct S: Codable {
+    let CodingKeys = 5
+}
+
+// fallthrough in the last case: 3:10 'fallthrough' without a following 'case' or 'default' block
+switch 1 {
+default: fallthrough }
+
+// fallthrough outside a switch: 2:1 'fallthrough' is only allowed inside a switch
+fallthrough
+
+// fallthrough to a case with variables: 3:11 'fallthrough' from a case which doesn't bind variable 'x'
+switch Optional(1) {
+case nil: fallthrough
+case let x?: print(x) }
+
+// fallthrough to a case with the same variable: ok
+switch (1, 2) {
+case (1, let x): fallthrough
+case (_, let x): print(x) }
+
+// inout argument of a closure without &: 4:3 passing value of type 'Int' to an inout parameter requires explicit '&'
+let f: (inout Int) -> Void = { $0 += 1 }
+var n = 1
+f(n)
+
+// inout type outside a function type: 2:9 'inout' may only be used on parameters
+let x: (inout Int, Int) = (1, 2)
+
+// a constant for an inout parameter of a closure: 4:4 cannot pass immutable value: 'n' is a 'let' constant
+let f: (inout Int) -> Void = { $0 += 1 }
+let n = 1
+f(&n)
+
+// a closure for one with an inout parameter: 3:30 cannot convert value of type '(Int) -> ()' to specified type '(inout Int) -> ()'
+let g: (Int) -> Void = { _ in }
+let f: (inout Int) -> Void = g
+
+// an inout parameter of a closure that has no value left: 4:39 missing reinitialization of inout parameter 't' after consume
+struct T: ~Copyable {}
+func use(_ t: consuming T) {}
+let f: (inout T) -> Void = { t in use(t) }
+
+// a closure that keeps an inout parameter of another: 3:50 capturing the 'inout' parameter 'n' of a closure is not supported yet
+func keep(_ f: @escaping () -> Void) {}
+let f: (inout Int) -> Void = { n in keep { print(n) } }
+
+// mutating method as a value: 4:11 cannot reference 'mutating' method as function value
+struct S { var n = 0; mutating func up() { n += 1 } }
+var s = S()
+let f = s.up
+
+// two initializers for one value: 3:11 ambiguous use of 'init'
+struct P { init(_ x: Int) {}; init(x: String) {} }
+let f = P.init
+
+// a method with a label its value lacks: 3:13 value of type 'P' has no member 'add(by:)'
+struct P { func add(to n: Int) {} }
+let f = P().add(by:)
+
+// a labeled method as a value: ok
+struct P { func add(to n: Int) -> Int { n } }
+let f = P().add(to:)
+print(f(1))
+
+// a method of another type as a value: 3:26 cannot convert value of type '(Int) -> Int' to specified type '(String) -> Int'
+struct P { func add(_ n: Int) -> Int { n } }
+let f: (String) -> Int = P().add
+
+// a constant variable with an observer: 2:11 'let' declarations cannot be observing properties
+let x = 1 { didSet { print(x) } }
+
+// an observer beside a getter of a variable: 2:13 'didSet' cannot be provided together with a getter
+var x = 1 { didSet { print(1) } get { 1 } }
+
+// an observer in a function without a value: 3:9 non-member observing properties require an initializer
+func f() {
+    var x: Int { didSet { print(1) } }
+}
+
+// two initializers that take the same: 2:31 invalid redeclaration of 'init(_:)'
+struct Z { init(_ x: Int) {}; init(_ y: Int) {} }
+
+// no initializer of several that fits: 3:5 no exact matches in call to initializer
+struct Z { init(_ x: Int) {}; init(_ y: String) {} }
+_ = Z(true)
 // a literal made from the type itself: 2:13 type 'K' does not conform to protocol 'ExpressibleByIntegerLiteral'
 final class K: ExpressibleByIntegerLiteral {
     init(integerLiteral value: K) {}
 }
 let k: K = 9
+
+// an escaping inout parameter of a function type: 2:15 inout expression is implicitly escaping
+let f: (inout @escaping () -> Void) -> Void
+
+// a constant property as inout in the initializer: 5:27 cannot pass immutable property: 'x' is a 'let' constant
+func inc(_ x: inout Int) {}
+struct S {
+    let x: Int
+    init() { x = 12; inc(&x) }
+}
+
+// a change of a constant property in the initializer: 4:24 cannot use mutating member on immutable property: 'xs' is a 'let' constant
+struct S {
+    let xs: [Int]
+    init() { xs = [1]; xs.append(2) }
+}
+
+// a property of an any value that cannot be set: 5:3 cannot assign to property: 'a' is a get-only property
+protocol P { var a: Int { get } }
+struct S: P { var a = 1 }
+var p: any P = S()
+p.a = 2
+
+// a weak property of a protocol for any type: 3:16 'weak' may only be applied to class types, not '(any P)?'
+protocol P {}
+class C { weak var p: (any P)? }
+
+// an array of any values for a generic array: 6:1 global function 'f' requires that 'any P' conform to 'P'
+protocol P {}
+struct S: P {}
+func f<T: P>(_ xs: [T]) {}
+let ps: [any P] = [S()]
+f(ps)
+
+// two any values for one type parameter: 6:1 global function 'f' requires that 'any P' conform to 'P'
+protocol P {}
+struct S: P {}
+func f<T: P>(_ a: T, _ b: T) {}
+let p: any P = S()
+f(p, p)
+
+// a change of an any parameter: 4:22 cannot use mutating member on immutable value: 'p' is a 'let' constant
+protocol P { mutating func m() }
+struct S: P { mutating func m() {} }
+func f(_ p: any P) { p.m() }
+
+// the identity of a struct: 4:38 binary operator '===' cannot be applied to operands of type 'any P' and 'S'
+protocol P: AnyObject {}
+struct S {}
+func f(_ p: any P, _ s: S) -> Bool { p === s }
+
+// the wrong index for an any value: 3:31 cannot convert value of type 'String' to specified type 'Int'
+protocol P { subscript(i: Int) -> Int { get } }
+func f(_ p: any P) -> Int { p["a"] }
+
+// a static requirement on an any value: 3:31 value of type 'any P' has no member 'make'
+protocol P { static func make() -> Int }
+func f(_ p: any P) -> Int { p.make() }
+
+// an any value as one of an unrelated protocol: 6:16 cannot convert value of type 'any P' to specified type 'any Q'
+protocol P {}
+protocol Q {}
+struct S: P {}
+let p: any P = S()
+let q: any Q = p
+
+// an any value as a struct: 5:12 cannot convert value of type 'any P' to specified type 'S'
+protocol P {}
+struct S: P {}
+let p: any P = S()
+let s: S = p
+
+// a Self result of an any value as a struct: 5:12 cannot convert value of type 'any P' to specified type 'S'
+protocol P { func f() -> Self }
+struct S: P { func f() -> S { self } }
+let p: any P = S()
+let s: S = p.f()
+
+// a constant any value passed inout: 6:4 cannot pass immutable value: 'p' is a 'let' constant
+protocol P {}
+struct S: P {}
+func f<T: P>(_ x: inout T) {}
+let p: any P = S()
+f(&p)
+
+// equality of any values: 4:20 binary operator '==' cannot be applied to two 'any Hashable' operands
+let x: Int? = 1
+let y: any Hashable = x!
+print(y.hashValue, y == y)
+
+// a constant of a struct type is changed after its first value: 6:5 cannot assign to property: 't' is a 'let' constant
+struct S { var foo: Int }
+func f() {
+    let t: S
+    t = S(foo: 1)
+    t.foo = 2
+}
+
+// a constant of a protocol type is changed after its first value: 7:5 cannot assign to value: 't' is a 'let' constant
+protocol P { var foo: Int { get set } }
+struct S: P { var foo: Int }
+func f() {
+    let t: any P
+    t = S(foo: 1)
+    t.foo = 2
+}
+
+// a value written as any P does not open: 5:1 global function 'f' requires that 'any B' conform to 'B'
+protocol B { var boolValue: Bool { get } }
+extension Bool: B { var boolValue: Bool { return self } }
+func f<T: B>(_ b: T) { print(b.boolValue) }
+f(true as any B)
+
+// a generic enum whose type arguments nothing tells: 3:9 generic parameter 'A' could not be inferred
+enum O<A> { case ok(A), none }
+let x = O.none
+
+// a key path whose root type nothing tells: 2:9 cannot infer key path type from context; consider explicitly specifying a root type
+let k = \.name
+
+// a write through a key path to a constant property: 5:1 cannot assign through subscript: 'k' is a read-only key path
+struct P { let id: Int }
+var p = P(id: 1)
+let k = \P.id
+p[keyPath: k] = 3
+
+// a write through a key path into a constant: 5:1 cannot assign through subscript: 'q' is a 'let' constant
+struct P { var name: String }
+let q = P(name: "b")
+let k = \P.name
+q[keyPath: k] = "x"
+
+// a key path to a member that is not there: 3:12 value of type 'P' has no member 'nope'
+struct P { var name: String }
+let k = \P.nope
+
+// a property wrapper on a constant: 3:12 property wrapper can only be applied to a 'var'
+@propertyWrapper struct W<T> { var wrappedValue: T }
+struct S { @W let x: Int = 1 }
+
+// a wrapped property that is computed: 3:12 property wrapper cannot be applied to a computed property
+@propertyWrapper struct W<T> { var wrappedValue: T }
+struct S { @W var x: Int { 1 } }
+
+// a property wrapper without a wrapped value: 2:25 property wrapper type 'Z' does not contain a non-static property named 'wrappedValue'
+@propertyWrapper struct Z { var value: Int }
+
+// a wrapped property whose wrapper has no projected value: 4:11 value of type 'S' has no member '$x'
+@propertyWrapper struct W<T> { var wrappedValue: T }
+struct S { @W var x: Int = 1 }
+print(S().$x)
+
+// a wrapped property that cannot be set: 5:3 cannot assign to property: 'x' is a get-only property
+@propertyWrapper struct R { let wrappedValue: Int }
+struct S { @R var x: Int = 1 }
+var s = S()
+s.x = 3
+
+// a property wrapper on a global variable: 3:1 property wrappers are not yet supported in top-level code
+@propertyWrapper struct W<T> { var wrappedValue: T }
+@W var x = 1
+
+// a property of another type than its wrapper holds: 3:18 property type 'Int' does not match 'wrappedValue' type 'Int?'
+@propertyWrapper struct W { var wrappedValue: Int? }
+class S { @W var x: Int }
+
+// a wrapper with arguments and no value: 6:15 missing argument for parameter 'wrappedValue' in call
+@propertyWrapper struct W {
+    var wrappedValue: Int
+    init(wrappedValue: Int, _ low: Int) { self.wrappedValue = wrappedValue + low }
+}
+struct S { @W(1) var x: Int }
+
+// a wrapper whose value throws: 2:57 property wrapper's 'wrappedValue' property cannot define an 'async' or 'throws' getter
+@propertyWrapper struct W { var wrappedValue: Int { get throws { 1 } } }
+
+// a variable with a dollar sign: 2:5 cannot declare entity named '$a'
+var $a = 2
+
+// the count of a range of doubles: 2:28 referencing property 'count' on 'Range' requires that 'Double' conform to 'BinaryInteger'
+let r = 0.5..<2.5; print(r.count)
+
+// a tuple assignment starts only the variables it names: 6:11 variable 'c' used before being initialized
+func f() {
+    var a: Int, b: Int
+    var c: Int
+    (a, b) = (1, 2)
+    print(c, a, b)
+}
+f()

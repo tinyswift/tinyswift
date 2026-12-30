@@ -313,6 +313,7 @@ impl<'a> FnBuilder<'a> {
         self.enter(yes);
         self.weak_lock(true);
         self.emit_void(Op::Store(bx, zero, OBJ_HEADER));
+        self.emit_void(Op::Store(p, zero, WBOX_SLOT));
         self.weak_lock(false);
         self.release(&[bx]);
         self.jump(join);
@@ -346,7 +347,7 @@ impl<'a> FnBuilder<'a> {
             self.enter(try_it);
             let one = self.int(1);
             let before = self.emit(Type::Int, Op::AtomicAdd(target, one));
-            let limit = self.int(super::DYING / 2);
+            let limit = self.int(super::ENDING / 2);
             let low = self.emit(Type::Bool, Op::Binary(BinOp::Gt, before, zero));
             let high = self.emit(Type::Bool, Op::Binary(BinOp::Lt, before, limit));
             let ok = self.emit(Type::Bool, Op::Binary(BinOp::And, low, high));
@@ -361,12 +362,12 @@ impl<'a> FnBuilder<'a> {
             self.enter(live);
             self.weak_lock(false);
         } else {
-            // The target may be waiting to be destroyed.
+            // The target may be waiting to be destroyed, or being so.
             let check = self.new_block();
             self.branch(alive, check, none);
             self.enter(check);
             let count = self.emit(Type::Int, Op::Load(target, 0));
-            let limit = self.int(super::DYING / 2);
+            let limit = self.int(super::ENDING / 2);
             let alive = self.emit(Type::Bool, Op::Binary(BinOp::Lt, count, limit));
             self.branch(alive, live, none);
             self.enter(live);

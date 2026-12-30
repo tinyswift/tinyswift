@@ -9,12 +9,19 @@ let builtinsInAny = [
 
 // What becomes an `any P` where, and which casts from one need that.
 struct Erased {
-    // The arrays and dictionaries that become each `any P`.
+    // The types whose values become each `any P`.
     var held: [String: [Ty]] = [:]
     // Which `any P & Q` become which `any P`.
     var widened: [(String, String)] = []
-    // Where an `Any` is cast to a type of array or dictionary.
+    // Where an `Any` is cast to a type.
     var casts: [CollectionCast] = []
+    // What opening.swift made: which `__cN` does what, those functions, and
+    // the requirements `__wN`.
+    var calls: [String: Int] = [:]
+    var functions: [String: Sig] = [:]
+    var opened: [OpenedNeed] = []
+    // Whether a protocol requires a property that can be set.
+    var hasSetter = false
 }
 
 struct CollectionCast {
@@ -57,7 +64,15 @@ func heldCast(_ x: Expr, _ kind: String, _ type: TypeRef, _ e: Expr) -> Expr {
 extension Checker {
     // Notes that a `have` is used as a `want`.
     mutating func noteErased(_ have: Ty, _ want: Ty) {
-        let to = optionalInner(want) ?? want
+        var have = have
+        var to = want
+        if let inner = optionalInner(want) {
+            to = inner
+            if let x = optionalInner(have) {
+                // What an optional holds.
+                have = x
+            }
+        }
         guard case .existential = to else {
             return
         }
@@ -68,7 +83,7 @@ extension Checker {
             }
             return
         }
-        if isCollection(have) {
+        if erasable(have, to) {
             let old = erased.held[display(to)] ?? []
             if !old.contains(where: { same($0, have) }) {
                 erased.held[display(to)] = old + [have]
@@ -83,6 +98,11 @@ extension Checker {
         var related = true
         switch from {
         case .existential:
+            if let x = typeParams["__X"], same(x, to) {
+                // (In what `opened` makes, the type is known.)
+                known = true
+                break
+            }
             switch to {
             case .existential, .optional:
                 break
@@ -90,7 +110,7 @@ extension Checker {
                 if memberOwner(to) != nil {
                     known = true
                     related = erasable(to, from)
-                    if isCollection(to) && display(from) == "Any" {
+                    if display(from) == "Any" {
                         erased.casts.append(CollectionCast(from: display(from), to: to, at: at, end: end))
                     }
                 }
@@ -110,14 +130,28 @@ extension Checker {
                 end: end)
         }
         if !related {
-            throw CheckError(
-                message: "cast from '\(display(from))' to unrelated type '\(display(to))' always fails", at: at, end: end)
+            throw unrelated(from, to, at, end)
         }
     }
 
-    // Reports casts to a type of array where the value could be another
-    // array, whose elements Swift would cast.
-    mutating func checkCollectionCasts() throws {
+    func unrelated(_ from: Ty, _ to: Ty, _ at: Int, _ end: Int) -> CheckError {
+        return CheckError(
+            message: "cast from '\(display(from))' to unrelated type '\(display(to))' always fails", at: at, end: end)
+    }
+
+    func checkRelated(_ from: Ty, _ to: Ty, _ at: Int, _ end: Int) throws {
+        if !erasable(to, from) {
+            throw unrelated(from, to, at, end)
+        }
+    }
+
+    // Adds to what each `any P` holds what the `any P & Q` hold that become
+    // one.
+    mutating func widenHeld() {
+        // What the library throws. (Its functions are not checked here.)
+        for n in structOrder where isLibraryType(n) && conformsTo(n, "Error") {
+            noteErased(.named(n), anyError)
+        }
         var changed = true
         while changed {
             changed = false
@@ -130,9 +164,19 @@ extension Checker {
                 erased.held[to] = all
             }
         }
+    }
+
+    // Reports casts to a type of array where the value could be another
+    // array, whose elements Swift would cast.
+    mutating func checkCollectionCasts() throws {
+        widenHeld()
         for c in erased.casts {
             var others: [String] = []
-            for t in erased.held[c.from] ?? [] where !same(t, c.to) && isArray(t) == isArray(c.to) {
+            for t in erased.held[c.from] ?? [] where !same(t, c.to) {
+                let alike = isCollection(t) && isCollection(c.to) && isArray(t) == isArray(c.to)
+                if !alike && optionalInner(t) == nil {
+                    continue
+                }
                 others.append(display(t))
             }
             if let o = others.sorted().first {
