@@ -537,6 +537,50 @@ struct OperatorReader {
     }
 }
 
+// The library's protocols that built-in types conform to.
+let protocolsInAny = [
+    "Equatable", "Hashable", "Comparable", "CustomStringConvertible", "CustomDebugStringConvertible", "Sendable",
+]
+
+// Whether the name of a protocol at `i` stands for `any` of it, as in
+// `let x: P`, and not for what something conforms to.
+func isTypeName(_ tokens: [Token], _ i: Int) -> Bool {
+    if i == 0 {
+        return false
+    }
+    if isPunctToken(tokens[i - 1], in: ["->", "[", "<"]) || ["inout", "as"].contains(identText(tokens[i - 1])) {
+        return true
+    }
+    if i >= 3 && isPunctToken(tokens[i - 1], in: ["="]) {
+        return identText(tokens[i - 3]) == "typealias"
+    }
+    if i < 3 || !isPunctToken(tokens[i - 1], in: [":"]) {
+        return false
+    }
+    if isPunctToken(tokens[i - 3], in: ["let", "var", "(", "[", "_"]) {
+        return true
+    }
+    if !isPunctToken(tokens[i - 3], in: [","]) {
+        // `with x: P`, a parameter with a label.
+        let before = identText(tokens[i - 3])
+        return !["", "class", "actor", "protocol", "extension", "associatedtype", "some"].contains(before)
+    }
+    // In `(a: A, b: P)`, but not in `<A, B: P>`.
+    var open = 0
+    for t in tokens[..<(i - 3)].reversed() {
+        if isPunctToken(t, in: [")", "]", ">"]) {
+            open += 1
+        } else if isPunctToken(t, in: ["(", "[", "<"]) && open > 0 {
+            open -= 1
+        } else if isPunctToken(t, in: ["(", "["]) {
+            return true
+        } else if isPunctToken(t, in: ["<", "{", "}"]) {
+            return false
+        }
+    }
+    return false
+}
+
 // Where the first `Any` in `tokens` is, or `any P`: what makes a value of any
 // type one.
 func firstAny(_ tokens: [Token]) -> Int {
@@ -545,6 +589,9 @@ func firstAny(_ tokens: [Token]) -> Int {
         switch t.tok {
         case .ident(let n):
             if n == "Any" {
+                return t.at
+            }
+            if protocolsInAny.contains(n) && isTypeName(tokens, k) {
                 return t.at
             }
             if n == "any" && k + 1 < tokens.count, case .ident(let p) = tokens[k + 1].tok, p != "Error" && p != "AnyObject" {

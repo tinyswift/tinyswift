@@ -209,7 +209,10 @@ impl Checker {
             return Ok(());
         }
         self.instantiate_extended(e.ty)?;
-        let id = self.member_owner(e.ty).expect("a type that can be wrapped");
+        let Some(id) = self.member_owner(e.ty) else {
+            let message = format!("cannot convert value of type '{}' to specified type '{want}'", e.ty);
+            return Err(Diagnostic::error(e.span, message));
+        };
         if !self.witnesses.contains_key(&(id, tid)) {
             let mut table = Vec::new();
             for r in self.existential_reqs(want)?.into_iter().filter(|r| !opening::is_opened(r)) {

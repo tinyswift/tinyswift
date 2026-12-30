@@ -625,7 +625,7 @@ extension Parser {
         if isPunct("(") && !token().spaceBefore {
             let end = closingBracket(toks, pos)
             v.args = Array(toks[(pos + 1)..<end])
-            pos = end + 1
+            pos = min(end + 1, toks.count - 1)
         }
         let modifiers = pos
         while !isPunct("var") && !isPunct("let") {

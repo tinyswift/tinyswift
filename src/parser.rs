@@ -115,12 +115,49 @@ fn find_any(tokens: &[Token]) -> Option<Span> {
             Some(Tok::Ident(p)) if !matches!(p.as_str(), "Error" | "AnyObject") => Some(t.span),
             _ => None,
         },
+        Tok::Ident(n) if IN_ANY.contains(&n.as_str()) && is_type(tokens, i) => Some(t.span),
         Tok::Str(parts) => parts.iter().find_map(|p| match p {
             StrPart::Interp(inner) => find_any(inner),
             StrPart::Lit(_) => None,
         }),
         _ => None,
     })
+}
+
+/// The library's protocols that built-in types conform to.
+const IN_ANY: [&str; 6] =
+    ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "CustomDebugStringConvertible", "Sendable"];
+
+/// Whether the name of a protocol at `i` stands for `any` of it, as in
+/// `let x: P`, and not for what something conforms to.
+fn is_type(tokens: &[Token], i: usize) -> bool {
+    let tok = |back: usize| i.checked_sub(back).map(|k| &tokens[k].tok);
+    let word = |t: Option<&Tok>, all: &[&str]| matches!(t, Some(Tok::Ident(n)) if all.contains(&n.as_str()));
+    match tok(1) {
+        Some(Tok::Arrow | Tok::LBracket | Tok::Lt) => true,
+        Some(Tok::Colon) => match tok(3) {
+            Some(Tok::Let | Tok::Var | Tok::LParen | Tok::LBracket | Tok::Underscore) => true,
+            Some(Tok::Comma) => {
+                // In `(a: A, b: P)`, but not in `<A, B: P>`.
+                let mut open = 0;
+                for t in tokens[..i - 3].iter().rev() {
+                    match t.tok {
+                        Tok::RParen | Tok::RBracket | Tok::Gt => open += 1,
+                        Tok::LParen | Tok::LBracket | Tok::Lt if open > 0 => open -= 1,
+                        Tok::LParen | Tok::LBracket => return true,
+                        Tok::Lt | Tok::LBrace | Tok::RBrace => return false,
+                        _ => {}
+                    }
+                }
+                false
+            }
+            // `with x: P`, a parameter with a label.
+            t @ Some(Tok::Ident(_)) => !word(t, &["class", "actor", "protocol", "extension", "associatedtype", "some"]),
+            _ => false,
+        },
+        Some(Tok::Assign) => word(tok(3), &["typealias"]),
+        t => word(t, &["inout", "as"]),
+    }
 }
 
 /// `(a: 1, a: 2)`: the elements of a tuple have names of their own.
@@ -2806,7 +2843,7 @@ impl Parser {
         if *self.peek() == Tok::LParen && !self.tok().space_before {
             let end = wrappers::close(&self.toks, self.pos);
             v.args = Some(self.toks[self.pos + 1..end].to_vec());
-            self.pos = end + 1;
+            self.pos = (end + 1).min(self.toks.len() - 1);
         }
         let modifiers = self.pos;
         while !matches!(self.peek(), Tok::Var | Tok::Let) {
