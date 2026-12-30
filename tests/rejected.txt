@@ -1741,8 +1741,9 @@ var h = Hasher()
 h.combine(1)
 h.combine(Plain())
 
-// `debugDescription` of an integer: 2:9 value of type 'Int' has no member 'debugDescription'
-print(3.debugDescription)
+// `debugDescription` of an integer: 3:9 value of type 'Int' has no member 'debugDescription'
+let n = 3
+print(n.debugDescription)
 
 // text with a value in it as a `StaticString`: 2:23 cannot convert value of type 'String' to specified type 'StaticString'
 let s: StaticString = "a\(1)"
