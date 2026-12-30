@@ -1,0 +1,19 @@
+bool true
+at 1 for k bool false
+["int 1", "string two", "set 1 x", "set k y", "int 41"]
+bool true
+at 1 circle for kat 7 bool false
+["int 1", "string two", "int 3", "circle", "set 1 x", "set k y!", "int 41"]
+bool true
+at 1 circle for kat 7 bool false
+["dot 1", "string two", "int 3", "circle", "set 1 x", "set k y!", "dot 41"]
+2 ["double 1.5", "int 1", "string a", "int 1", "circle"]
+2 ["dot double 2.5", "dot 1", "string a", "int 1", "circle"]
+make int 1 make string a make int 1 circle make string amake int 3 circle make string bmake int 3
+1 one
+6
+1 one derived derived base derived base
+int string 3 three
+int string 3 drei
+int string 3 three
+int string 3 drei

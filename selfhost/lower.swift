@@ -1111,6 +1111,7 @@ final class Lower {
         c.staticCtx = nil
         c.selfMutating = false
         c.inInit = false
+        c.standsForInit = false
         c.direct = ""
         c.ret = nil
         c.throwCtx = [ThrowCtx(kind: "doAll")]
@@ -1128,6 +1129,7 @@ final class Lower {
         enterContext(b.owner, b.types)
         c.current = d.nameAt
         c.function = functionName(d)
+        c.standsForInit = isNamed(d.name, failableName)
         let sig = d.kind == "deinit" ? b.sig : try c.signature(d, b.owner)
         begin(symbol)
         f.needsMain = d.mainActor

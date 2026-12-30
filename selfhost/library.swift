@@ -204,10 +204,6 @@ func isClosure(_ e: Expr) -> Bool {
     return false
 }
 
-func unlabeled(_ e: Expr) -> Arg {
-    return Arg(label: "", value: e)
-}
-
 // `args`, all without labels.
 func withoutLabels(_ args: [Arg]) -> [Arg] {
     var out: [Arg] = []
@@ -366,9 +362,14 @@ extension Checker {
             names.append("lowering")
         }
         if foundation {
-            names += ["foundation", "format", "json", "foundationJSON"]
-        } else if source.codable {
-            names.append("json")
+            names += ["foundation", "format", "foundationData"]
+        }
+        addsCoding = usesCodable(source, own)
+        if addsCoding {
+            names += foundation ? ["json", "foundationJSON"] : ["json"]
+        }
+        if source.collections && own["Collection"] == nil && own["Sequence"] == nil {
+            names.append("collections")
         }
         if source.imports.contains("_Volatile") {
             names.append("volatile")
@@ -398,7 +399,9 @@ extension Checker {
                 }
                 givenProtocols[p.name] = true
             case .extensionDecl(let e):
-                if replaced[e.name] != nil {
+                if replaced[e.name] != nil
+                    || (!e.conforms.isEmpty && e.conforms.allSatisfy { replaced[$0] != nil })
+                {
                     continue
                 }
             default:
@@ -965,6 +968,10 @@ extension Checker {
                 return try libraryCall("Unicode.Scalar", args, labels, expected)
             }
         }
+        if foundation && name == "data" && labels == ["using"] {
+            try utf8Encoding(args[0].value)
+            return try redirect(.name("__tsDataOfString"), [unlabeled(recv)], nil)
+        }
         if foundation && name == "write" && labels == ["toFile", "atomically", "encoding"] {
             try utf8Encoding(args[2].value)
             return try redirect(.name("__tsWriteString"), [unlabeled(recv), unlabeled(args[0].value)], nil)
@@ -1103,9 +1110,6 @@ extension Checker {
                 break
             }
         case .named(let s):
-            if isLibraryType(s), let t = try jsonCall(s, name, args, labels) {
-                return t
-            }
             if name == "withLock" && isInstance(rt, "Mutex") && labels == [""],
             case .closure(let c) = args[0].value.kind
             {
@@ -1590,202 +1594,6 @@ extension Checker {
                 )
             }
         }
-    }
-}
-
-// `Codable` and JSON, as in src/sema/json.rs: which types can be encoded
-// and decoded (the generated code itself is not checked).
-extension Checker {
-    func codableError(_ what: String) -> CheckError {
-        return CheckError(message: "\(what) is not supported in Codable types yet")
-    }
-
-    // Whether JSON can hold a property written with type `t`.
-    func checkShape(_ t: TypeRef) throws {
-        switch t.kind {
-        case .name(let n):
-            if ["Int", "Double", "Bool", "String"].contains(n) {
-                return
-            }
-            if n.first?.isUppercase != true || numericNamed(n) {
-                throw codableError("'\(n)'").within(t.at, end: t.end)
-            }
-        case .optional(let inner):
-            try checkShape(inner)
-            if case .optional = inner.kind {
-                throw codableError("a nested optional").within(t.at, end: t.end)
-            }
-        case .array(let e):
-            try checkShape(e)
-        case .dict(let k, let v):
-            guard case .name("String") = k.kind else {
-                throw codableError("a dictionary key other than 'String'").within(k.at, end: k.end)
-            }
-            try checkShape(v)
-        default:
-            throw codableError("this type").within(t.at, end: t.end)
-        }
-    }
-
-    // Whether `n` names a number type other than `Int` and `Double`.
-    func numericNamed(_ n: String) -> Bool {
-        return [
-            "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Float",
-        ].contains(n)
-    }
-
-    // Decoding a collection has no `null` elements.
-    func checkDecoded(_ t: TypeRef, _ inside: Bool) throws {
-        switch t.kind {
-        case .optional(let inner):
-            if inside {
-                throw codableError("an optional inside a collection")
-            }
-            try checkDecoded(inner, true)
-        case .array(let e), .dict(_, let e):
-            try checkDecoded(e, true)
-        default:
-            break
-        }
-    }
-
-    // The rules for a type that conforms to `Encodable` or `Decodable`.
-    func checkCodable(_ item: Item, _ encodable: Bool, _ decodable: Bool, _ methods: [FuncDecl]) throws {
-        if !encodable && !decodable {
-            return
-        }
-        switch item {
-        case .typeDecl(let d):
-            if d.kind != "struct" {
-                throw CheckError(message: "Codable classes are not supported yet", at: d.nameAt)
-            }
-            if !d.generics.isEmpty {
-                throw CheckError(message: "generic Codable types are not supported yet", at: d.nameAt)
-            }
-            if d.body.fields.contains(where: { $0.wrapped }) {
-                throw CheckError(message: "Codable types with property wrappers are not supported yet", at: d.nameAt)
-            }
-            for f in d.body.fields {
-                if f.name == "CodingKeys" {
-                    throw CheckError(
-                        message: "type '\(d.name)' does not conform to protocol '\(encodable ? "Encodable" : "Decodable")'",
-                        at: d.nameAt)
-                        .noted("'CodingKeys' is not an enum")
-                }
-                guard let t = codedType(f) else {
-                    throw CheckError(message: "add a type annotation to '\(f.name)' to encode it", at: f.at, end: f.end)
-                }
-                try checkShape(t)
-            }
-            if !decodable {
-                return
-            }
-            for m in methods where m.kind == "init" {
-                throw CheckError(
-                    message: "Decodable structs with their own initializers are not supported yet", at: d.nameAt)
-            }
-            // `let x: T = value` is encoded, never decoded.
-            for f in d.body.fields where f.mutable || f.defaultValue == nil {
-                do {
-                    try checkDecoded(codedType(f)!, false)
-                } catch let error as CheckError {
-                    throw error.within(codedType(f)!.at, end: codedType(f)!.end)
-                }
-            }
-        case .enumDecl(let d):
-            guard let r = d.rawType, case .name(let n) = r.kind, n == "String" || n == "Int" else {
-                throw CheckError(message: "Codable enums need 'String' or 'Int' raw values yet", at: d.nameAt)
-            }
-        default:
-            break
-        }
-    }
-
-    // The named types in `t` must conform to `proto` themselves.
-    mutating func checkCodedType(_ t: TypeRef, _ proto: String) throws {
-        switch t.kind {
-        case .optional(let inner), .array(let inner), .dict(_, let inner):
-            try checkCodedType(inner, proto)
-        case .name(let n):
-            if ["Int", "Double", "Bool", "String"].contains(n) {
-                return
-            }
-            try requireCoded(try resolve(t), proto)
-        default:
-            break
-        }
-    }
-
-    func requireCoded(_ t: Ty, _ proto: String) throws {
-        if case .named(let s) = t, (conformances[s] ?? []).contains(proto) {
-            return
-        }
-        throw CheckError(message: "type '\(display(t))' does not conform to protocol '\(proto)'", at: namePlace)
-    }
-
-    mutating func checkCoded(_ name: String, _ proto: String) throws {
-        if isLibraryType(name) {
-            return
-        }
-        let saved = resolveSelf
-        resolveSelf = name
-        defer { resolveSelf = saved }
-        for f in typeMembers[name]?.fields ?? []
-        where proto == "Encodable" || f.mutable || f.defaultValue == nil {
-            if let t = codedType(f) {
-                try checkCodedType(t, proto)
-            }
-        }
-    }
-
-    // `encoder.encode(x)` and `decoder.decode(T.self, from: data)`.
-    mutating func jsonCall(_ coder: String, _ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty? {
-        if coder == "JSONEncoder" && name == "encode" && labels == [""] {
-            let t = try expr(args[0].value, nil)
-            try checkJSON(t, "Encodable", false, args[0].value)
-            try tryMarked(anyError)
-            return .named("Data")
-        }
-        if coder == "JSONDecoder" && name == "decode" && labels == ["", "from"] {
-            guard case .member(let base, "self") = args[0].value.kind, let r = typeRefOf(base) else {
-                throw CheckError(message: "expected a type, as in 'T.self'", at: args[0].value.at, end: args[0].value.end)
-            }
-            let t = try resolveValue(r)
-            try checkJSON(t, "Decodable", false, args[0].value)
-            let data = try expr(args[1].value, .named("Data"))
-            try convert(data, .named("Data"), args[1].value)
-            try tryMarked(anyError)
-            return t
-        }
-        return nil
-    }
-
-    func checkJSON(_ t: Ty, _ proto: String, _ inside: Bool, _ value: Expr) throws {
-        switch t {
-        case .int, .double, .bool, .string:
-            return
-        case .named(let s):
-            let ps = conformances[s] ?? []
-            if !structs[s]!.isClass && (ps.contains("Encodable") || ps.contains("Decodable")) {
-                try requireCoded(t, proto)
-                return
-            }
-        case .optional(let inner):
-            try checkJSON(inner, proto, true, value)
-            if proto == "Decodable" {
-                throw codableError("an optional inside a collection").within(expr: value)
-            }
-            return
-        case .array(let e):
-            try checkJSON(e, proto, true, value)
-            return
-        case .dict(.string, let v):
-            try checkJSON(v, proto, true, value)
-            return
-        default:
-            break
-        }
-        throw CheckError(message: "type '\(display(t))' does not conform to protocol 'Codable'", at: value.at, end: value.end)
     }
 }
 

@@ -273,6 +273,18 @@ extension Checker {
     // `super.x = value` or `super.x += value` as a call of the setter, if `x`
     // has one.
     func setSuper(_ target: Expr, _ op: String, _ value: Expr) throws -> Expr? {
+        var new = value
+        if op != "=" {
+            new = Expr.binary(String(op.dropLast()), target, value).placed(target.at, target.at, end: value.end)
+        }
+        if let (callee, args) = try superSubscript(target, superSetter) {
+            let name = try superSubscriptName(target)
+            let p = try superclassOfSelf()
+            if !structs[p]!.setters.contains(where: { $0.name == name }) {
+                throw CheckError(message: "cannot assign through subscript: subscript is get-only")
+            }
+            return Expr.call(callee, args + [unlabeled(new)]).placed(target.at, target.at, end: value.end)
+        }
         guard case .member(let base, let field) = target.kind, case .name("super") = base.kind, !isVariable("super"),
             selfType != nil
         else {
@@ -285,11 +297,26 @@ extension Checker {
         if !structs[p]!.setters.contains(where: { $0.name == field }) {
             throw CheckError(message: "cannot assign to property: '\(field)' is a get-only property", at: target.nameAt)
         }
-        var new = value
-        if op != "=" {
-            new = Expr.binary(String(op.dropLast()), target, value).placed(target.at, target.at, end: value.end)
-        }
         return Expr.call(.method(base, superSetter + field), [unlabeled(new)]).placed(target.at, target.nameAt, end: value.end)
+    }
+
+    // What the superclass calls the subscript that `e`, `super[k]`, is.
+    func superSubscriptName(_ e: Expr) throws -> String {
+        guard case .subscriptExpr(let base, let index) = e.kind else {
+            return "subscript"
+        }
+        return memberName(try superclassOfSelf(), false, "subscript", subscriptArgs(index).map { $0.label }, base.at)
+    }
+
+    // `super[k]` as a call of the superclass's getter or, with `word`
+    // `superSetter`, the start of one of its setter.
+    func superSubscript(_ e: Expr, _ word: String) throws -> (Callee, [Arg])? {
+        guard case .subscriptExpr(let base, let index) = e.kind, case .name("super") = base.kind, !isVariable("super"),
+            selfType != nil
+        else {
+            return nil
+        }
+        return (.method(base, word + (try superSubscriptName(e))), subscriptArgs(index))
     }
 
     // How `t` is written, with full names.

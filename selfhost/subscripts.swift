@@ -5,6 +5,49 @@
 // `S.subscript(1)`, and `x[k] = v` is `x.$set_subscript(k, newValue: v)`.
 
 extension Checker {
+    // What `base[i...]` calls on a `Collection` of type `t`, which only has
+    // a subscript for `i..<j` (see src/sema/collections.swift).
+    func collectionSlice(_ t: Ty, _ base: Expr, _ bounds: [Arg]) -> (String, [Arg])? {
+        if givenProtocols["Collection"] == nil || !conforms(t, "Collection") {
+            return nil
+        }
+        var name = "__tsPart"
+        if let last = bounds.last {
+            if last.label == "from" {
+                name = "__tsPartFrom"
+            } else if last.label == "through" {
+                name = bounds.count == 2 ? "__tsPartThrough" : "__tsPartUpThrough"
+            } else if bounds.count == 2 {
+                return nil
+            } else {
+                name = "__tsPartUpTo"
+            }
+        }
+        return (name, [unlabeled(base)] + withoutLabels(bounds))
+    }
+
+    // The type of `base[i..<j]`, where `base` has the type `t` of the program
+    // or the library: its subscript takes a range.
+    mutating func typeSlice(_ t: Ty, _ base: Expr, _ index: Expr, _ bounds: [Arg]) throws -> Ty {
+        guard case .named = t, let last = bounds.last else {
+            throw CheckError(message: "value of type '\(display(t))' has no subscripts")
+        }
+        var name = "PartialRangeFrom"
+        if bounds.count == 2 {
+            name = last.label == "through" ? "__tsClosedRange" : "__tsRange"
+        } else if last.label != "from" {
+            name = last.label == "through" ? "PartialRangeThrough" : "PartialRangeUpTo"
+        }
+        let range = Expr.call(.name(name), withoutLabels(bounds)).placed(like: index)
+        let whole = Expr.subscriptExpr(base, range).placed(access.at, end: access.place.end)
+        // It is not the call around it.
+        callDepth += 1
+        defer { callDepth -= 1 }
+        let found = try expr(whole, nil)
+        rewrite = Rewrite(depth: exprDepth, expr: whole, expected: nil)
+        return found
+    }
+
     // Whether the type `owner` has a subscript that is a function.
     func hasFunctionSubscript(_ owner: String, _ name: String, _ isStatic: Bool) -> Bool {
         let info = structs[owner]!

@@ -294,10 +294,15 @@ impl Checker {
 
     /// The rules for where an operator function may be, and what it takes.
     pub(super) fn operator_decl(&mut self, f: &FuncDecl, sig: &FuncSig, owner: Option<StructId>) -> Result<()> {
-        if !operators::is_operator(&f.name) || stdlib::is_library(f.name_span) {
+        // (The library's generic ones are those of `RangeReplaceableCollection`.)
+        let library = stdlib::is_library(f.name_span);
+        if !operators::is_operator(&f.name) || library && f.generics.is_empty() {
             return Ok(());
         }
         self.operator_names.insert(f.name.clone());
+        if library {
+            return Ok(());
+        }
         let name = shown(&f.name);
         let error = |m: String| Err(Diagnostic::error(f.name_span, m));
         let unary = name != f.name;

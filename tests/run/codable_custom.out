@@ -1,0 +1,66 @@
+{
+  "byID" : {
+    "5" : "five"
+  },
+  "id" : 1,
+  "meta" : {
+    "a" : null,
+    "b" : 2
+  },
+  "points" : [
+    {
+      "x" : 0,
+      "y" : 0
+    },
+    {
+      "x" : 1.25,
+      "y" : -2
+    }
+  ],
+  "set" : [
+    3
+  ],
+  "tag" : "big"
+}
+1 true true 2 [3] [5: "five"]
+{
+  "age" : 3,
+  "extra" : [
+    1,
+    2,
+    3
+  ],
+  "name" : {
+    "first" : "A",
+    "last" : "B"
+  }
+}
+Custom(first: "x", last: "y", age: 21)
+Rex Lab {
+  "animal_name" : "Rex",
+  "breed" : "Lab"
+}
+[
+  1,
+  2
+] Wrapper(value: 4)
+[(key: "q", value: 1), (key: "r", value: 2)]
+{"k":{"first_name":"a","my_url_value":2}}
+Sn(firstName: "z", myURLValue: 1)
+missing points []
+mismatch Int ["id"] Expected to decode Int but found a string instead.
+mismatch Double ["Index 0", "points", "Index 0", "y"] Expected to decode Double but found bool instead.
+null Int Cannot get value of type Int -- found null value instead
+corrupted The given data was not valid JSON.
+corrupted Cannot initialize Tag from invalid String value huge
+mismatch Dictionary<String, Any> [] Expected to decode Dictionary<String, Any> but found an array instead.
+"top" 5 [] [
+  1,
+  2.5,
+  1e+100
+]
+nan Unable to encode Double.nan directly in JSON.
+{
+  "x" : 0,
+  "y" : 0
+}

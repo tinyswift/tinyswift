@@ -39,15 +39,40 @@ func conformsAlready(_ n: String, _ p: String) -> Bool {
         return true
     case "CustomStringConvertible":
         return n != "Optional"
-    case "Codable", "Encodable", "Decodable":
-        return n != "Character"
     case "Comparable":
         return n != "Bool" && genericParameters(n).isEmpty
     case "Sequence":
         return n == "String" || n == "Array" || n == "Dictionary"
+    case "Collection", "BidirectionalCollection", "RangeReplaceableCollection":
+        return n == "String" || n == "Array"
+    case "RandomAccessCollection", "MutableCollection":
+        return n == "Array"
     default:
         return false
     }
+}
+
+extension Checker {
+    // Whether the built-in type called `n` conforms to the library's `p`.
+    func hasConformance(_ n: String, _ p: String) -> Bool {
+        return conformsAlready(n, p) && (!collectionProtocols.contains(p) || givenProtocols[p] != nil)
+    }
+
+    // Whether extensions of the protocol `p` give members to built-in types.
+    func givesMembers(_ p: String) -> Bool {
+        return extendedProtocols.contains(p) || (collectionProtocols.contains(p) && givenProtocols[p] != nil)
+    }
+}
+
+// When the built-in type called `n`, which can conform to `p`, does.
+func ownCondition(_ n: String, _ p: String) -> [TypeRequirement] {
+    if p == "Sequence" || p == "CustomStringConvertible" || collectionProtocols.contains(p) {
+        return []
+    }
+    guard let about = n == "Dictionary" ? "Value" : genericParameters(n).first else {
+        return []
+    }
+    return [TypeRequirement(name: about, protocols: [p])]
 }
 
 // The generic parameters of the built-in type called `n`, if it is generic
@@ -377,6 +402,33 @@ extension Checker {
         }
     }
 
+    // Whether the sequence `n` gets the method `name` from an array.
+    func isSequenceMethod(_ n: String, _ name: String) -> Bool {
+        return sequenceMethods.contains(name) && sequenceIterator(n) != nil
+            && !structs[n]!.methods.contains(where: { $0.name == name })
+    }
+
+    // Whether `n` stands for a built-in type to which the library gives a
+    // method `name`.
+    func isLibraryMethod(_ n: String, _ name: String) -> Bool {
+        guard let t = builtinSelf(n) else {
+            return false
+        }
+        return libraryPrefixes(t).contains { memberFuncs["__\($0)_\(name)"] != nil }
+    }
+
+    // A property of `self` by its name alone that is no declared one:
+    // `indices` is `self.indices`.
+    func withOwnMember(_ e: Expr) -> Expr {
+        guard case .name(let n) = e.kind, let s = selfType, structs[s] != nil, lookupNear(n) == nil else {
+            return e
+        }
+        if n == "hashValue" ? !isHashable(selfTypeOf(s)) : builtinSelf(s) == nil || !isLibraryMethod(s, "get_" + n) {
+            return e
+        }
+        return Expr.member(Expr.selfRef.placed(e.at, end: e.end), n).placed(e.at, end: e.end)
+    }
+
     // Whether the built-in type called `n` has a method `name` by itself.
     func isBuiltinMethod(_ n: String, _ name: String) -> Bool {
         switch declaredName(n) {
@@ -465,6 +517,12 @@ extension Checker {
         return extended && access.isUser(access.at)
     }
 
+    // Whether a call with these labels can mean one of those. In the library,
+    // only `T(from: decoder)` and `x.encode(to: encoder)` can.
+    func callsExtensions(_ labels: [String]) -> Bool {
+        return extended && (access.isUser(access.at) || labels == ["from"] || labels == ["to"])
+    }
+
     // The getter of the property `field` that an extension adds to `t`.
     mutating func extensionGetter(_ t: Ty, _ field: String) throws -> Sig? {
         if !usesExtensions {
@@ -516,7 +574,7 @@ extension Checker {
     mutating func extensionCall(
         _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?
     ) throws -> Ty? {
-        if !usesExtensions {
+        if !callsExtensions(labels) {
             return nil
         }
         if !extendedTypes.contains(where: { declares($0, name) }) {
@@ -606,7 +664,7 @@ extension Checker {
     // Whether `n(...)`, for the extended built-in type `n`, means an
     // extension's initializer.
     mutating func isExtensionInit(_ n: String, _ args: [Arg], _ labels: [String]) throws -> Bool {
-        if !usesExtensions {
+        if !callsExtensions(labels) {
             return false
         }
         let inits = structs[n]!.inits

@@ -325,6 +325,7 @@ func __c{n}({own}) {effects}{result}{{
         any: Type,
         name: &str,
         labels: Option<&[Option<String>]>,
+        call: (&[Arg], Option<Type>),
         span: Span,
     ) -> Result<Option<FuncSig>> {
         let objects = self.holds_objects(any);
@@ -367,21 +368,39 @@ func __c{n}({own}) {effects}{result}{{
         };
         let subscript = name == "subscript";
         let kind = if subscript { FuncKind::Getter } else { FuncKind::Normal };
-        let all = self.protocol_members(any, name);
-        let f = all.into_iter().find(|f| f.kind == kind && f.requires.is_empty() && param_labels(f) == labels);
-        let Some(f) = f else { return Ok(None) };
+        let mut all = self.protocol_members(any, name);
+        all.retain(|f| f.kind == kind && f.requires.is_empty() && param_labels(f) == labels);
+        let f = match all.len() {
+            0 => return Ok(None),
+            1 => all.remove(0),
+            _ => self.meant_member(all, any, name, call, span)?,
+        };
+        // A generic one is another function for each types it is called with.
+        let mut instance = None;
         if !f.generics.is_empty() {
-            let message = format!("calling generic member '{name}' of an 'any' value is not supported yet");
-            return Err(Diagnostic::error(span, message));
+            let own = |t: &TypeRef| self.of_self(t, any);
+            if f.params.iter().any(|p| own(&p.ty)) || f.ret.as_ref().is_some_and(own) {
+                return Err(self.unusable(any, name, span));
+            }
+            let mut alone = f.clone();
+            alone.mutating = false;
+            alone.body = standins::trap(f.span);
+            let symbol = self.instantiate_in(&alone, None, &HashMap::new(), call.0, call.1, span)?;
+            instance = Some(self.all_sigs[&symbol].clone());
         }
         let mut params = vec![(any, f.mutating && !objects)];
-        for p in &f.params {
+        for (i, p) in f.params.iter().enumerate() {
             if self.of_self(&p.ty, any) || p.variadic {
                 return Err(self.unusable(any, name, span));
             }
-            params.push((self.resolve_value_type(&p.ty)?, p.inout));
+            let t = match &instance {
+                Some(s) => s.params[i],
+                None => self.resolve_value_type(&p.ty)?,
+            };
+            params.push((t, p.inout));
         }
         let ret = match &f.ret {
+            Some(_) if let Some(s) = &instance => s.ret,
             Some(t) => self.covariant(t, any).ok_or_else(|| self.unusable(any, name, span))?,
             None => Type::Void,
         };
@@ -394,10 +413,68 @@ func __c{n}({own}) {effects}{result}{{
         let inouts: Vec<bool> = f.params.iter().map(|p| p.inout).collect();
         let args = arguments_text(labels, &inouts, 1);
         let body = if subscript { format!("__c[{args}]") } else { format!("__c.__callee({args})") };
-        let key = format!("{name}({}){}", labels_str(labels), if params[0].1 { " mutating" } else { "" });
+        let types: Vec<String> = params[1..].iter().map(|p| p.0.to_string()).collect();
+        let changing = if params[0].1 { " mutating" } else { "" };
+        let key = format!("{name}({}){changing}({}) -> {ret}", labels_str(labels), types.join(", "));
         let doing =
             Doing { params, me: 0, ret, throws, is_async: f.is_async, body, callee: name.to_string(), owner: None };
         self.opened(key, doing, span).map(Some)
+    }
+
+    /// Which of the members `all` of an `any P`, which have the same labels,
+    /// a call means.
+    fn meant_member(
+        &mut self,
+        all: Vec<FuncDecl>,
+        any: Type,
+        name: &str,
+        (args, expected): (&[Arg], Option<Type>),
+        span: Span,
+    ) -> Result<FuncDecl> {
+        let mut sigs: Vec<FuncSig> = Vec::new();
+        for (i, f) in all.iter().enumerate().filter(|(_, f)| f.generics.is_empty()) {
+            if f.params.iter().any(|p| self.of_self(&p.ty, any)) || f.ret.as_ref().is_some_and(|r| self.of_self(r, any))
+            {
+                continue;
+            }
+            let mut sig = self.signature(f, None)?;
+            sig.symbol = format!("{i:04}");
+            // (An extension may give what is required.)
+            if !sigs.iter().any(|s| s.params == sig.params && s.ret == sig.ret) {
+                sigs.push(sig);
+            }
+        }
+        let picked = match sigs.len() {
+            0 => None,
+            1 => Some(self.check_args(&mut args.to_vec(), &sigs[0]).map(|_| sigs.remove(0))),
+            _ => Some(self.pick_overload(name, args, sigs, expected, span)),
+        };
+        if let Some(Ok(s)) = &picked {
+            let i: usize = s.symbol.parse().unwrap();
+            return Ok(all[i].clone());
+        }
+        for f in all.iter().filter(|f| !f.generics.is_empty()) {
+            let mut alone = f.clone();
+            alone.mutating = false;
+            alone.body = standins::trap(f.span);
+            let made = self.instantiate_in(&alone, None, &HashMap::new(), args, expected, span);
+            let Ok(symbol) = made else { continue };
+            let sig = self.all_sigs[&symbol].clone();
+            if self.check_args(&mut args.to_vec(), &sig).is_ok() {
+                return Ok(f.clone());
+            }
+        }
+        match picked {
+            Some(Err(d)) => Err(d),
+            _ => Ok(all[0].clone()),
+        }
+    }
+
+    /// Whether an `any P` has a method `name` beyond those in its table.
+    pub(super) fn has_opened(&self, any: Type, name: &str, labels: &[Option<String>]) -> bool {
+        self.protocol_members(any, name)
+            .iter()
+            .any(|f| f.kind == FuncKind::Normal && param_labels(f) == labels && (f.mutating || !f.generics.is_empty()))
     }
 
     /// Whether the property `name` of `any` can be set.
@@ -474,7 +551,7 @@ func __c{n}({own}) {effects}{result}{{
             _ => vec![Arg { label: None, value: *index }],
         };
         let labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
-        let Some(sig) = self.opened_member(any, "subscript", Some(&labels), span)? else {
+        let Some(sig) = self.opened_member(any, "subscript", Some(&labels), (&args, None), span)? else {
             return Err(Diagnostic::error(span, format!("value of type '{any}' has no subscripts")));
         };
         *e = self.opened_with(&sig, *base, "subscript", &labels, args, span)?;

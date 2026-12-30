@@ -122,10 +122,39 @@ func sameMember(_ a: FuncDecl, _ b: FuncDecl) -> Bool {
     if a.kind != b.kind || a.name != b.name || paramLabels(a) != paramLabels(b) {
         return false
     }
+    if !a.generics.isEmpty || !b.generics.isEmpty {
+        return genericShape(a) == genericShape(b)
+    }
     for k in 0..<a.params.count where writtenText(a.params[k].type) != writtenText(b.params[k].type) {
         return false
     }
     return true
+}
+
+func sameResult(_ a: FuncDecl, _ b: FuncDecl) -> Bool {
+    if let x = a.ret, let y = b.ret {
+        return writtenText(x) == writtenText(y)
+    }
+    return a.ret == nil && b.ret == nil
+}
+
+// Whether two members of a name can be the same. (`c[i]` is another
+// subscript than `c[i..<j]`.)
+func alike(_ a: FuncDecl, _ b: FuncDecl) -> Bool {
+    if !isNamed(a.name, "subscript") || a.params.count != b.params.count {
+        return true
+    }
+    for k in 0..<a.params.count where isRangeType(a.params[k].type) != isRangeType(b.params[k].type) {
+        return false
+    }
+    return true
+}
+
+func isRangeType(_ t: TypeRef) -> Bool {
+    if case .generic(let n, _) = t.kind {
+        return n == "Range"
+    }
+    return false
 }
 
 // `sum(of:)`, or a property's name.
@@ -366,7 +395,8 @@ extension Checker {
                 if isMember(r.subject) {
                     return t
                 }
-                if case .name(let n) = t.kind, isMember(n) {
+                // (`SubSequence.SubSequence == SubSequence` says nothing.)
+                if case .name(let n) = t.kind, isMember(n), !r.subject.split(separator: ".").contains(member) {
                     return TypeRef.name(r.subject).placed(r.at, end: noPlace)
                 }
             }
@@ -398,11 +428,18 @@ extension Checker {
     // Whether the type `name` has the generic method `want` that a protocol
     // requires: the same, whatever its parameters are called.
     mutating func hasGeneric(_ name: String, _ want: FuncDecl) throws -> Bool {
-        let all = genericMethods[name] ?? []
-        guard
-        let have = all.first(where: {
-            $0.decl.name == want.name && $0.decl.kind == want.kind && paramLabels($0.decl) == paramLabels(want)
-        }), have.decl.generics.count == want.generics.count, want.isMutating || !have.decl.isMutating
+        for g in genericMethods[name] ?? []
+        where g.decl.name == want.name && g.decl.kind == want.kind && paramLabels(g.decl) == paramLabels(want) {
+            if try isGeneric(name, g, want) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // `hasGeneric` for the generic method `have`.
+    mutating func isGeneric(_ name: String, _ have: GenericMethod, _ want: FuncDecl) throws -> Bool {
+        guard have.decl.generics.count == want.generics.count, want.isMutating || !have.decl.isMutating
         else {
             return false
         }
@@ -431,10 +468,12 @@ extension Checker {
     // Checks that types which conform to a protocol under a condition also
     // say when they conform to those it inherits from.
     func checkConditions(_ name: String, _ conforms: [String], _ places: [Int], _ generics: [GenericParam]) throws {
+        // (One without a condition says so for what it inherits from.)
+        let always = protocolClosure(conforms.filter { constraints.conditions["\(name): \($0)"] == nil })
         for k in 0..<conforms.count where constraints.conditions["\(name): \(conforms[k])"] != nil {
             let p = conforms[k]
-            for q in protocolClosure([p]) where q != "Sendable" && !conforms.contains(q) {
-                if extendedTypes.contains(name) && conformsAlready(name, q) {
+            for q in protocolClosure([p]) where q != "Sendable" && !conforms.contains(q) && !always.contains(q) {
+                if extendedTypes.contains(name) && hasConformance(name, q) {
                     continue
                 }
                 let shown = generics.map { $0.name }.joined(separator: ", ")
@@ -467,7 +506,11 @@ extension Checker {
         if r.name == "Self" {
             t = selfTypeOf(n)
         } else if r.name.hasPrefix("Self.") {
-            t = try assocBinding(n, String(r.name.dropFirst(5)))
+            let member = String(r.name.dropFirst(5))
+            t = try assocBinding(n, member)
+            if t == nil {
+                t = try? memberType(selfTypeOf(n), member)
+            }
         } else {
             t = param(r.name)
         }
@@ -606,13 +649,19 @@ extension Checker {
                 constraints.unmet.append(
                     Unmet(
                         type: display(selfTypeOf(n)), kind: m.kind, name: m.name, labels: paramLabels(m),
-                        message: reason.0, owner: (m.nameAt == noPlace ? nil : constraints.defaultOf[m.nameAt]) ?? owner, note: reason.1))
+                        message: reason.0, owner: m.nameAt == noPlace || m.given.isEmpty ? owner : m.given, note: reason.1))
                 continue
             }
+            // (One that the library gives a collection can write the types in
+            // another way.)
+            let given = m.nameAt == noPlace && !m.given.isEmpty
             var i = 0
-            while i < kept.count
-                && !(sameMember(kept[i], m) && !(kept[i].requires.isEmpty && m.requires.isEmpty))
-            {
+            while i < kept.count {
+                let k = kept[i]
+                let looser = given && k.kind == m.kind && k.name == m.name && paramLabels(k) == paramLabels(m) && alike(k, m)
+                if (looser || sameMember(k, m)) && !(k.requires.isEmpty && m.requires.isEmpty) {
+                    break
+                }
                 i += 1
             }
             if i == kept.count {
@@ -627,8 +676,8 @@ extension Checker {
     // Whether `b` is to be used rather than `a`, which looks the same and
     // was declared before. (`generic`: in an instance of a generic type.)
     func prefersLater(_ a: FuncDecl, _ b: FuncDecl, _ generic: Bool) throws -> Bool {
-        let p = constraints.defaultOf[a.nameAt]
-        let q = constraints.defaultOf[b.nameAt]
+        let p: String? = a.given.isEmpty ? nil : a.given
+        let q: String? = b.given.isEmpty ? nil : b.given
         let x = requirementTexts(a.requires)
         let y = requirementTexts(b.requires)
         let less = x.allSatisfy { y.contains($0) }
@@ -656,7 +705,7 @@ extension Checker {
         }
         // A generic type conforms once for all type arguments, so there only
         // a member that is always available can be chosen.
-        if known && (!generic || (later ? more : less)) {
+        if known && (!generic || b.nameAt == noPlace || (later ? more : less)) {
             return later
         }
         throw CheckError(
@@ -711,7 +760,7 @@ extension Checker {
     // `Array(...)`, likewise, with the type arguments from context or from
     // the arguments.
     mutating func inferredExtensionInit(_ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?) throws -> Ty? {
-        guard let d = extendedGenerics[name], usesExtensions else {
+        guard let d = extendedGenerics[name], callsExtensions(labels) else {
             return nil
         }
         var fits = false

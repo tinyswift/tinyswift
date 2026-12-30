@@ -48,10 +48,20 @@ extension Checker {
     mutating func genericMethodCall(
         _ owner: String, _ name: String, _ isStatic: Bool, _ args: [Arg], _ labels: [String], _ expected: Ty?
     ) throws -> Sig? {
-        guard let found = genericMember(owner, name, isStatic, labels) else {
-            return nil
+        let all = genericOnes(owner, name, isStatic, labels)
+        return all.isEmpty ? nil : try genericCall(all, args, expected)
+    }
+
+    // The generic methods `name(labels)`: of the type that declares the
+    // first.
+    func genericOnes(_ owner: String, _ name: String, _ isStatic: Bool, _ labels: [String]) -> [GenericCandidate] {
+        var all: [GenericCandidate] = []
+        for (n, g) in genericMembers(owner, name, isStatic) where paramLabels(g.decl) == labels {
+            if all.isEmpty || all[0].owner! == n {
+                all.append(GenericCandidate(decl: g.decl, owner: n, outer: g.outer))
+            }
         }
-        return try instantiate(found.1.decl, args, expected, found.0, found.1.outer)
+        return all
     }
 
     // Whether a call with these arguments is one of a generic method, since
@@ -59,15 +69,17 @@ extension Checker {
     mutating func takesGeneric(
         _ methods: [Sig], _ name: String, _ isStatic: Bool, _ owner: String, _ args: [Arg], _ labels: [String]
     ) -> Bool {
-        if genericMember(owner, name, isStatic, labels) == nil {
+        let all = genericOnes(owner, name, isStatic, labels)
+        if all.isEmpty {
             return false
         }
         guard let first = methods.first(where: { ($0.name == name || name == "init") && $0.labels == labels }) else {
             return true
         }
         do {
-            try checkArgs(args, try overload(methods, first, args))
-            return false
+            let sig = try overload(methods, first, args)
+            try checkArgs(args, sig)
+            return try prefersGeneric(sig, all, args, nil)
         } catch {
             return true
         }

@@ -23,6 +23,19 @@ pub(super) const BUILTIN_PROTOCOLS: [&str; 10] = [
     "AnyObject",
 ];
 
+/// Those whose extensions give members to the types that conform to them.
+pub(super) const EXTENDED_PROTOCOLS: [&str; 6] =
+    ["Equatable", "Hashable", "Comparable", "CustomStringConvertible", "Sequence", "IteratorProtocol"];
+
+/// `Collection` and the library's protocols that refine it.
+pub(crate) const COLLECTIONS: [&str; 5] = [
+    "Collection",
+    "BidirectionalCollection",
+    "RandomAccessCollection",
+    "MutableCollection",
+    "RangeReplaceableCollection",
+];
+
 /// What enums with raw values conform to.
 const RAW: &str = "RawRepresentable";
 
@@ -149,6 +162,16 @@ impl Checker {
         for ext in &extensions {
             if builtin_extensions::is_extendable(&ext.target) && self.extended_builtins.insert(ext.target.clone()) {
                 program.items.push(Item::Struct(builtin_extensions::stand_in(ext)));
+            }
+        }
+        // `extension Comparable { ... }` is about these types, too.
+        let of_protocols: Vec<&ExtensionDecl> =
+            extensions.iter().filter(|e| self.gives_members(&e.target) && !stdlib::is_library(e.target_span)).collect();
+        for name in builtin_extensions::IN_ANY {
+            if let Some(ext) = of_protocols.iter().find(|e| builtin_extensions::conforms_already(name, &e.target))
+                && self.extended_builtins.insert(name.to_string())
+            {
+                program.items.push(Item::Struct(builtin_extensions::without_members(name, ext.target_span)));
             }
         }
         // An `Any` tells types apart by their numbers, as if each had an
@@ -287,7 +310,10 @@ impl Checker {
                 return Err(Diagnostic::error(f.span, "extensions must not contain stored properties"));
             }
             builtin_extensions::check_members(&ext)?;
-            if self.protocols.contains_key(&ext.target) {
+            if ext.target == "Sendable" && !self.protocols.contains_key("Sendable") {
+                return Err(Diagnostic::error(ext.target_span, "cannot extend protocol 'Sendable'"));
+            }
+            if self.protocols.contains_key(&ext.target) || self.gives_members(&ext.target) {
                 if let Some((_, span)) = ext.conforms.first() {
                     return Err(Diagnostic::error(*span, "extension of protocol cannot have an inheritance clause"));
                 }
@@ -385,33 +411,12 @@ impl Checker {
                 e.methods.push(f);
                 self.synthesized_hash.insert(type_name.clone());
             }
-            let closure = match item {
-                Item::Struct(s) => self.protocol_closure(s.conforms.iter().map(|(p, _)| p.clone())),
-                Item::Enum(e) => self.protocol_closure(e.conforms.iter().map(|(p, _)| p.clone())),
-                _ => continue,
-            };
             let place = match item {
                 Item::Struct(s) => s.name_span,
                 Item::Enum(e) => e.name_span,
                 _ => continue,
             };
             self.type_places.insert(type_name, place);
-            let encodable = closure.iter().any(|p| p == "Encodable");
-            let decodable = closure.iter().any(|p| p == "Decodable");
-            let library = |span| super::stdlib::is_library(span);
-            if encodable || decodable {
-                match item {
-                    Item::Struct(s) if !library(s.name_span) && !self.extended_builtins.contains(&s.name) => {
-                        if s.fields.iter().any(|f| self.wrapped.contains(&f.name_span.start)) {
-                            let message = "Codable types with property wrappers are not supported yet";
-                            return Err(Diagnostic::error(s.name_span, message));
-                        }
-                        super::json::synthesize_struct(s, encodable, decodable)?
-                    }
-                    Item::Enum(e) if !library(e.name_span) => super::json::synthesize_enum(e, encodable, decodable)?,
-                    _ => {}
-                }
-            }
             let stored: Vec<String> = match item {
                 Item::Struct(s) => {
                     s.fields.iter().map(|f| f.name.clone()).chain(s.statics.iter().map(|f| f.name.clone())).collect()
@@ -431,7 +436,7 @@ impl Checker {
             let mut seen = HashSet::new();
             for (p, span) in conforms {
                 self.check_protocol_name(p, *span)?;
-                let has = self.extended_builtins.contains(name) && builtin_extensions::conforms_already(name, p);
+                let has = self.extended_builtins.contains(name) && self.conforms_already(name, p);
                 if has || !seen.insert(p.clone()) {
                     return Err(Diagnostic::error(
                         *span,
@@ -452,21 +457,37 @@ impl Checker {
                 self.forward_requirements(name, methods, &all, *span);
             }
             let mut givers = all.clone();
+            let mut own: Vec<String> = Vec::new();
+            if self.extended_builtins.contains(name) {
+                own = EXTENDED_PROTOCOLS.iter().chain(&COLLECTIONS).map(|p| p.to_string()).collect();
+                own.retain(|p| self.gives_members(p) && builtin_extensions::conforms_already(name, p));
+                givers.extend(own.iter().cloned());
+            }
             if compares_raw {
                 givers.push("__RawEquatable".into());
                 if all.iter().any(|p| p == "Hashable") {
                     givers.push("__RawHashable".into());
                 }
             }
+            if ["Sequence", "IteratorProtocol"].iter().all(|p| all.iter().any(|q| q == p)) {
+                givers.push("__OwnIterator".into());
+            }
             for p in &givers {
-                let requires = self.condition(name, conforms, p);
-                for m in proto_members.get(p).into_iter().flatten() {
+                let requires = match own.contains(p) {
+                    true => builtin_extensions::own_condition(name, p, Span::default()),
+                    false => self.condition(name, conforms, p),
+                };
+                // (These types have what the library's members do.)
+                let given = proto_members.get(p).into_iter().flatten();
+                for m in given.filter(|m| !own.contains(p) || !stdlib::is_library(m.name_span)) {
                     // (A constrained member may be missing in an instance,
                     // so both stay; see `applicable`.)
                     let has_own = methods.iter().any(|x| {
                         x.kind == m.kind
                             && x.name == m.name
                             && param_labels(x) == param_labels(m)
+                            && assoc::alike(x, m)
+                            && !self.distinct(x, m)
                             && x.requires.is_empty()
                             && (m.requires.is_empty() || self.default_of.get(&x.name_span.start) != Some(p))
                     });
@@ -482,10 +503,11 @@ impl Checker {
         for item in program.items.iter_mut() {
             let Item::Enum(e) = item else { continue };
             let Some(&(_, span)) = e.conforms.iter().find(|(p, _)| p == "CaseIterable") else { continue };
-            if e.statics.iter().any(|s| s.name == "allCases") {
+            let computed = |f: &FuncDecl| f.kind == FuncKind::StaticGetter && f.name == "allCases";
+            if e.statics.iter().any(|s| s.name == "allCases") || e.methods.iter().any(computed) {
                 continue;
             }
-            if !e.generics.is_empty() || e.cases.iter().any(|c| !c.payload.is_empty()) {
+            if e.cases.iter().any(|c| !c.payload.is_empty()) {
                 return Err(Diagnostic::error(
                     span,
                     format!("type '{}' does not conform to protocol 'CaseIterable'", e.name),
@@ -494,6 +516,16 @@ impl Checker {
             }
             let cases =
                 e.cases.iter().map(|c| Expr::new(ExprKind::ImplicitMember(c.name.clone(), span), span)).collect();
+            // A generic enum computes them.
+            if !e.generics.is_empty() {
+                let this = TypeRef { kind: TypeRefKind::Name("Self".into()), span };
+                let all = TypeRef { kind: TypeRefKind::Array(Box::new(this)), span };
+                let mut f = standins::member(FuncKind::StaticGetter, "allCases", Vec::new(), Some(all), span);
+                let value = Expr::new(ExprKind::ArrayLit(cases), span);
+                f.body = Block { stmts: vec![Stmt { kind: StmtKind::Return(Some(value)), span }] };
+                e.methods.push(f);
+                continue;
+            }
             let elem = TypeRef { kind: TypeRefKind::Name(e.name.clone()), span };
             e.statics.push(StaticDecl {
                 mutable: false,
@@ -506,6 +538,16 @@ impl Checker {
             });
         }
         Ok(())
+    }
+
+    /// Whether the built-in type `name` conforms to the library's `p`.
+    pub(super) fn conforms_already(&self, name: &str, p: &str) -> bool {
+        builtin_extensions::conforms_already(name, p) && (!COLLECTIONS.contains(&p) || self.is_library_protocol(p))
+    }
+
+    /// Whether extensions of `p` give members to built-in types.
+    fn gives_members(&self, p: &str) -> bool {
+        EXTENDED_PROTOCOLS.contains(&p) || COLLECTIONS.contains(&p) && self.is_library_protocol(p)
     }
 
     pub(super) fn is_protocol_name(&self, n: &str) -> bool {
@@ -561,11 +603,19 @@ impl Checker {
     /// Checks that type `id` meets the requirements of its protocols.
     pub(super) fn check_conformances(&mut self, id: StructId, decl_name: &str, span: Span) -> Result<()> {
         let Some(all) = self.conformances.get(&id).cloned() else { return Ok(()) };
+        let info = self.struct_info(id);
+        let builtin = info.builtin.map(|_| info.type_args.as_ref().map_or(&info.name, |(n, _)| n).clone());
         for p in &all {
+            if builtin.as_ref().is_some_and(|n| COLLECTIONS.contains(&p.as_str()) && self.conforms_already(n, p)) {
+                continue;
+            }
             if BUILTIN_PROTOCOLS.contains(&p.as_str()) {
                 self.check_builtin_conformance(id, p, decl_name, span)?;
             } else {
                 self.check_requirements(id, p, span)?;
+                if p == "Encodable" || p == "Decodable" {
+                    self.check_coded(id, decl_name, p, span)?;
+                }
             }
         }
         Ok(())
@@ -794,7 +844,7 @@ impl Checker {
                     FuncKind::Setter => "a subscript that can be set".to_string(),
                     _ => format!("function '{}' with type '{}'", want.display(), func_type(&want)),
                 };
-                let Some(have) = self.method_with_params(&key, &want.params) else { return Err(fail(what)) };
+                let Some(have) = self.method_with_params(&key, &want.params, want.ret) else { return Err(fail(what)) };
                 let mutating_ok = f.mutating || !have.owner.is_some_and(|o| o.1) || f.kind == FuncKind::Init;
                 if have.params != want.params || have.ret != want.ret || !mutating_ok {
                     return Err(fail(what));
@@ -931,7 +981,13 @@ impl Checker {
     /// the same, whatever its parameters are called.
     fn has_generic(&mut self, id: StructId, want: &FuncDecl) -> bool {
         let key = (id, member_key(want.kind, &want.name), param_labels(want));
-        let Some((have, outer)) = self.generic_methods.get(&key).cloned() else { return false };
+        let more = self.generic_overloads.get(&key).into_iter().flatten();
+        let all: Vec<_> = self.generic_methods.get(&key).into_iter().chain(more).cloned().collect();
+        all.into_iter().any(|(have, outer)| self.is_generic(id, have, outer, want))
+    }
+
+    /// `has_generic` for the generic method `have`.
+    fn is_generic(&mut self, id: StructId, have: FuncDecl, outer: HashMap<String, Type>, want: &FuncDecl) -> bool {
         if have.generics.len() != want.generics.len() || have.mutating && !want.mutating {
             return false;
         }
@@ -971,6 +1027,10 @@ impl Checker {
         if info.is_class || info.is_enum || info.builtin.is_some() || self.own_init.contains(base) {
             return false;
         }
+        // `init()` is made besides it.
+        if want.labels.is_empty() && info.fields.iter().all(|f| f.has_default) {
+            return true;
+        }
         let set = info.fields.iter().filter(|f| f.mutable || !f.has_default);
         set.map(|f| (Some(f.name.as_str()), f.ty)).eq(want
             .labels
@@ -987,6 +1047,10 @@ impl Checker {
         if p == "BitwiseCopyable" {
             return self.is_bitwise_copyable(t);
         }
+        // `Codable` only stands for the two.
+        if p == "Codable" && self.is_library_protocol(p) {
+            return self.conforms_to(t, "Encodable") && self.conforms_to(t, "Decodable");
+        }
         if self.extension_conforms(t, p) || self.number_conforms(t, p) {
             return true;
         }
@@ -997,6 +1061,11 @@ impl Checker {
                     "Equatable" => self.is_equatable(t),
                     "Hashable" => self.is_hashable(t),
                     "Sequence" => builtin_element(t).is_some(),
+                    _ if COLLECTIONS.contains(&p) => {
+                        self.is_library_protocol(p)
+                            && (t.array_elem().is_some()
+                                || t == Type::String && builtin_extensions::conforms_already("String", p))
+                    }
                     "Comparable" => t.is_numeric() || matches!(t, Type::String | Type::Character),
                     "CustomStringConvertible" => {
                         t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Bool)

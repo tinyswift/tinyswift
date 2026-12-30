@@ -53,7 +53,7 @@ impl Checker {
                 }
                 let m = mentions(f);
                 let wanted = m.names || m.makes || self.overrides_class_members && is_static(f);
-                if wanted && !s.methods.iter().any(|g| same(g, f)) {
+                if wanted && !s.methods.iter().any(|g| same(g, f) && !self.distinct(g, f)) {
                     let from = *self.copied.from.get(&(pid, f.name_span.start)).unwrap_or(&pid);
                     copies.push((from, f.clone()));
                 }
@@ -101,7 +101,7 @@ impl Checker {
                     let Item::Struct(d) = &items[at] else { continue };
                     for g in d.methods.iter().filter(|g| g.name == name && g.name != "subscript") {
                         if !matches!(g.kind, FuncKind::Init | FuncKind::Deinit)
-                            && !found.iter().any(|(_, h)| same(g, h))
+                            && !found.iter().any(|(_, h)| same(g, h) && !self.distinct(g, h))
                         {
                             let from = *self.copied.from.get(&(p, g.name_span.start)).unwrap_or(&p);
                             found.push((from, g.clone()));

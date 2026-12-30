@@ -123,7 +123,11 @@ fn same_member(a: &FuncDecl, b: &FuncDecl) -> bool {
     a.kind == b.kind
         && a.name == b.name
         && param_labels(a) == param_labels(b)
-        && a.params.iter().zip(&b.params).all(|(x, y)| text(&x.ty) == text(&y.ty))
+        && if a.generics.is_empty() && b.generics.is_empty() {
+            a.params.iter().zip(&b.params).all(|(x, y)| text(&x.ty) == text(&y.ty))
+        } else {
+            overloads::alike(a, b)
+        }
 }
 
 impl Checker {
@@ -318,11 +322,15 @@ impl Checker {
     /// say when they conform to those it inherits from.
     pub(super) fn check_conditions(&self, name: &str, generics: &[GenericParam]) -> Result<()> {
         let Some(declared) = self.declared_conforms.get(name) else { return Ok(()) };
+        // (One without a condition says so for what it inherits from.)
+        let always = declared.iter().filter(|(p, _)| !self.conditions.contains_key(&(name.to_string(), p.clone())));
+        let always = self.protocol_closure(always.map(|(p, _)| p.clone()));
         for (p, span) in declared.iter().filter(|(p, _)| self.conditions.contains_key(&(name.to_string(), p.clone()))) {
             let missing = self.protocol_closure([p.clone()]).into_iter().find(|q| {
                 q != "Sendable"
+                    && !always.contains(q)
                     && !declared.iter().any(|(d, _)| d == q)
-                    && !(self.extended_builtins.contains(name) && builtin_extensions::conforms_already(name, q))
+                    && !(self.extended_builtins.contains(name) && self.conforms_already(name, q))
             });
             if let Some(q) = missing {
                 let params: Vec<&str> = generics.iter().map(|g| g.name.as_str()).collect();
@@ -364,7 +372,10 @@ impl Checker {
         } else if let Some(member) = r.name.strip_prefix("Self.") {
             match self.assoc_binding(id, member)? {
                 Some(t) => t,
-                None => return Ok(None),
+                None => match self.member_type(me, member, r.span) {
+                    Ok(t) => t,
+                    Err(_) => return Ok(None),
+                },
             }
         } else {
             match self.param(&r.name) {
@@ -467,7 +478,18 @@ impl Checker {
                 });
                 continue;
             }
-            match kept.iter().position(|k| same_member(k, &m) && !(k.requires.is_empty() && m.requires.is_empty())) {
+            // (One that the library gives a collection can write the types in
+            // another way.)
+            let given = stdlib::is_library(m.name_span) && self.default_of.contains_key(&m.name_span.start);
+            let same = |k: &FuncDecl| {
+                same_member(k, &m)
+                    || given
+                        && k.kind == m.kind
+                        && k.name == m.name
+                        && param_labels(k) == param_labels(&m)
+                        && assoc::alike(k, &m)
+            };
+            match kept.iter().position(|k| same(k) && !(k.requires.is_empty() && m.requires.is_empty())) {
                 Some(i) => {
                     if self.prefers_later(&kept[i], &m, generic)? {
                         kept[i] = m;
@@ -516,7 +538,7 @@ impl Checker {
         // a member that is always available can be chosen.
         let always = |later: bool| if later { y.is_subset(&x) } else { x.is_subset(&y) };
         match later {
-            Some(later) if !generic || always(later) => Ok(later),
+            Some(later) if !generic || stdlib::is_library(b.name_span) || always(later) => Ok(later),
             _ => Err(Diagnostic::error(
                 b.name_span,
                 format!("choosing between declarations of '{}' by their constraints is not supported yet", display(b)),

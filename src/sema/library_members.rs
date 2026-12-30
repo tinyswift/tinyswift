@@ -128,6 +128,16 @@ impl Checker {
         Some(library_call(function, all, at))
     }
 
+    /// Whether `id` stands for a built-in type to which the library gives a
+    /// method `name`.
+    pub(super) fn is_library_method(&self, id: StructId, name: &str) -> bool {
+        let Some(t) = self.struct_info(id).builtin else { return false };
+        self.library_prefixes(t).iter().any(|p| {
+            let function = format!("__{p}_{name}");
+            self.generic_funcs.contains_key(&function) || self.funcs_named(&function).next().is_some()
+        })
+    }
+
     /// The library function for the property `name` of a `t`.
     pub(super) fn library_getter(&self, t: Type, name: &str) -> Option<String> {
         self.library_prefixes(t)

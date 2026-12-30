@@ -119,6 +119,7 @@ extension Checker {
         var out: [String] = []
         for q in protocolClosure([p]) {
             out += (protocols[q]?.assoc ?? []).map { $0.name }
+            out += q == "Sequence" ? ["Element", "Iterator"] : q == "IteratorProtocol" ? ["Element"] : []
             for (n, _) in protocolAliases[q] ?? [] {
                 out.append(n)
             }
@@ -232,11 +233,15 @@ extension Checker {
         for q in protocolClosure([p]) where q != p {
             facts.conforms.append((path, q))
         }
+        let roots = [memberPath(path).0]
         guard let d = protocols[p] else {
+            if p == "Sequence" {
+                facts.conforms.append(("\(path).Iterator", "IteratorProtocol"))
+                facts.same("\(path).Iterator.Element", TypeRef.name("\(path).Element"), roots)
+            }
             return
         }
         let map = membersOf(p, path)
-        let roots = [memberPath(path).0]
         func inside(_ r: String) -> String {
             return r.hasPrefix("Self") ? path + String(r.dropFirst(4)) : "\(path).\(r)"
         }

@@ -815,7 +815,13 @@ pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String
     match t {
         Type::Struct(id) | Type::Enum(id) | Type::Class(id) => {
             let info = &checked.structs[id.0 as usize];
-            let module = checked.module_of(&info.name).unwrap_or(module);
+            let first = &info.name[..info.name.find(['.', '<']).unwrap_or(info.name.len())];
+            let of_library = crate::sema::library_names().get(first) == Some(&false);
+            let module = match first {
+                "JSONEncoder" | "JSONDecoder" | "Data" if of_library => "Foundation",
+                _ if of_library => "Swift",
+                _ => checked.module_of(&info.name).unwrap_or(module),
+            };
             match &info.type_args {
                 Some((base, args)) => {
                     let args: Vec<String> = args.iter().map(|a| q(*a)).collect();

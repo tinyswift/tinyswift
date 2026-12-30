@@ -189,7 +189,9 @@ extension ArraySlice: Equatable where Element: Equatable {
     }
 }
 // `T.Type` (see `metatypes.rs`).
-struct __Metatype<T>: CustomStringConvertible {
+/// The type `Any.Type`.
+protocol __AnyMetatype: CustomStringConvertible {}
+struct __Metatype<T>: __AnyMetatype {
     init() {}
     init(of value: T) {}
     var description: String {
@@ -408,6 +410,15 @@ func __Array_index<T>(_ xs: [T], _ i: Int, offsetBy n: Int, limitedBy limit: Int
     }
     return i + n
 }
+func __Array_formIndex<T>(_ xs: [T], after i: inout Int) {
+    i += 1
+}
+func __Array_formIndex<T>(_ xs: [T], before i: inout Int) {
+    i -= 1
+}
+func __Array_formIndex<T>(_ xs: [T], _ i: inout Int, offsetBy n: Int) {
+    i += n
+}
 func __Array_distance<T>(_ xs: [T], from a: Int, to b: Int) -> Int {
     return b - a
 }
@@ -472,6 +483,32 @@ func __Array_joined<T>(_ xs: [[T]]) -> [T] {
 }
 func __Array_makeIterator<T>(_ xs: [T]) -> __SliceIterator<T> {
     return __SliceIterator<T>(__base: xs, __next: 0, __end: xs.count)
+}
+func __String_init() -> String {
+    return ""
+}
+func __String_formIndex(_ s: String, after i: inout String.Index) {
+    i = s.index(after: i)
+}
+func __String_formIndex(_ s: String, before i: inout String.Index) {
+    i = s.index(before: i)
+}
+func __String_formIndex(_ s: String, _ i: inout String.Index, offsetBy n: Int) {
+    i = s.index(i, offsetBy: n)
+}
+func __String_makeIterator(_ s: String) -> __SliceIterator<Character> {
+    let all = Array(s)
+    return __SliceIterator<Character>(__base: all, __next: 0, __end: all.count)
+}
+func __Dictionary_enumerated<K, V>(_ d: [K: V]) -> [(offset: Int, element: (key: K, value: V))] {
+    return __tsDictPairs(d).enumerated()
+}
+func __Dictionary_reversed<K, V>(_ d: [K: V]) -> [(key: K, value: V)] {
+    return __tsDictPairs(d).reversed()
+}
+func __Dictionary_makeIterator<K, V>(_ d: [K: V]) -> __SliceIterator<(key: K, value: V)> {
+    let all = __tsDictPairs(d)
+    return __SliceIterator<(key: K, value: V)>(__base: all, __next: 0, __end: all.count)
 }
 func __Dictionary_init<K: Hashable, V, S: Sequence>(uniqueKeysWithValues pairs: S) -> [K: V]
 where S.Element == (K, V) {

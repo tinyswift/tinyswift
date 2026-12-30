@@ -22,6 +22,11 @@ pub(super) fn is_stand_in(name: &str) -> bool {
     name.split_once(MARK).is_some_and(|(_, rest)| rest.starts_with(STAND_IN))
 }
 
+/// Whether one of `protocols` has an associated type called `n`.
+fn protocols_name(protocols: &[&ProtocolDecl], n: &str) -> bool {
+    protocols.iter().any(|d| d.assoc.iter().any(|a| a.name == n))
+}
+
 /// Types for generic parameters.
 type Chosen = Vec<(String, TypeRef)>;
 
@@ -90,6 +95,8 @@ fn generic(name: &str, args: Vec<TypeRef>, span: Span) -> TypeRef {
 pub(crate) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
     let go = |t: &TypeRef| replaced(t, map);
     let kind = match &t.kind {
+        // (Replaced already; two `some P` have the same name in there.)
+        TypeRefKind::Name(n) if is_stand_in(n) => t.kind.clone(),
         TypeRefKind::Name(n) => {
             let (first, rest) = n.split_once('.').map_or((n.as_str(), None), |(a, b)| (a, Some(b)));
             match map.iter().find(|(p, _)| p == first) {
@@ -115,14 +122,14 @@ pub(crate) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
 }
 
 /// `{ fatalError(); fatalError() }`: one alone would be the result.
-fn trap(span: Span) -> Block {
+pub(super) fn trap(span: Span) -> Block {
     let callee = Callee::Name("fatalError".into(), span);
     let call = Expr::new(ExprKind::Call { callee, args: Vec::new(), target: CallTarget::Unresolved }, span);
     let call = Stmt { kind: StmtKind::Expr(call), span };
     Block { stmts: vec![call.clone(), call] }
 }
 
-fn member(kind: FuncKind, name: &str, params: Vec<Param>, ret: Option<TypeRef>, span: Span) -> FuncDecl {
+pub(super) fn member(kind: FuncKind, name: &str, params: Vec<Param>, ret: Option<TypeRef>, span: Span) -> FuncDecl {
     FuncDecl {
         body_end: None,
         is_override: false,
@@ -280,6 +287,15 @@ impl<'a> Maker<'a> {
             names.push((a.name.clone(), named(format!("{name}.{}", a.name), span)));
         }
         let mut requirements = s.requirements.clone();
+        if has("Sequence") && !protocols_name(&decls, "Iterator") {
+            // `S.Iterator.Element` is `S.Element`.
+            for r in &mut requirements {
+                let (AssocReq::Conforms(m, ..) | AssocReq::Same(m, ..)) = r;
+                if m == "Iterator.Element" || m.starts_with("Iterator.Element.") {
+                    *m = m["Iterator.".len()..].to_string();
+                }
+            }
+        }
         for r in decls.iter().flat_map(|d| &d.wheres) {
             let path = r.path();
             let path = path.strip_prefix("Self.").unwrap_or(&path).to_string();
@@ -300,6 +316,8 @@ impl<'a> Maker<'a> {
                 AssocReq::Conforms(m, _, protos) if !m.contains('.') => add(m, &mut protos.iter()),
                 AssocReq::Conforms(m, ..) => add(m.split('.').next().unwrap(), &mut [].iter()),
                 AssocReq::Same(m, ..) if m.is_empty() => return None,
+                // (What the library says of `Collection.SubSequence`.)
+                AssocReq::Same(m, at, _) if stdlib::is_library(*at) && m.contains('.') => {}
                 AssocReq::Same(m, _, t) => {
                     // `A == B` where `B` is the same as something, too.
                     if let Some(to) = own(t) {
@@ -324,7 +342,8 @@ impl<'a> Maker<'a> {
             }
         }
         let mut types = map.to_vec();
-        types.push((s.shown.clone(), me.clone()));
+        // (First: two `some P` have the same name.)
+        types.insert(0, (s.shown.clone(), me.clone()));
         let says_same = requirements.iter().any(|r| matches!(r, AssocReq::Same(..)));
         for (a, protos) in assoc {
             // (What is equal to it would have to be that class.)
@@ -372,6 +391,7 @@ impl<'a> Maker<'a> {
                         && m.kind == f.kind
                         && param_labels(m) == param_labels(f)
                         && m.params.iter().zip(&f.params).all(|(a, b)| told(&a.ty) == told(&b.ty))
+                        && m.ret.as_ref().map(told) == f.ret.as_ref().map(told)
                 };
                 if !methods.iter().any(same) {
                     let mut f = (*f).clone();
@@ -689,8 +709,9 @@ fn distinct(all: impl Iterator<Item = Vec<Requirement>>) -> Vec<Vec<Requirement>
 /// nothing generic.
 pub(super) fn add(program: &mut Program) -> Option<Uses> {
     let mut uses = Uses::default();
+    let library = stdlib::collection_protocols(program);
     let mut protocols: HashMap<&str, &ProtocolDecl> = HashMap::new();
-    for item in &program.items {
+    for item in program.items.iter().chain(&library) {
         if let Item::Protocol(p) = item {
             protocols.insert(&p.name, p);
         }
@@ -758,7 +779,7 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
         .collect();
         (name, generics)
     });
-    for item in &program.items {
+    for item in program.items.iter().chain(&library) {
         let (name, span, generics, methods): (&str, Span, &[GenericParam], &[FuncDecl]) = match item {
             Item::Func(f) if !f.generics.is_empty() => {
                 if let Some(map) = maker.parameters(&f.generics, &[], &[], &signature(f)) {
@@ -799,7 +820,7 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
                         .collect();
                     let me = GenericParam {
                         name: "Self".into(),
-                        span: p.name_span,
+                        span: extensions[0].target_span,
                         constraints: vec![(p.name.clone(), p.name_span)],
                         assoc_reqs: Vec::new(),
                         noncopyable: false,
@@ -912,7 +933,7 @@ impl Checker {
         for (owner, at, map) in uses.methods {
             let Ok(t) = self.resolve_type(&owner) else { continue };
             let Some(id) = self.member_owner(t) else { continue };
-            let found = self.generic_methods.iter().find(|(k, (m, _))| k.0 == id && m.name_span.start == at);
+            let found = self.all_generic_methods().find(|(k, (m, _))| k.0 == id && m.name_span.start == at);
             let Some((decl, outer)) = found.map(|(_, m)| m.clone()) else { continue };
             let r = self.bind(&decl, Some((id, decl.mutating)), &outer, &map);
             self.tolerate(r)?;

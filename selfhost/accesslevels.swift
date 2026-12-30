@@ -123,6 +123,10 @@ final class AccessRules {
         for item in file.items {
             let name = declaredName(item)
             let place = itemPlace(item)
+            if isStandIn(name) {
+                // (Its place is that of what it stands in for.)
+                continue
+            }
             switch item {
             case .typeDecl(let d):
                 for f in d.body.fields {
@@ -564,6 +568,9 @@ extension Checker {
             switch item {
             case .typeDecl(let t):
                 let at = t.nameAt
+                if isStandIn(t.name) {
+                    continue
+                }
                 if let s = t.superclass {
                     let parent = a.typeScope(s)
                     if !d.canName(at, parent.scope) {

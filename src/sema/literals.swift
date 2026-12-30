@@ -281,3 +281,10 @@ struct StaticString: _ExpressibleByBuiltinLiteral, ExpressibleByStringLiteral, C
         return true
     }
 }
+// What iterates over itself.
+protocol __OwnIterator {}
+extension __OwnIterator {
+    func makeIterator() -> Self {
+        return self
+    }
+}

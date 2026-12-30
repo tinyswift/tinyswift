@@ -96,8 +96,10 @@ def run_file(name, options):
     os.makedirs(path)
     with open(os.path.join(options.swift, "benchmark", "single-source", name + ".swift")) as f:
         source = f.read()
+    # A module of several files is called `main` here.
+    source = re.sub(r"(?m)^import TestsUtils\b", "", source).replace(name + ".", "main.")
     with open(os.path.join(path, name + ".swift"), "w") as f:
-        f.write(re.sub(r"(?m)^import TestsUtils\b", "", source))
+        f.write(source)
     shutil.copy(os.path.join(SUITE, "TestsUtils.swift"), path)
     with open(os.path.join(path, "main.swift"), "w") as f:
         f.write(MAIN % ((20, 4) if options.time else (1, 0)))
@@ -122,7 +124,7 @@ def run_file(name, options):
                 return "wrong", f"{backend}: {result}", {}
     if options.time:
         exe = os.path.join(path, "swift")
-        code, _, err = execute(["swiftc", "-O", "-wmo", *sources, "-o", exe], path, 600)
+        code, _, err = execute(["swiftc", "-O", "-wmo", "-module-name", "main", *sources, "-o", exe], path, 600)
         if code != 0:
             print(f"swiftc cannot build {name}: {err[:400]}")
             return "pass", "", {}

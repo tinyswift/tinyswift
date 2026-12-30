@@ -88,6 +88,8 @@ extension Checker {
             return wantsContext(x)
         case .member(let base, _), .call(.method(let base, _), _):
             return isGenericName(base)
+        case .call(.name(let n), let args):
+            return differInResults(n, args)
         default:
             return isImplicitMember(e)
         }

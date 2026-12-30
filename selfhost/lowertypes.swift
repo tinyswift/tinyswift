@@ -8,7 +8,11 @@ extension Lower {
         switch t {
         case .named(let n):
             let base = c.genericBase(n)
-            let module = typeModules[splitFirstDot(base).0] ?? self.module
+            let first = splitFirstDot(base).0
+            var module = typeModules[first] ?? self.module
+            if c.libraryTypes[first] != nil {
+                module = ["JSONEncoder", "JSONDecoder", "Data"].contains(first) ? "Foundation" : "Swift"
+            }
             if base == n {
                 return module + "." + plain(n)
             }
@@ -546,7 +550,11 @@ extension Lower {
     // The function that does `kind` for `sig` on a value of type `ty`
     // whose own type only the object tells.
     func dispatcher(_ kind: String, _ ty: Ty, _ sig: Sig) -> String {
-        let name = "$\(kind):\(display(ty)).\(sig.name)(\(labelsText(sig.labels)))"
+        var name = "$\(kind):\(display(ty)).\(sig.name)(\(labelsText(sig.labels)))"
+        // (There may be others that differ in their types.)
+        if kind == "method" || !sig.params.isEmpty {
+            name += "(\(sig.params.map { display($0) }.joined(separator: ", "))) -> \(display(sig.ret))"
+        }
         if asked[name] == nil {
             asked[name] = true
             dispatchers.append(Dispatcher(name: name, kind: kind, ty: ty, sig: sig))

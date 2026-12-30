@@ -1405,7 +1405,7 @@ impl Checker {
 /// `__tsMakeStream(AsyncStream<Int>(__empty: true))`.
 fn rewrite_stream(e: &mut Expr) -> Result<Option<()>> {
     let type_of = |x: &Expr| match &x.kind {
-        ExprKind::Member(base, m, _) if m == "self" => json::type_ref_of(base),
+        ExprKind::Member(base, m, _) if m == "self" => type_refs::type_ref_of(base),
         _ => None,
     };
     let span = e.span;
@@ -1467,7 +1467,7 @@ fn rewrite_task_group(e: &mut Expr, group: &str) -> Result<()> {
         match a.label.as_deref() {
             Some(l @ ("of" | "returning")) => {
                 let t = match &a.value.kind {
-                    ExprKind::Member(base, m, _) if m == "self" => json::type_ref_of(base),
+                    ExprKind::Member(base, m, _) if m == "self" => type_refs::type_ref_of(base),
                     _ => None,
                 };
                 let Some(t) = t else {

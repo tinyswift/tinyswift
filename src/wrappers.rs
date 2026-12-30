@@ -364,7 +364,7 @@ fn params(list: &[Token]) -> Vec<(String, bool)> {
 }
 
 /// `list` at its commas.
-fn split(list: &[Token]) -> Vec<&[Token]> {
+pub fn split(list: &[Token]) -> Vec<&[Token]> {
     let mut out = Vec::new();
     let (mut from, mut depth) = (0, 0);
     for (k, t) in list.iter().enumerate() {

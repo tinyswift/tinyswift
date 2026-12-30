@@ -135,6 +135,7 @@ extension Lower {
     // `e0` with what it stands for, as the checker sees it.
     func prepared(_ e0: Expr) throws -> Expr {
         var e = try c.withTypes(c.withKeyPaths(c.magic(c.hasNested ? c.qualifyNested(e0) : e0)))
+        e = c.withOwnMember(c.withDynamicMember(e))
         if c.functionSubscripts, let call = c.staticSubscript(e) {
             e = call
         }
@@ -917,13 +918,12 @@ extension Lower {
     func memberSig(_ n: String, _ kind: String, _ sig: Sig) -> Sig? {
         let i = info(n)
         let all = kind == "getter" ? i.getters : kind == "setter" ? i.setters : i.methods
-        for s in all where s.name == sig.name && s.labels == sig.labels && sameTypes(s.params, sig.params) {
+        if let s = c.counterpart(sig, all) {
             return s
         }
-        for s in all where s.name == sig.name && s.labels == sig.labels {
-            return s
-        }
-        return nil
+        // (`sig` may be what a protocol asks for.)
+        let named = all.filter { $0.name == sig.name && $0.labels == sig.labels }
+        return named.first { sameTypes($0.params, sig.params) } ?? named.first
     }
 
     // ---- operators -------------------------------------------------------

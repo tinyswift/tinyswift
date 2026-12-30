@@ -15,10 +15,12 @@ mod access;
 mod assoc;
 mod builtin_extensions;
 mod callable;
+mod codable;
 mod concurrency;
 mod constraints;
 mod debugging;
 pub(crate) mod definite;
+mod dynamic_members;
 mod dynamic_self;
 mod effects;
 mod exclusivity;
@@ -30,7 +32,6 @@ pub mod holds;
 mod implicit_unwrap;
 mod initializers;
 mod inout_capture;
-mod json;
 mod key_paths;
 mod library_members;
 mod literals;
@@ -42,6 +43,7 @@ mod moves;
 mod nested;
 mod opening;
 mod operator_calls;
+mod overloads;
 mod parallel;
 mod protocols;
 mod redeclared;
@@ -50,11 +52,15 @@ mod spans;
 mod standins;
 pub mod stdlib;
 mod subscripts;
+mod super_subscripts;
 mod superclasses;
 mod throwing;
+mod type_refs;
 mod witnesses;
 mod write_back;
+pub(crate) use codable::NAMES as CODABLE;
 pub use existentials::{Req, Witness};
+pub(crate) use protocols::COLLECTIONS;
 pub(crate) use standins::replaced;
 pub use throwing::witness_throws;
 
@@ -426,6 +432,9 @@ type PendingBody = (FuncDecl, HashMap<String, Type>, Option<(StructId, bool)>);
 type InstanceArgs = HashMap<StructId, (String, Vec<Type>)>;
 type MethodKey = (StructId, String, Vec<Option<String>>);
 
+/// A generic method, with the generic parameters of its type's instance.
+type GenericMethod = (FuncDecl, HashMap<String, Type>);
+
 pub fn check(program: Program) -> Result<Checked> {
     check_with(program, false)
 }
@@ -652,7 +661,7 @@ fn nullable_externs(program: &mut Program) -> String {
             .params
             .iter()
             .enumerate()
-            .map(|(i, p)| Some(format!("{} a{i}: {}", p.label.as_deref().unwrap_or("_"), json::type_text(&p.ty)?)))
+            .map(|(i, p)| Some(format!("{} a{i}: {}", p.label.as_deref().unwrap_or("_"), type_refs::type_text(&p.ty)?)))
             .collect::<Option<Vec<String>>>()
         else {
             continue;
@@ -663,7 +672,7 @@ fn nullable_externs(program: &mut Program) -> String {
             .enumerate()
             .map(|(i, p)| {
                 if let Some((mutable, t)) = typed_optional(&p.ty) {
-                    let null = format!("__tsRawFromBits(0).assumingMemoryBound(to: {}.self)", json::type_text(t)?);
+                    let null = format!("__tsRawFromBits(0).assumingMemoryBound(to: {}.self)", type_refs::type_text(t)?);
                     Some(if mutable { format!("a{i} ?? {null}") } else { format!("a{i} ?? UnsafePointer({null})") })
                 } else if raw_optional(&p.ty) {
                     Some(format!("a{i} ?? __tsRawFromBits(0)"))
@@ -678,13 +687,13 @@ fn nullable_externs(program: &mut Program) -> String {
         let call = format!("__c_{}({})", f.name, args.join(", "));
         let (ret, body) = match &f.ret {
             Some(r) if raw_optional(r) => (
-                format!(" -> {}", json::type_text(r).unwrap_or_default()),
+                format!(" -> {}", type_refs::type_text(r).unwrap_or_default()),
                 format!(
                     "let p = {call}\n    if Int(bitPattern: {}) == 0 {{\n        return nil\n    }}\n    return p",
                     if typed_optional(r).is_some() { "UnsafeRawPointer(p)" } else { "p" }
                 ),
             ),
-            Some(r) => (format!(" -> {}", json::type_text(r).unwrap_or_default()), format!("return {call}")),
+            Some(r) => (format!(" -> {}", type_refs::type_text(r).unwrap_or_default()), format!("return {call}")),
             None => (String::new(), call),
         };
         out.push_str(&format!("func {}({}){ret} {{\n    {body}\n}}\n\n", f.name, params.join(", ")));
@@ -702,7 +711,7 @@ fn nullable_externs(program: &mut Program) -> String {
 pub fn check_with(program: Program, intrinsics: bool) -> Result<Checked> {
     let again = (!intrinsics).then(|| program.clone());
     let mut copies = Vec::new();
-    let checked = superclasses::check(program, intrinsics, None, &mut copies).map_err(json::explain)?;
+    let checked = superclasses::check(program, intrinsics, None, &mut copies)?;
     if let Some(mut program) = again
         && let Some(uses) = standins::add(&mut program)
     {
@@ -710,7 +719,7 @@ pub fn check_with(program: Program, intrinsics: bool) -> Result<Checked> {
         let names = STRUCT_NAMES.with(|n| n.borrow().clone());
         let composites = composites().len();
         let r = superclasses::check(program, intrinsics, Some(uses), &mut copies);
-        let r = r.map(|_| ()).map_err(json::explain).or_else(standins::unless_gap);
+        let r = r.map(|_| ()).or_else(standins::unless_gap);
         STRUCT_NAMES.with(|n| *n.borrow_mut() = names);
         COMPOSITES.with(|c| c.borrow_mut().truncate(composites));
         r?;
@@ -756,7 +765,7 @@ fn check_program(
         function_subscripts: false,
         getter_methods: false,
         callable_types: false,
-        wrapped: program.wrapped.clone(),
+        dynamic_members: dynamic_members::any(&program.items),
         path_takers: key_paths::takers(&program.items),
         observed: HashSet::new(),
         direct: Direct::No,
@@ -781,6 +790,7 @@ fn check_program(
         assoc_inferring: HashSet::new(),
         sig_owner: None,
         placeholders: HashMap::new(),
+        open_args: false,
         opaque_pending: Vec::new(),
         infer_ret: None,
         self_ctx: None,
@@ -822,6 +832,7 @@ fn check_program(
         hash_seen: HashSet::new(),
         hashers: Vec::new(),
         generic_methods: HashMap::new(),
+        generic_overloads: HashMap::new(),
         hoisted: Vec::new(),
         nil_returns: false,
         types: Vec::new(),
@@ -855,6 +866,7 @@ fn check_program(
         conformances: HashMap::new(),
         declared_conforms: HashMap::new(),
         type_places: HashMap::new(),
+        coded: codable::Coded::new(),
         own_init: HashSet::new(),
         member_names: method_values::member_names(&program),
         user_types: HashSet::new(),
@@ -932,7 +944,9 @@ fn check_program(
     if !cx.intrinsics {
         spans::check_types(&program)?;
     }
+    let mut codable = false;
     if !cx.intrinsics {
+        codable = stdlib::uses_codable(&program);
         cx.foundation = program.imports.iter().any(|m| m == "Foundation");
         stdlib::add_prelude(&mut program, cx.foundation);
     }
@@ -952,6 +966,10 @@ fn check_program(
         for n in program.inline_arrays.clone() {
             stdlib::add_library(&mut program, &own, &stdlib::inline_array(n));
         }
+    }
+    if codable {
+        cx.coded = codable::synthesize(&mut program, &cx.access)?;
+        cx.required_spans = program.required_inits.iter().copied().collect();
     }
     nested::inherit_generics(&mut program)?;
     cx.resolve_extensions(&mut program)?;
@@ -1221,6 +1239,21 @@ fn check_program(
 
     // Pass 1c': generic functions are templates: they leave the program and
     // come back as one instance per set of type arguments.
+    // Their signatures may name associated types that other members say, also
+    // those of iterators.
+    for item in &program.items {
+        let (name, methods, fields) = match item {
+            Item::Struct(s) => (&s.name, &s.methods, &s.fields[..]),
+            Item::Enum(e) => (&e.name, &e.methods, &[][..]),
+            _ => continue,
+        };
+        let iterates = |m: &FuncDecl| m.params.is_empty() && (m.name == "next" || m.name == "makeIterator");
+        if methods.iter().any(|m| !m.generics.is_empty() || iterates(m)) {
+            let (methods, fields) = (methods.clone(), fields.to_vec());
+            let decls = assoc::TypeDecls { methods, fields, params: HashMap::new() };
+            cx.type_decls.insert(cx.struct_ids[name.as_str()], decls);
+        }
+    }
     let mut kept = Vec::new();
     for item in std::mem::take(&mut program.items) {
         match item {
@@ -1266,11 +1299,24 @@ fn check_program(
                 let mut sig = cx.signature(f, None)?;
                 let key = (sig.name.clone(), sig.labels.clone(), sig.params.clone());
                 // An overload by parameter type gets a symbol of its own.
-                let same = cx.funcs.keys().filter(|k| k.0 == key.0 && k.1 == key.1).count();
+                let same = cx.funcs.values().filter(|s| s.name == key.0 && s.labels == key.1).count();
                 if same > 0 {
                     sig.symbol = format!("{}__o{same}", sig.symbol);
                 }
-                if cx.funcs.contains_key(&key) {
+                // Another result: found by its name all the same.
+                let mut key = key;
+                if cx
+                    .funcs
+                    .values()
+                    .any(|s| (&s.name, &s.labels, &s.params) == (&key.0, &key.1, &key.2) && s.ret != sig.ret)
+                {
+                    key.0 = format!("{}{}r{same}", key.0, crate::modules::MARK);
+                }
+                if cx
+                    .funcs
+                    .values()
+                    .any(|s| (&s.name, &s.labels, &s.params, s.ret) == (&sig.name, &sig.labels, &sig.params, sig.ret))
+                {
                     return Err(redeclared::redeclaration(&sig.name, Some(&sig.labels), f.name_span));
                 }
                 if is_builtin(&sig.name) || is_builtin_type(&sig.name) || cx.struct_ids.contains_key(&sig.name) {
@@ -1307,7 +1353,16 @@ fn check_program(
             if is_named(name, FAILABLE) || cx.is_copied(id, *span) {
                 continue;
             }
-            let parent = pid.and_then(|p| cx.methods.get(&(p, key.1.clone(), key.2.clone())));
+            let all = cx.members(key);
+            let own = all.iter().find(|s| s.decl == *span).unwrap_or(&all[0]);
+            let parents = pid.map(|p| cx.members(&(p, key.1.clone(), key.2.clone()))).unwrap_or_default();
+            // (Others are overloads.)
+            let parent = match cx.counterpart(own, parents) {
+                None if *is_override || *kind == FuncKind::Init => {
+                    parents.iter().find(|p| p.params == own.params).or(parents.first())
+                }
+                found => found,
+            };
             let what = match kind {
                 FuncKind::Init => "initializer",
                 FuncKind::Getter | FuncKind::Setter => "property",
@@ -1355,7 +1410,7 @@ fn check_program(
                     return Err(Diagnostic::error(*span, "overriding declaration requires an 'override' keyword"));
                 }
                 Some(psig) => {
-                    let sig = &cx.methods[key];
+                    let sig = own;
                     if *kind == FuncKind::Init
                         && cx.is_failable(id, &sig.labels)
                         && pid.is_some_and(|p| !cx.is_failable(p, &sig.labels))
@@ -1432,15 +1487,28 @@ fn check_program(
             }
         }
         if let Some(pid) = pid {
-            let inherited: Vec<(MethodKey, FuncSig)> = cx
+            let inherited: Vec<MethodKey> = cx
                 .methods
                 .iter()
                 .filter(|((sid, k, _), _)| *sid == pid && !is_named(k, "init") && k != "~deinit")
                 .filter(|(_, sig)| !is_named(&sig.name, FAILABLE))
-                .map(|((_, k, l), sig)| ((id, k.clone(), l.clone()), sig.clone()))
+                .map(|(key, _)| key.clone())
                 .collect();
-            for (key, sig) in inherited {
-                cx.methods.entry(key).or_insert(sig);
+            for (_, k, l) in inherited {
+                let key = (id, k.clone(), l.clone());
+                let mut all = cx.members(&key).to_vec();
+                let own = all.len();
+                for sig in cx.members(&(pid, k, l)) {
+                    if cx.counterpart(sig, &all[..own]).is_none() {
+                        all.push(sig.clone());
+                    }
+                }
+                if own == 0 {
+                    cx.methods.insert(key.clone(), all[0].clone());
+                }
+                if all.len() > 1 {
+                    cx.method_overloads.insert(key, all);
+                }
             }
         }
     }
@@ -1450,11 +1518,13 @@ fn check_program(
     for &id in &class_order {
         let mut anc = cx.struct_info(id).superclass;
         while let Some(pid) = anc {
-            for ((sid, k, l), psig) in &cx.methods {
-                if *sid != pid || !matches!(psig.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter) {
+            let keys = cx.methods.keys().filter(|k| k.0 == pid);
+            for (key, psig) in keys.flat_map(|k| cx.members(k).iter().map(move |s| (k, s))) {
+                if !matches!(psig.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter) {
                     continue;
                 }
-                let own = &cx.methods[&(id, k.clone(), l.clone())];
+                let all = cx.members(&(id, key.1.clone(), key.2.clone()));
+                let Some(own) = cx.counterpart(psig, all) else { continue };
                 let entry = overrides.entry(psig.symbol.clone()).or_default();
                 if own.symbol != psig.symbol && !entry.iter().any(|(c, _)| *c == id) {
                     entry.push((id, own.symbol.clone()));
@@ -1736,10 +1806,12 @@ fn check_program(
     for i in 0..cx.structs.len() {
         let id = StructId(i as u32);
         let t = cx.nominal_type(id);
-        if cx.struct_info(id).is_simple_enum() || cx.struct_info(id).builtin.is_some() {
+        if cx.struct_info(id).builtin.is_some() {
             continue;
         }
-        let eq = cx.conforms_to(t, "Equatable").then(|| cx.operator_func("==", t)).flatten().map(|s| s.symbol);
+        // (Enums without payloads are compared as numbers.)
+        let compares = !cx.struct_info(id).is_simple_enum() && cx.conforms_to(t, "Equatable");
+        let eq = compares.then(|| cx.operator_func("==", t)).flatten().map(|s| s.symbol);
         let lt = cx.conforms_to(t, "Comparable").then(|| cx.operator_func("<", t)).flatten().map(|s| s.symbol);
         if eq.is_some() || lt.is_some() {
             operators.insert(id, (eq, lt));
@@ -2252,8 +2324,8 @@ struct Checker {
     getter_methods: bool,
     /// Whether a type has a method `callAsFunction` (callable.rs).
     callable_types: bool,
-    /// Where the variables are that hold property wrappers.
-    wrapped: HashSet<usize>,
+    /// Whether a type may have members it finds out about.
+    dynamic_members: bool,
     /// The functions that take key paths (see `key_paths.rs`).
     path_takers: HashSet<String>,
     /// The stored properties with observers.
@@ -2287,6 +2359,8 @@ struct Checker {
     /// While checking a generic signature with stand-in types: each
     /// parameter's protocols.
     placeholders: HashMap<String, Vec<String>>,
+    /// Whether the type arguments resolved last name one of those.
+    open_args: bool,
     /// Requirements of the `any P` types used so far.
     existentials: HashMap<TyId, Vec<Req>>,
     /// `any P` types whose requirements are being collected (a requirement
@@ -2351,7 +2425,9 @@ struct Checker {
     hashers: Vec<(Type, String)>,
     /// Generic methods, with the generic parameters of their type's
     /// instance; each call instantiates a copy, like a generic function.
-    generic_methods: HashMap<MethodKey, (FuncDecl, HashMap<String, Type>)>,
+    generic_methods: HashMap<MethodKey, GenericMethod>,
+    /// Further ones with the same key.
+    generic_overloads: HashMap<MethodKey, Vec<GenericMethod>>,
     /// Local functions declared in closures, checked (see `stmt`).
     hoisted: Vec<FuncDecl>,
     /// The closure being checked infers an optional result (in `compactMap`).
@@ -2423,6 +2499,8 @@ struct Checker {
     declared_conforms: HashMap<String, Vec<(String, Span)>>,
     /// Where the types' declarations have their names.
     type_places: HashMap<String, Span>,
+    /// What the members that `codable.rs` writes code.
+    coded: codable::Coded,
     /// Types that declare an initializer in their own body.
     own_init: HashSet<String>,
     /// What the program's own methods are called.
@@ -2622,7 +2700,18 @@ impl Checker {
                         self.resolve_value_type(a)?
                     });
                 }
-                return self.generic_type(name, types, t.span);
+                if name == metatypes::METATYPE
+                    && types[0].existential_protos().is_some()
+                    && !matches!(&args[0].kind, TypeRefKind::Name(n) if self.param(n).is_some())
+                {
+                    let message = format!("the type of '{}' as a value is not supported yet", types[0]);
+                    return Err(Diagnostic::error(t.span, message));
+                }
+                let open = |n: &String| args.iter().any(|a| standins::mentions(a, n));
+                self.open_args = self.placeholders.keys().any(open);
+                let r = self.generic_type(name, types, t.span);
+                self.open_args = false;
+                return r;
             }
             TypeRefKind::Member(outer, member) => {
                 let outer = self.resolve_type(outer)?;
@@ -2672,6 +2761,7 @@ impl Checker {
                 p == constraints::ANY_MEMBER
                     || self.protocols.get(p).is_some_and(|d| d.assoc.iter().any(|a| a.name == member))
                     || (member == "Element" && matches!(p.as_str(), "Sequence" | "IteratorProtocol"))
+                    || (member == "Iterator" && p == "Sequence")
             });
             if !has {
                 return Err(Diagnostic::error(t.span, format!("'{member}' is not a member type of type '{base}'")));
@@ -2685,6 +2775,10 @@ impl Checker {
         }
         if let Some((base, member)) = name.rsplit_once('.') {
             let bt = self.resolve_type(&TypeRef { kind: TypeRefKind::Name(base.to_string()), span: t.span })?;
+            // (`T.Iterator.Element`: the stand-ins say whether it is there.)
+            if bt == Type::Int && base.split_once('.').is_some_and(|(first, _)| self.placeholders.contains_key(first)) {
+                return Ok(Type::Int);
+            }
             return self.member_type(bt, member, t.span);
         }
         if name == "Self" {
@@ -2734,6 +2828,20 @@ impl Checker {
                         && let Some(at) = self.assoc_binding(id, other)?
                     {
                         return Ok(at);
+                    }
+                    if let Some(id) = self.sig_owner.or(self.self_ctx.map(|c| c.0)).or(self.static_ctx)
+                        && ["Element", "Iterator", "Index"].contains(&other)
+                        && let Ok(at) = self.member_type(self.nominal_type(id), other, t.span)
+                    {
+                        return Ok(at);
+                    }
+                    // (No type is made for the signature of a template.)
+                    if ["Element", "Iterator", "Index"].contains(&other)
+                        && !self.placeholders.is_empty()
+                        && let Some(id) = self.sig_owner
+                        && ["Sequence", "IteratorProtocol"].iter().any(|p| self.conforms_to(self.nominal_type(id), p))
+                    {
+                        return Ok(Type::Unknown);
                     }
                     if let Some(d) = self.unbound_member(t.span, other) {
                         return Err(d);
@@ -2907,21 +3015,28 @@ impl Checker {
             let key = (id, member_key(m.kind, &sig.name), sig.labels.clone());
             if let Some(first) = self.methods.get(&key) {
                 // Methods and initializers (not properties) can be overloaded
-                // by parameter type, except methods in classes, where
-                // overriding would have to tell the overloads apart.
+                // by parameter type.
                 let all = self.method_overloads.get(&key).cloned().unwrap_or_else(|| vec![first.clone()]);
                 let subscript = is_named(&m.name, "subscript") && matches!(m.kind, FuncKind::Getter | FuncKind::Setter);
+                // Two of a protocol's are the same in this type: the first.
+                if self.default_of.contains_key(&m.name_span.start)
+                    && all.iter().any(|s| s.params == sig.params && s.ret == sig.ret)
+                    && all.iter().any(|s| s.decl != sig.decl)
+                {
+                    sig.symbol = format!("{}__o{}", sig.symbol, self.counter);
+                    self.counter += 1;
+                    m.symbol = sig.symbol.clone();
+                    self.all_sigs.insert(sig.symbol.clone(), sig);
+                    continue;
+                }
                 if !(matches!(m.kind, FuncKind::Normal | FuncKind::Static | FuncKind::Init) || subscript)
-                    || all.iter().any(|s| s.params == sig.params)
+                    || all.iter().any(|s| s.params == sig.params && (subscript || s.ret == sig.ret))
                 {
                     return Err(redeclared::redeclaration(&sig.name, Some(&sig.labels), m.name_span));
                 }
                 let init = m.kind == FuncKind::Init || is_named(&m.name, FAILABLE);
-                if self.struct_info(id).is_class && !self.struct_info(id).noncopyable && !init {
-                    return Err(Diagnostic::error(
-                        m.name_span,
-                        format!("overloading '{}' by parameter type is not supported in classes yet", sig.display()),
-                    ));
+                if self.struct_info(id).is_class && !init {
+                    declared.push((key.clone(), m.is_override, m.name_span, m.kind, m.name.clone()));
                 }
                 sig.symbol = format!("{}__o{}", sig.symbol, all.len());
                 m.symbol = sig.symbol.clone();
@@ -3411,7 +3526,8 @@ impl Checker {
             if self.methods.contains_key(&(id, member_key(FuncKind::Getter, name), vec![])) {
                 return Some(Resolved::SelfField);
             }
-            if self.is_builtin_property(id, name) {
+            let hashes = name == "hashValue" && self.is_hashable(self.nominal_type(id));
+            if hashes || self.is_builtin_property(id, name) {
                 return Some(Resolved::SelfField);
             }
         }
@@ -3585,7 +3701,10 @@ impl Checker {
         self.type_params = saved;
         let sig = r?;
         noncopyable_generic_params(&f)?;
-        let same = self.generic_funcs.get(&f.name).is_some_and(|v| v.iter().any(|g| param_labels(g) == sig.labels));
+        let same = self
+            .generic_funcs
+            .get(&f.name)
+            .is_some_and(|v| v.iter().any(|g| param_labels(g) == sig.labels && overloads::repeats(g, &f)));
         if same {
             return Err(redeclared::redeclaration(&sig.name, Some(&sig.labels), f.name_span));
         }
@@ -3635,8 +3754,13 @@ impl Checker {
             let sig = r?;
             noncopyable_generic_params(&m)?;
             let key = (id, member_key(m.kind, &m.name), sig.labels.clone());
-            if self.generic_methods.contains_key(&key) {
-                return Err(redeclared::redeclaration(&sig.name, Some(&sig.labels), m.name_span));
+            if let Some((first, _)) = self.generic_methods.get(&key) {
+                let more = self.generic_overloads.get(&key).into_iter().flatten().map(|m| &m.0);
+                if [first].into_iter().chain(more).any(|g| overloads::repeats(g, &m)) {
+                    return Err(redeclared::redeclaration(&sig.name, Some(&sig.labels), m.name_span));
+                }
+                self.generic_overloads.entry(key).or_default().push((m, outer.clone()));
+                continue;
             }
             self.generic_methods.insert(key, (m, outer.clone()));
         }
@@ -3659,11 +3783,30 @@ impl Checker {
     /// Whether a call with these arguments is one of the generic method
     /// `key`, since no other method of that name takes them.
     fn takes_generic(&mut self, key: &MethodKey, args: &[Arg], span: Span) -> bool {
-        self.generic_owner(key).is_some()
+        let all = self.generic_candidates(key);
+        !all.is_empty()
             && !self.methods.get(key).cloned().is_some_and(|sig| {
-                let sig = self.overload(key, sig, args, span);
-                sig.is_ok_and(|s| self.check_args(&mut args.to_vec(), &s).is_ok())
+                let sig = self.overload(key, sig, args, None, span);
+                sig.is_ok_and(|s| {
+                    self.check_args(&mut args.to_vec(), &s).is_ok() && !self.prefers_generic(&s, &all, args, None, span)
+                })
             })
+    }
+
+    /// The generic methods `key`: of the type that declares the first.
+    fn generic_candidates(&self, key: &MethodKey) -> Vec<overloads::Candidate> {
+        let Some(id) = self.generic_owner(key) else { return Vec::new() };
+        let key = (id, key.1.clone(), key.2.clone());
+        let more = self.generic_overloads.get(&key).into_iter().flatten();
+        [&self.generic_methods[&key]]
+            .into_iter()
+            .chain(more)
+            .map(|(decl, outer)| overloads::Candidate {
+                decl: decl.clone(),
+                owner: Some((id, decl.mutating)),
+                outer: outer.clone(),
+            })
+            .collect()
     }
 
     /// Checks the generic methods of the class `id` against those that it
@@ -3704,10 +3847,11 @@ impl Checker {
         expected: Option<Type>,
         span: Span,
     ) -> Result<Option<FuncSig>> {
-        let Some(id) = self.generic_owner(key) else { return Ok(None) };
-        let (decl, outer) = self.generic_methods[&(id, key.1.clone(), key.2.clone())].clone();
-        let owner = Some((id, decl.mutating));
-        let symbol = self.instantiate_in(&decl, owner, &outer, args, expected, span)?;
+        let all = self.generic_candidates(key);
+        if all.is_empty() {
+            return Ok(None);
+        }
+        let symbol = self.generic_call(&all, args, expected, span)?;
         Ok(Some(self.all_sigs[&symbol].clone()))
     }
 
@@ -3795,6 +3939,10 @@ impl Checker {
                     if unify(r, want, &names, &mut told, span, &self.instance_args).is_ok() {
                         hint = self.partial_type(&p.ty, &names, &told).filter(|t| !has_unknown(*t));
                     }
+                }
+                if hint.is_none() && is_literal_expr(&a.value) {
+                    self.type_params = saved_params.clone();
+                    hint = self.literal_hint(decl, args, p, expected, &bound);
                 }
                 if empty && hint.is_none() {
                     unknown.get_or_insert(a.value.span);
@@ -3918,13 +4066,20 @@ impl Checker {
         span: Span,
     ) -> Result<String> {
         let types: Vec<Type> = decl.generics.iter().map(|g| bound[&g.name]).collect();
-        self.check_assoc_reqs(&format!("global function '{}'", decl.name), &decl.generics, outer, &bound, span)?;
+        // (A method's can name associated types of its owner.)
+        let around = self.sig_owner;
+        self.sig_owner = owner.map(|o| o.0).or(around);
+        let met =
+            self.check_assoc_reqs(&format!("global function '{}'", decl.name), &decl.generics, outer, &bound, span);
+        self.sig_owner = around;
+        met?;
         let labels = param_labels(decl);
         let name = match owner {
             Some((id, _)) => format!("{}.{}", self.struct_info(id).name, member_key(decl.kind, &decl.name)),
             None => decl.name.clone(),
         };
-        let key = (name, labels, types);
+        // (Others can have the same name and labels.)
+        let key = (format!("{name}@{}", decl.name_span.start), labels, types);
         if let Some(sym) = self.instances.get(&key) {
             return Ok(sym.clone());
         }
@@ -3955,9 +4110,6 @@ impl Checker {
     fn generic_type(&mut self, name: &str, types: Vec<Type>, span: Span) -> Result<Type> {
         if name == metatypes::METATYPE {
             self.has_metatypes = true;
-            if let Some(t) = types.first().filter(|t| t.existential_protos().is_some()) {
-                return Err(Diagnostic::error(span, format!("the type of '{t}' as a value is not supported yet")));
-            }
         }
         // (Their results are `Void`.)
         let results = ["Task", "__ThrowingTask", "CheckedContinuation", "UnsafeContinuation"].contains(&name);
@@ -4068,8 +4220,12 @@ impl Checker {
                 )
                 .with_note(format!("declare it as '{}: ~Copyable'", g.name)));
             }
+            // (An `Int` may stand for a parameter that conforms, as in
+            // `f<T: P>(_: G<T>)` and the library's `Slice<Self>`.)
+            let stands =
+                self.open_args || !self.placeholders.is_empty() && t == Type::Int && stdlib::is_library(g.span);
             for (c, _) in &g.constraints {
-                if !self.conforms_to(t, c) {
+                if !stands && !self.conforms_to(t, c) {
                     let span = if stdlib::is_library(span) { self.user_span } else { span };
                     let message = if self.user_classes.contains(c) {
                         format!("'{name}' requires that '{t}' inherit from '{c}'")
@@ -4664,7 +4820,7 @@ impl Checker {
         let mut from = Some(id);
         while let Some(t) = from.filter(|_| !self.generic_methods.is_empty()) {
             let of = |(k, _): &(&MethodKey, _)| k.0 == t && k.1 == key;
-            let mut own: Vec<&FuncDecl> = self.generic_methods.iter().filter(of).map(|(_, m)| &m.0).collect();
+            let mut own: Vec<&FuncDecl> = self.all_generic_methods().filter(of).map(|(_, m)| &m.0).collect();
             own.sort_by_key(|m| m.name_span.start);
             all.extend(own);
             from = self.struct_info(t).superclass.filter(|_| !is_named(key, "init"));
@@ -4820,6 +4976,14 @@ impl Checker {
     }
 
     fn func_body(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>) -> Result<()> {
+        let r = self.own_func_body(f, owner);
+        match owner {
+            Some((id, _)) if r.is_err() && stdlib::is_library(f.name_span) => r.map_err(|d| self.not_codable(f, id, d)),
+            _ => r,
+        }
+    }
+
+    fn own_func_body(&mut self, f: &mut FuncDecl, owner: Option<(StructId, bool)>) -> Result<()> {
         let sig = self.signature(f, owner)?;
         if sig.extern_c.is_some() {
             return Ok(());
@@ -5086,6 +5250,10 @@ impl Checker {
             Some(v) if self.branch_types.contains_key(&v.unique) => Some(v.ty),
             _ => return Ok(()),
         };
+        if n.starts_with("$built") && known.is_some() {
+            // (What a result builder gives. It need not say its type again.)
+            return Ok(());
+        }
         let saved = self.boxed.clone();
         let t = self.expr(&mut value.clone(), None)?.as_value();
         self.boxed = saved;
@@ -5108,13 +5276,21 @@ impl Checker {
     }
 
     /// Notes the type that the branches of `s` gave the variable before it.
-    fn settle_branch_var(&self, var: Option<&mut Stmt>) -> Result<()> {
-        if let Some(Stmt { kind: StmtKind::VarDecl { name, name_span, ty: None, init: None, resolved, .. }, .. }) = var
-        {
-            let Some(&t) = self.branch_types.get(name.as_str()) else {
+    fn settle_branch_var(&mut self, var: Option<&mut Stmt>) -> Result<()> {
+        let Some(Stmt { kind: StmtKind::VarDecl { name, name_span, ty: None, init, resolved, .. }, .. }) = var else {
+            return Ok(());
+        };
+        match (self.branch_types.get(name.as_str()), init) {
+            (Some(&t), init) if *resolved == Type::Unknown => {
+                *resolved = t;
+                if let Some(list) = init {
+                    self.expr(list, Some(t))?;
+                }
+            }
+            (None, None) => {
                 return Err(Diagnostic::error(*name_span, "a variable without any value is not supported"));
-            };
-            *resolved = t;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -5160,7 +5336,9 @@ impl Checker {
                     None => None,
                 };
                 let branches = self.branch_vars.contains(&name_span.start);
-                if init.is_none() && branches && annotated.is_none() {
+                // (With a value it is the list that a loop adds to.)
+                let list = matches!(init, Some(Expr { kind: ExprKind::ArrayLit(all), .. }) if all.is_empty());
+                if (init.is_none() || list) && branches && annotated.is_none() {
                     // The first branch gives the type (see `Assign`).
                     *name = self.declare(name, *name_span, Type::Unknown, *mutable)?;
                     if !*mutable {
@@ -5429,6 +5607,7 @@ impl Checker {
                 {
                     return Err(Diagnostic::error(target.span.to(value.span), "assigning a variable to itself"));
                 }
+                self.rewrite_dynamic_member(target);
                 if let Some(set) = self.set_key_path(target, *op, value)? {
                     s.kind = set.kind;
                     return self.stmt(s).map_err(|mut d| {
@@ -5874,16 +6053,12 @@ impl Checker {
         let StmtKind::ForEach { vars, tuple, seq, body, .. } = &mut s.kind else { unreachable!() };
         allow_slice(seq);
         // `for i in a.indices` iterates over `0..<a.count`.
-        // (Other types' `indices`, as the library's `InlineArray` and
-        // `Span` have, are sequences.)
-        if let ExprKind::Member(base, field, fspan) = &mut seq.kind
+        // (Other types' `indices` are sequences.)
+        if let ExprKind::Member(base, field, _) = &mut seq.kind
             && field == "indices"
-            && !matches!(self.expr(&mut base.clone(), None), Ok(Type::Struct(_) | Type::Class(_)))
+            && self.expr(&mut base.clone(), None).map_or(true, |t| t.array_elem().is_some())
         {
-            let bt = self.expr(base, None)?;
-            if bt.array_elem().is_none() {
-                return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member 'indices'")));
-            }
+            self.expr(base, None)?;
             if *tuple {
                 return Err(Diagnostic::error(s.span, "a range's elements are integers, not tuples"));
             }
@@ -6087,7 +6262,7 @@ impl Checker {
                 ),
             ));
         };
-        let sig = self.overload(&key, sig, &args, span)?;
+        let sig = self.overload(&key, sig, &args, None, span)?;
         self.check_args(&mut args, &sig)?;
         e.kind = ExprKind::Call {
             callee: Callee::Method(base, name, span),
@@ -6560,6 +6735,7 @@ impl Checker {
             self.static_subscript(e);
         }
         self.name_type_exprs(e)?;
+        self.rewrite_dynamic_member(e);
         self.generic_base(e, expected)?;
         self.touch_default(e);
         self.rewrite_zip(e);
@@ -6575,6 +6751,9 @@ impl Checker {
         }
         if let Some(t) = self.own_operation(e, expected)? {
             return Ok(t);
+        }
+        if self.is_super_subscript(e) {
+            return self.super_subscript(e);
         }
         let ty = match &mut e.kind {
             ExprKind::Try(kind, x) => self.try_expr(*kind, x, expected)?,
@@ -7163,8 +7342,8 @@ impl Checker {
                 }
                 if matches!(bt, Type::Existential(_)) {
                     let (field, at) = (field.clone(), *fspan);
-                    let Some((slot, r)) = self.existential_member(bt, &field, FuncKind::Getter, &[])? else {
-                        let Some(sig) = self.opened_member(bt, &field, None, at)? else {
+                    let Some((slot, r)) = self.existential_member(bt, &field)? else {
+                        let Some(sig) = self.opened_member(bt, &field, None, (&[], None), at)? else {
                             return Err(self.no_existential_member(bt, &field, FuncKind::Getter, at));
                         };
                         let value = std::mem::replace(&mut **base, Expr::new(ExprKind::Nil, at));
@@ -8058,6 +8237,10 @@ impl Checker {
                 "'subscript(_:)' is unavailable: cannot subscript String with an integer range, use a String.Index range instead",
             ));
         }
+        if !of_slice && matches!(bt, Type::Struct(_) | Type::Enum(_) | Type::Class(_)) {
+            self.type_slice(e, bt)?;
+            return self.expr(e, None);
+        }
         if bt.array_elem().is_none() && !of_slice {
             return Err(Diagnostic::error(span, format!("value of type '{bt}' has no subscripts")));
         }
@@ -8313,6 +8496,11 @@ impl Checker {
                 }
                 Type::Struct(id) | Type::Class(id) | Type::Enum(id) => *n = self.struct_info(id).name.clone(),
                 t if t.is_numeric() || matches!(t, Type::String | Type::Bool | Type::Character) => *n = t.to_string(),
+                // `T(from: decoder)` of an array.
+                _ if args.iter().any(|a| a.label.is_some()) => {
+                    let ty = TypeRef { kind: TypeRefKind::Name(std::mem::take(n)), span: *nspan };
+                    *callee = Callee::Type(ty);
+                }
                 _ => {}
             }
         }
@@ -8353,9 +8541,6 @@ impl Checker {
         }
         if self.foundation {
             stdlib::foundation_call(e)?;
-            if self.json_call(e)? {
-                return self.call(e, expected);
-            }
         }
         if self.bytes_call(e)? {
             return self.call(e, expected);
@@ -8452,13 +8637,11 @@ impl Checker {
                             self.generic_method_call(&(pid, name.clone(), labels.clone()), args, expected, span)?
                         }
                     };
-                    let plain = || self.methods.get(&(pid, name.clone(), labels.clone())).cloned();
-                    let Some(sig) = generic.or_else(plain) else {
-                        return Err(self.no_method(pid, &name, &labels, nspan, span));
-                    };
-                    let sig = match is_init {
-                        true => self.overload(&(pid, name.clone(), labels.clone()), sig, args, span)?,
-                        false => sig,
+                    let key = (pid, name.clone(), labels.clone());
+                    let sig = match (generic, self.methods.get(&key).cloned()) {
+                        (Some(sig), _) => sig,
+                        (None, Some(sig)) => self.overload(&key, sig, args, expected, span)?,
+                        (None, None) => return Err(self.no_method(pid, &name, &labels, nspan, span)),
                     };
                     if is_init && own.is_none() && self.is_convenience(sig.decl) {
                         let class = &self.struct_info(pid).name;
@@ -8493,7 +8676,7 @@ impl Checker {
                         return Ok(sig.ret);
                     }
                     if let Some(sig) = self.methods.get(&key).cloned() {
-                        let sig = self.overload(&key, sig, args, span)?;
+                        let sig = self.overload(&key, sig, args, expected, span)?;
                         self.check_args(args, &sig)?;
                         *target = CallTarget::Func(sig.symbol.clone());
                         e.ty = sig.ret;
@@ -8657,40 +8840,35 @@ impl Checker {
                 }
                 if matches!(rt, Type::Existential(_)) {
                     let (name, nspan) = (name.clone(), *name_span);
-                    let Some((slot, r)) = self.existential_member(rt, &name, FuncKind::Normal, &labels)? else {
-                        let Some(sig) = self.opened_member(rt, &name, Some(&labels), nspan)? else {
+                    let mut all = self.existential_methods(rt, &name, &labels)?;
+                    // (One beyond the table may suit better.)
+                    if !all.is_empty()
+                        && self.has_opened(rt, &name, &labels)
+                        && !all.iter().any(|s| self.check_args(&mut args.clone(), s).is_ok())
+                    {
+                        all.clear();
+                    }
+                    if all.is_empty() {
+                        let Some(sig) = self.opened_member(rt, &name, Some(&labels), (args, expected), nspan)? else {
                             return Err(self.no_existential_member(rt, &name, FuncKind::Normal, nspan));
                         };
                         let value = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, nspan));
                         *e = self.opened_with(&sig, value, &name, &labels, std::mem::take(args), e.span)?;
                         return Ok(e.ty);
-                    };
-                    let sig = FuncSig {
-                        name: name.clone(),
-                        labels: r.labels.clone(),
-                        params: r.params.clone(),
-                        ret: r.ret,
-                        owner: None,
-                        kind: FuncKind::Normal,
-                        decl: Span::default(),
-                        symbol: String::new(),
-                        defaults: vec![None; r.params.len()],
-                        inouts: vec![false; r.params.len()],
-                        escaping: vec![true; r.params.len()],
-                        captures: Vec::new(),
-                        passing: vec![Passing::Value; r.params.len()],
-                        rethrows: false,
-                        owned: vec![false; r.params.len()],
-                        consuming_self: false,
-                        throws: r.throws,
-                        extern_c: None,
-                        delegates: false,
-                        is_async: false,
+                    }
+                    let sig = match all.len() {
+                        1 => all.remove(0),
+                        _ => self.pick_overload(&name, args, all, expected, span)?,
                     };
                     self.check_args(args, &sig)?;
+                    // (Its symbol says where it is in the table.)
+                    let slot: usize = sig.symbol.parse().unwrap();
+                    if self.existential_reqs(rt)?[slot].implicit {
+                        self.implicit_requirement(rt, slot);
+                    }
                     *target = CallTarget::Witness(slot);
-                    e.ty = r.ret;
-                    return Ok(r.ret);
+                    e.ty = sig.ret;
+                    return Ok(sig.ret);
                 }
                 // `raw.assumingMemoryBound(to: T.self)`,
                 // `raw.bindMemory(to: T.self, capacity: n)`: a typed pointer
@@ -8704,7 +8882,7 @@ impl Checker {
                         if name == "bindMemory" { &[Some("to"), Some("capacity")] } else { &[Some("to")] };
                     expect_args(&name, args, want, span)?;
                     let tr = match &args[0].value.kind {
-                        ExprKind::Member(base, m, _) if m == "self" => json::type_ref_of(base),
+                        ExprKind::Member(base, m, _) if m == "self" => type_refs::type_ref_of(base),
                         _ => None,
                     };
                     let Some(tr) = tr else {
@@ -8945,7 +9123,7 @@ impl Checker {
                 }
                 if rt.array_elem().is_some() {
                     let (name, nspan) = (name.clone(), *name_span);
-                    let (op, ret) = self.array_method(recv, &name, nspan, args, span, rt)?;
+                    let (op, ret) = self.array_method(recv, &name, nspan, args, span, rt, expected)?;
                     *target = CallTarget::Builtin(op);
                     e.ty = ret;
                     return Ok(ret);
@@ -9253,8 +9431,11 @@ impl Checker {
         let name = match self.self_ctx.map(|c| c.0).or(self.static_ctx) {
             Some(id) if name == "Self" && self.lookup(&name).is_none() => {
                 let info = self.struct_info(id);
-                if info.builtin.is_some() && info.type_args.is_some() {
-                    *callee = Callee::Type(TypeRef { kind: TypeRefKind::Name(name), span: name_span });
+                if info.builtin.is_some() {
+                    *callee = match info.type_args {
+                        Some(_) => Callee::Type(TypeRef { kind: TypeRefKind::Name(name), span: name_span }),
+                        None => Callee::Name(info.name.clone(), name_span),
+                    };
                     return self.call(e, expected);
                 }
                 self.dynamic_init = self.is_open_class(id);
@@ -9292,8 +9473,9 @@ impl Checker {
 
         // The built-in methods of an extended type, by themselves. (`max(a,
         // b)` stays the function.)
-        if self.self_ctx.is_some_and(|(id, _)| self.is_builtin_method(id, &name))
-            && !(matches!(name.as_str(), "min" | "max") && args.len() > 1)
+        if self.self_ctx.is_some_and(|(id, _)| {
+            self.is_builtin_method(id, &name) || self.is_sequence_method(id, &name) || self.is_library_method(id, &name)
+        }) && !(matches!(name.as_str(), "min" | "max") && args.len() > 1)
         {
             *callee = Callee::Method(Box::new(Expr::new(ExprKind::SelfRef, name_span)), name, name_span);
             return self.call(e, expected);
@@ -9327,7 +9509,8 @@ impl Checker {
         if let Some(id) = self.static_ctx
             && let Some(sig) = self.methods.get(&(id, member_key(FuncKind::Static, &name), labels.clone())).cloned()
         {
-            let sig = self.overload(&(id, member_key(FuncKind::Static, &name), labels.clone()), sig, args, span)?;
+            let sig =
+                self.overload(&(id, member_key(FuncKind::Static, &name), labels.clone()), sig, args, expected, span)?;
             self.check_args(args, &sig)?;
             *target = CallTarget::Func(sig.symbol.clone());
             e.ty = sig.ret;
@@ -9338,7 +9521,7 @@ impl Checker {
         if let Some((id, in_mutating)) = self.self_ctx
             && let Some(sig) = self.methods.get(&(id, name.clone(), labels.clone())).cloned()
         {
-            let sig = self.overload(&(id, name.clone(), labels.clone()), sig, args, span)?;
+            let sig = self.overload(&(id, name.clone(), labels.clone()), sig, args, expected, span)?;
             let mutating = sig.owner.unwrap().1;
             if (mutating || self.nc_mutating.contains(&sig.symbol)) && !in_mutating {
                 return Err(Diagnostic::error(
@@ -9449,7 +9632,7 @@ impl Checker {
                     }
                     return Err(d);
                 };
-                let sig = self.overload(&(id, sig.name.clone(), labels.clone()), sig.clone(), args, span)?;
+                let sig = self.overload(&(id, sig.name.clone(), labels.clone()), sig.clone(), args, expected, span)?;
                 if dynamic {
                     self.check_dynamic_init(id, &sig, name_span)?;
                 }
@@ -9528,12 +9711,26 @@ impl Checker {
 
         self.fill_func_defaults(&name, args, &mut labels);
         let mut cands: Vec<FuncSig> = self.funcs_named(&name).filter(|s| s.labels == labels).cloned().collect();
-        let generic = match cands.is_empty() {
-            true => self.generics_named(&name).find(|f| param_labels(f) == labels).cloned(),
-            false => None,
-        };
-        if let Some(decl) = generic {
-            let symbol = self.instantiate(&decl, args, expected, name_span)?;
+        let mut generic: Vec<overloads::Candidate> = self
+            .generics_named(&name)
+            .filter(|f| param_labels(f) == labels)
+            .map(|f| overloads::Candidate { decl: f.clone(), owner: None, outer: HashMap::new() })
+            .collect();
+        if !cands.is_empty() && !generic.is_empty() {
+            let plain = match cands.len() {
+                1 => Ok(cands[0].clone()),
+                _ => self.pick_overload(&name, args, cands.clone(), expected, span),
+            };
+            let fits = plain.is_ok_and(|s| {
+                self.check_args(&mut args.to_vec(), &s).is_ok()
+                    && !self.prefers_generic(&s, &generic, args, expected, name_span)
+            });
+            if fits {
+                generic.clear();
+            }
+        }
+        if !generic.is_empty() {
+            let symbol = self.generic_call(&generic, args, expected, name_span)?;
             let sig = self.all_sigs[&symbol].clone();
             self.check_args(args, &sig)?;
             *target = CallTarget::Func(symbol);
@@ -9543,7 +9740,7 @@ impl Checker {
         let sig = match cands.len() {
             0 => None,
             1 => cands.pop(),
-            _ => Some(self.pick_overload(&name, args, cands, span)?),
+            _ => Some(self.pick_overload(&name, args, cands, expected, span)?),
         };
         let Some(sig) = sig else {
             if let Some(Resolved::Var(v)) = self.lookup(&name) {
@@ -9628,7 +9825,7 @@ impl Checker {
             false => self.methods.get(&key).cloned(),
         };
         let sig = match plain {
-            Some(sig) => self.overload(&key, sig, args, span)?,
+            Some(sig) => self.overload(&key, sig, args, expected, span)?,
             None => match self.generic_method_call(&key, args, expected, span)? {
                 Some(sig) => sig,
                 None => return Err(self.no_method(id, name, &labels, *name_span, span)),
@@ -9653,45 +9850,80 @@ impl Checker {
     /// wins (so `f(1)` prefers `f(_: Int)` over `f(_: Double)`).
     /// The method under `key` with these parameter types (one of its
     /// overloads, if it has any).
-    pub(crate) fn method_with_params(&self, key: &MethodKey, params: &[Type]) -> Option<&FuncSig> {
+    pub(crate) fn method_with_params(&self, key: &MethodKey, params: &[Type], ret: Type) -> Option<&FuncSig> {
         match self.method_overloads.get(key) {
-            Some(all) => all.iter().find(|s| s.params == params),
+            Some(all) => {
+                let same = |s: &&FuncSig| s.params == params;
+                all.iter().filter(same).find(|s| s.ret == ret).or_else(|| all.iter().find(same))
+            }
             None => self.methods.get(key),
         }
     }
 
+    /// All the methods under `key`, which differ in their types.
+    fn members(&self, key: &MethodKey) -> &[FuncSig] {
+        match self.method_overloads.get(key) {
+            Some(all) => all,
+            None => self.methods.get(key).map_or(&[], std::slice::from_ref),
+        }
+    }
+
+    /// Which of `others`, the members of a superclass or subclass with the
+    /// same name and labels, `sig` overrides or is overridden by.
+    fn counterpart<'a>(&self, sig: &FuncSig, others: &'a [FuncSig]) -> Option<&'a FuncSig> {
+        // (There is one property with a name.)
+        if matches!(sig.kind, FuncKind::Getter | FuncKind::Setter | FuncKind::StaticGetter)
+            && !is_named(&sig.name, "subscript")
+        {
+            return others.first();
+        }
+        let related = |a: Type, b: Type| matches!((a, b), (Type::Class(a), Type::Class(b)) if self.is_subclass(a, b) || self.is_subclass(b, a));
+        let same = |s: &&FuncSig| s.params == sig.params;
+        (others.iter().find(|s| s.symbol == sig.symbol || s.decl == sig.decl))
+            .or_else(|| others.iter().filter(same).find(|s| s.ret == sig.ret))
+            .or_else(|| others.iter().filter(same).find(|s| related(s.ret, sig.ret)))
+    }
+
     /// A method's signature for these arguments, if it is overloaded.
-    fn overload(&mut self, key: &MethodKey, sig: FuncSig, args: &[Arg], span: Span) -> Result<FuncSig> {
+    fn overload(
+        &mut self,
+        key: &MethodKey,
+        sig: FuncSig,
+        args: &[Arg],
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<FuncSig> {
         match self.method_overloads.get(key).cloned() {
-            Some(all) => self.pick_overload(&sig.name, args, all, span),
+            Some(all) => self.pick_overload(&sig.name, args, all, expected, span),
             None => Ok(sig),
         }
     }
 
-    fn pick_overload(&mut self, name: &str, args: &[Arg], mut cands: Vec<FuncSig>, span: Span) -> Result<FuncSig> {
+    fn pick_overload(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+        mut cands: Vec<FuncSig>,
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<FuncSig> {
         let hidden = |s: &FuncSig| self.hidden_member(s, span.start).is_some();
         if !cands.iter().all(hidden) {
             cands.retain(|s| !hidden(s));
         }
         cands.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-        let natural: Vec<Option<Type>> = args
-            .iter()
-            .map(|a| match a.value.kind {
-                ExprKind::Closure(_) | ExprKind::InOut(_) => None,
-                _ => self.expr(&mut a.value.clone(), None).ok(),
-            })
-            .collect();
+        let natural = self.natural_types(args);
         let mut best: Vec<(usize, FuncSig)> = Vec::new();
         for c in cands.iter() {
-            if self.check_args(&mut args.to_vec(), c).is_err() {
-                continue;
+            if self.check_args(&mut args.to_vec(), c).is_ok() {
+                best.push((natural.iter().zip(&c.params).filter(|(n, p)| **n == Some(**p)).count(), c.clone()));
             }
-            let score = natural.iter().zip(&c.params).filter(|(n, p)| **n == Some(**p)).count();
-            match best.first() {
-                Some((s, _)) if *s > score => {}
-                Some((s, _)) if *s == score => best.push((score, c.clone())),
-                _ => best = vec![(score, c.clone())],
-            }
+        }
+        self.giving(&mut best, expected);
+        let most = best.iter().map(|b| b.0).max();
+        best.retain(|b| Some(b.0) == most);
+        if best.iter().any(|(_, s)| Some(s.ret) == expected) {
+            best.retain(|(_, s)| Some(s.ret) == expected);
         }
         // A module's own functions hide others with the same types.
         if best.len() > 1 && self.module_overloads.contains_key(name) {
@@ -9751,6 +9983,7 @@ impl Checker {
 
     /// Type-checks a call of a built-in array method; returns the builtin's
     /// name and the result type.
+    #[allow(clippy::too_many_arguments)]
     fn array_method(
         &mut self,
         recv: &Expr,
@@ -9759,8 +9992,9 @@ impl Checker {
         args: &mut [Arg],
         span: Span,
         at: Type,
+        expected: Option<Type>,
     ) -> Result<(String, Type)> {
-        if let Some(r) = self.array_closure_method(recv, name, args, at)? {
+        if let Some(r) = self.array_closure_method(recv, name, args, at, expected)? {
             return Ok(r);
         }
         if name == "append"
@@ -9834,6 +10068,7 @@ impl Checker {
         name: &str,
         args: &mut [Arg],
         at: Type,
+        expected: Option<Type>,
     ) -> Result<Option<(String, Type)>> {
         let elem = at.array_elem().unwrap();
         let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
@@ -9856,16 +10091,18 @@ impl Checker {
                 (if name == "sort" { "sortBy" } else { "sortedBy" }, Type::func(vec![elem, elem], Type::Bool))
             }
             ("reduce", [None, None]) => {
-                // `[1.5, 2].reduce(0, +)`: an integer literal takes a
-                // floating-point element type, and any number type if the
-                // elements are added to it.
+                // `[1.5, 2].reduce(0, +)`: a literal takes the element type
+                // if the elements are added to it, or if it is an integer
+                // and the function wants no `Int`.
                 let float = matches!(elem, Type::Double | Type::Float);
-                let takes = match args[0].value.kind {
-                    ExprKind::Int(_) => float || combines(&args[1].value),
-                    ExprKind::Float(_) => float && combines(&args[1].value),
-                    _ => false,
+                let expected = expected.map(|t| t.optional_inner().unwrap_or(t)).filter(|t| t.is_numeric());
+                let hint = match args[0].value.kind {
+                    ExprKind::Int(_) | ExprKind::Float(_) if expected.is_some() => expected,
+                    ExprKind::Int(_) if elem.is_numeric() && combines(&args[1].value) => Some(elem),
+                    ExprKind::Int(_) if float && !self.reduces_to_int(&args[1].value, elem) => Some(elem),
+                    ExprKind::Float(_) if float && combines(&args[1].value) => Some(elem),
+                    _ => None,
                 };
-                let hint = (elem.is_numeric() && takes).then_some(elem);
                 let rt = self.value(&mut args[0].value, hint)?;
                 if rt == Type::Nil {
                     return Err(Diagnostic::error(args[0].value.span, "'nil' requires a contextual type"));
@@ -10484,6 +10721,12 @@ impl Checker {
                 });
                 return self.pattern(p, ty);
             }
+            // `case E.a:` for an `any Error`.
+            PatternKind::EnumCase { type_name: Some(n), .. } if ty.existential_protos().is_some() => {
+                let to = TypeRef { kind: TypeRefKind::Name(n.clone()), span: p.span };
+                p.kind = PatternKind::Cast(Box::new(p.clone()), to, [Type::Unknown; 2]);
+                return self.pattern(p, ty);
+            }
             PatternKind::EnumCase { type_name, case, subpatterns, resolved } => {
                 let Type::Enum(id) = ty else {
                     return Err(Diagnostic::error(
@@ -10985,6 +11228,9 @@ impl Checker {
     /// `super.x = value` or `super.x += value` as a call of the setter, if
     /// `x` has one.
     fn set_super(&mut self, target: &Expr, op: AssignOp, value: &Expr) -> Result<Option<Expr>> {
+        if self.is_super_subscript(target) {
+            return self.set_super_subscript(target, op, value).map(Some);
+        }
         let ExprKind::Member(base, field, at) = &target.kind else { return Ok(None) };
         if !matches!(&base.kind, ExprKind::Name(n) if n == "super")
             || self.lookup("super").is_some()
@@ -11181,6 +11427,20 @@ impl Checker {
         };
         self.sequence_iterator(id).is_some()
             && method.is_none_or(|m| !self.methods.keys().any(|k| k.0 == id && k.1 == *m))
+    }
+
+    /// Whether `f` makes an `Int` of one and an `elem`, for `reduce(0, f)`.
+    fn reduces_to_int(&mut self, f: &Expr, elem: Type) -> bool {
+        let want = Type::func(vec![Type::Int, elem], Type::Int);
+        let mut f = f.clone();
+        self.expr(&mut f, Some(want)).is_ok() && self.convert(&mut f, want).is_ok()
+    }
+
+    /// Whether the sequence `id` gets the method `name` from an array.
+    fn is_sequence_method(&self, id: StructId, name: &str) -> bool {
+        SEQUENCE_METHODS.contains(&name)
+            && self.sequence_iterator(id).is_some()
+            && !self.methods.keys().any(|k| k.0 == id && k.1 == name)
     }
 
     /// Whether `e` is `a[i..<j]` on an array.

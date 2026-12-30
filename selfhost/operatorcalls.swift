@@ -299,10 +299,14 @@ extension Checker {
 
     // The rules for where an operator function may be, and what it takes.
     mutating func operatorDecl(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
-        if !isOperator(f.name) || f.nameAt == noPlace {
+        // (The library's generic ones are those of `RangeReplaceableCollection`.)
+        if !isOperator(f.name) || (f.nameAt == noPlace && f.generics.isEmpty) {
             return
         }
         operatorNames[f.name] = true
+        if f.nameAt == noPlace {
+            return
+        }
         let name = operatorSymbol(f.name)
         let unary = name != f.name
         if let o = owner {

@@ -4,6 +4,7 @@ Ackermann
 AngryPhonebook
 Array2D
 ArrayLiteral
+ArrayOfGenericPOD
 ArrayOfGenericRef
 ArrayOfPOD
 ArrayOfRef
@@ -34,9 +35,11 @@ Integrate
 Join
 LinkedList
 Memset
+MirrorTest
 MonteCarloE
 MonteCarloPi
 NIOChannelPipeline
+NaiveRangeReplaceableCollectionConformance
 NopDeinit
 ObjectAllocation
 ObserverClosure
