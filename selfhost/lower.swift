@@ -814,11 +814,28 @@ final class Lower {
         return Val(id: v.id, ty: inner, owned: v.owned, risk: v.risk, origin: v.origin)
     }
 
+    // What the getter `name` gives, of type `t`.
+    func callGetter(_ name: String, _ ids: [Int], _ t: Ty) -> Val {
+        let r = callRaw(name, ids, resultTypes(t, []))
+        return r.isEmpty ? voidVal : Val(id: r[0], ty: t, owned: true)
+    }
+
+    // `v` as a value: `()` if there is none.
+    func asValue(_ v: Val) -> Val {
+        if case .void = v.ty {
+            return Val(id: make(unitType, []), ty: unitType, owned: true)
+        }
+        return v
+    }
+
     // `v` as a `want`, as the checker's `convertible` allows.
     func coerce(_ v: Val, _ want: Ty) throws -> Val {
         var x = v
         if same(v.ty, want) {
             return v
+        }
+        if case .void = v.ty {
+            return try coerce(asValue(v), want)
         }
         if !c.implicitNames.isEmpty, let inner = optionalInner(v.ty), !c.convertible(v.ty, want) {
             // Of something declared `T!`.
@@ -1098,6 +1115,7 @@ final class Lower {
         let d = b.decl
         enterContext(b.owner, b.types)
         c.current = d.nameAt
+        c.function = functionName(d)
         let sig = d.kind == "deinit" ? b.sig : try c.signature(d, b.owner)
         begin(symbol)
         f.needsMain = d.mainActor
@@ -1290,14 +1308,15 @@ final class Lower {
         while let o = from {
             for d in c.typeMembers[o]?.fields ?? [] where d.name == field.name {
                 if let e = d.defaultValue {
-                    let saved = (c.typeParams, c.selfType, c.staticCtx, c.inInit, c.resolveSelf)
+                    let saved = (c.typeParams, c.selfType, c.staticCtx, c.inInit, c.resolveSelf, c.function)
                     c.typeParams = c.typeMembers[o]!.params
                     c.selfType = nil
                     c.resolveSelf = o
+                    c.function = plainMessage(o)
                     c.staticCtx = nil
                     c.inInit = false
                     let v = own(try value(e, t))
-                    (c.typeParams, c.selfType, c.staticCtx, c.inInit, c.resolveSelf) = saved
+                    (c.typeParams, c.selfType, c.staticCtx, c.inInit, c.resolveSelf, c.function) = saved
                     return v
                 }
             }
@@ -1414,6 +1433,7 @@ final class Lower {
         }
         globals.append("global @$error: Int")
         allGlobals = c.scopes[0]
+        c.function = ""
         enterContext(nil, [:])
         c.scopes = [[:]]
         scopes = [Scope()]

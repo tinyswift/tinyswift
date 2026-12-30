@@ -103,7 +103,7 @@ impl Checker {
     /// Checks an operand of `op`: optionals can only be compared.
     pub(super) fn operand_of(&mut self, op: BinOp, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         match op {
-            BinOp::Eq | BinOp::Ne | BinOp::Identical | BinOp::NotIdentical => self.expr(e, expected),
+            BinOp::Eq | BinOp::Ne | BinOp::Identical | BinOp::NotIdentical => self.value(e, expected),
             _ => self.unwrapped(e, expected),
         }
     }

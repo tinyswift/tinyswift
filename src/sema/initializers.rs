@@ -769,11 +769,13 @@ impl Checker {
     }
 
     /// Gives the type `ty` the functions of the requirements `init?` of the
-    /// protocols `all` that its initializers without `?` meet.
+    /// protocols `all` that its initializers without `?` meet, among them the
+    /// memberwise one for `fields`.
     pub(super) fn forward_failable(
         &mut self,
         ty: &str,
         methods: &mut Vec<FuncDecl>,
+        fields: &[FieldDecl],
         all: &[String],
         span: Span,
     ) -> Result<()> {
@@ -783,10 +785,14 @@ impl Checker {
                 let labels = param_labels(r);
                 let same = |m: &&FuncDecl| param_labels(m) == labels;
                 let own = methods.iter().filter(same).find(|m| m.kind == FuncKind::Init && m.throws.is_none());
-                if let Some(own) = own
+                let (params, requires) = match own {
+                    Some(own) => (own.params.clone(), own.requires.clone()),
+                    None => (crate::parser::memberwise_params(fields), Vec::new()),
+                };
+                if params.iter().map(|p| &p.label).eq(&labels)
                     && !methods.iter().filter(same).any(|m| is_named(&m.name, FAILABLE))
                 {
-                    let made = crate::parser::failable_factory(&own.params, None, false, &own.requires, span, span)?;
+                    let made = crate::parser::failable_factory(&params, None, false, &requires, span, span)?;
                     self.forwarded.insert((ty.to_string(), member_key(FuncKind::Static, FAILABLE), labels));
                     methods.push(made);
                 }

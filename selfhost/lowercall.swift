@@ -1381,7 +1381,7 @@ extension Lower {
                 let v = try lower(args[0].value, .array(.sized("UInt8")))
                 return try library(same(v.ty, .named("Data")) ? "__tsStringDecoding" : "__strDecoding", [v])
             }
-            let v = try lower(args[0].value, nil)
+            let v = try valued(args[0].value, nil)
             switch v.ty {
             case .string, .character:
                 return Val(id: v.id, ty: .string, owned: v.owned, risk: v.risk)
@@ -1467,7 +1467,7 @@ extension Lower {
             } else if a.label == "terminator" {
                 end = hold(try value(a.value, .string))
             } else {
-                parts.append(hold(try lower(a.value, nil)))
+                parts.append(hold(try valued(a.value, nil)))
             }
         }
         var line = int(0)

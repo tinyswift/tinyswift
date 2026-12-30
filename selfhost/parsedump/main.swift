@@ -7,7 +7,10 @@
 import Foundation
 
 func parseOne(_ text: String, _ mode: String) -> String {
-    let chars = sourceCharacters(text)
+    // An expression does not start its file, where `#line` would be something
+    // else.
+    let inside = !["--stmts", "--items"].contains(mode)
+    let chars = sourceCharacters(inside ? "= " + text : text)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false, operators: DeclaredOperators(chars))
     var tokens: [Token] = []
     do {
@@ -19,7 +22,7 @@ func parseOne(_ text: String, _ mode: String) -> String {
     }
     do {
         let (files, operators) = try resolveOperators([try parserTokens(tokens)])
-        var parser = Parser(toks: files[0], pos: 0)
+        var parser = Parser(toks: files[0], pos: inside ? 1 : 0)
         parser.operators = operators
         if mode == "--stmts" {
             return blockSexpr(try parser.statements())

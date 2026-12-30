@@ -178,3 +178,10 @@ box.list.append(3)
 box.list += [4]
 print(box)
 people()
+
+// The old value in a string.
+struct Meter {
+    var x = 1 { didSet { print("\(oldValue) -> \(x)") } }
+}
+var meter = Meter()
+meter.x = 5

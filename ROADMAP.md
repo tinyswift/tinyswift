@@ -317,6 +317,17 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `Bool.random()`, `randomElement()`, `shuffled()`, `shuffle()`; splitmix64
   seeded from the clock), `split(separator:maxSplits:omittingEmptySubsequences:)`
   and `split(whereSeparator:)`.
+* ✅ `Hasher`, `hash(into:)` and `hashValue`: types can write their own, and
+  use enums with payloads, optionals, arrays, dictionaries and classes as
+  keys. The compiler clones the hash function per type, so keys that do not
+  write their own cost what they did before.
+* ✅ `RawRepresentable`, `OptionSet` and the `ExpressibleBy...Literal`
+  protocols, written in Swift for both compilers (`src/sema/literals.swift`).
+  Types with a raw value are compared and hashed by it. Not yet: custom
+  `StringInterpolation` types.
+* ✅ `@main`, `#line`, `#function`, `#file`, `#fileID`, `#filePath` and
+  `#column` (as a default argument, the caller's), `()` as a value of type
+  `Void`, and Swift's rules for what a `rethrows` function may throw.
 * ✅ `Set<Element: Hashable>` (a library struct over a dictionary): literals
   (`let s: Set = [1, 2]`), `Set(sequence)`, `insert`/`remove`/`contains`,
   union/intersection/subtracting/symmetricDifference (and the `form`

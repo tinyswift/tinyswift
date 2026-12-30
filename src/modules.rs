@@ -292,6 +292,7 @@ pub struct Mentions {
 /// dependencies, private declarations and names the library's types have
 /// too, there is one namespace, and nothing to do.
 pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
+    program.places = file.places();
     program.file_modules =
         (0..file.file_count()).map(|i| file.file_start(i)).map(|s| (s, file.module_at(s).to_string())).collect();
     if !file.has_dependencies()

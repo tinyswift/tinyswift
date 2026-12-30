@@ -23,6 +23,9 @@ pub(super) const BUILTIN_PROTOCOLS: [&str; 10] = [
     "AnyObject",
 ];
 
+/// What enums with raw values conform to.
+const RAW: &str = "RawRepresentable";
+
 /// Library types that tasks may share.
 const SHARED_HANDLES: [&str; 16] = [
     "__AsyncLet",
@@ -208,6 +211,12 @@ impl Checker {
                         e.conforms.insert(0, (n.clone(), *span));
                         e.raw_type = None;
                     }
+                    if let Some(raw) = &e.raw_type
+                        && !e.conforms.iter().any(|(p, _)| p == RAW)
+                        && self.is_library_protocol(RAW)
+                    {
+                        e.conforms.push((RAW.into(), raw.span));
+                    }
                 }
                 Item::Struct(s) if s.is_class => {
                     if let Some((n, span)) = &s.superclass
@@ -318,7 +327,9 @@ impl Checker {
                 _ => continue,
             };
             let eq_requires = self.condition(&type_name, &conforms, "Equatable");
-            let wants_eq = self.protocol_closure(conforms.into_iter().map(|(p, _)| p)).iter().any(|p| p == "Equatable");
+            let all = self.protocol_closure(conforms.into_iter().map(|(p, _)| p));
+            let compares_raw = self.compares_raw(item, &all);
+            let wants_eq = !compares_raw && all.iter().any(|p| p == "Equatable");
             match item {
                 Item::Struct(s) if self.extended_builtins.contains(&s.name) => {}
                 Item::Struct(s) if wants_eq && !s.is_class && !has_eq(&s.methods) => {
@@ -335,11 +346,28 @@ impl Checker {
                 }
                 _ => {}
             }
+            if let Item::Enum(e) = item
+                && !compares_raw
+                && e.cases.iter().any(|c| !c.payload.is_empty())
+                && !e.methods.iter().any(hashing::is_hash)
+                && self.protocol_closure(e.conforms.iter().map(|(p, _)| p.clone())).iter().any(|p| p == "Hashable")
+            {
+                let mut f = hashing::synthesized_hash(&e.cases, e.name_span);
+                f.requires = self.condition(&type_name, &e.conforms, "Hashable");
+                e.methods.push(f);
+                self.synthesized_hash.insert(type_name.clone());
+            }
             let closure = match item {
                 Item::Struct(s) => self.protocol_closure(s.conforms.iter().map(|(p, _)| p.clone())),
                 Item::Enum(e) => self.protocol_closure(e.conforms.iter().map(|(p, _)| p.clone())),
                 _ => continue,
             };
+            let place = match item {
+                Item::Struct(s) => s.name_span,
+                Item::Enum(e) => e.name_span,
+                _ => continue,
+            };
+            self.type_places.insert(type_name, place);
             let encodable = closure.iter().any(|p| p == "Encodable");
             let decodable = closure.iter().any(|p| p == "Decodable");
             let library = |span| super::stdlib::is_library(span);
@@ -352,9 +380,13 @@ impl Checker {
                     _ => {}
                 }
             }
-            let (name, methods, conforms, generics) = match item {
-                Item::Struct(s) => (&s.name, &mut s.methods, &s.conforms, &s.generics),
-                Item::Enum(e) => (&e.name, &mut e.methods, &e.conforms, &e.generics),
+            let (name, methods, conforms, generics, fields) = match item {
+                Item::Struct(s) => {
+                    let memberwise = !s.is_class && !s.noncopyable && !self.own_init.contains(&s.name);
+                    let fields = if memberwise { &s.fields[..] } else { &[] };
+                    (&s.name, &mut s.methods, &s.conforms, &s.generics, fields)
+                }
+                Item::Enum(e) => (&e.name, &mut e.methods, &e.conforms, &e.generics, &[][..]),
                 _ => continue,
             };
             let mut seen = HashSet::new();
@@ -372,14 +404,21 @@ impl Checker {
             self.declared_conforms.insert(name.clone(), conforms.clone());
             self.check_conditions(name, generics)?;
             if let Some((_, span)) = conforms.first() {
-                self.forward_failable(name, methods, &all, *span)?;
+                self.forward_failable(name, methods, fields, &all, *span)?;
             }
             if self.extended_builtins.contains(name)
                 && let Some((_, span)) = conforms.first()
             {
                 self.forward_requirements(name, methods, &all, *span);
             }
-            for p in &all {
+            let mut givers = all.clone();
+            if compares_raw {
+                givers.push("__RawEquatable".into());
+                if all.iter().any(|p| p == "Hashable") {
+                    givers.push("__RawHashable".into());
+                }
+            }
+            for p in &givers {
                 let requires = self.condition(name, conforms, p);
                 for m in proto_members.get(p).into_iter().flatten() {
                     // (A constrained member may be missing in an instance,
@@ -531,9 +570,9 @@ impl Checker {
                 Err(fail(format!("protocol requires function '==' with type '({tname}, {tname}) -> Bool'")))
             }
             "Hashable" if info.is_simple_enum() => Ok(()),
-            "Hashable" if info.is_class || info.is_enum => {
-                Err(Diagnostic::error(span, format!("conformance of '{tname}' to 'Hashable' is not supported yet"))
-                    .with_note("structs and enums without associated values can be 'Hashable' for now"))
+            "Hashable" if self.own_hash(id) != (false, false) && !self.synthesized_hash.contains(decl_name) => Ok(()),
+            "Hashable" if info.is_class => {
+                Err(fail("protocol requires function 'hash(into:)' with type '(inout Hasher) -> ()'".to_string()))
             }
             "Hashable" => synthesized("Hashable", &|t| self.is_hashable(t)),
             "IteratorProtocol" if self.iterator_element(id).is_none() => {
@@ -660,10 +699,14 @@ impl Checker {
         // Those it inherits, and type aliases.
         let others = self.associated_names(proto);
         for name in others {
-            if !assoc_saved.iter().any(|(n, _)| *n == name)
-                && let Some(t) = self.assoc_binding(id, &name)?
-            {
+            if assoc_saved.iter().any(|(n, _)| *n == name) {
+                continue;
+            }
+            if let Some(t) = self.assoc_binding(id, &name)? {
                 assoc_saved.push((name.clone(), self.type_params.insert(name, t)));
+            } else if self.is_library_protocol(proto) {
+                return Err(fail(format!("nested type '{name}'"))
+                    .with_note(format!("add 'typealias {name} = ...' to '{tname}'")));
             }
         }
         let saved = self.type_params.insert("Self".to_string(), t);
@@ -690,6 +733,13 @@ impl Checker {
                     want.ret = t;
                 }
                 let key = (id, member_key(f.kind, &f.name), param_labels(f));
+                let raw = self.struct_info(id).raw_type;
+                if is_named(&f.name, FAILABLE)
+                    && raw.is_some_and(|raw| want.params == [raw])
+                    && want.labels == [Some("rawValue".to_string())]
+                {
+                    continue;
+                }
                 if f.kind == FuncKind::Init && !self.methods.contains_key(&key) && self.memberwise_is(id, &want) {
                     continue;
                 }
@@ -765,6 +815,9 @@ impl Checker {
             }
             for p in &decl.props {
                 let want = self.resolve_value_type(&p.ty)?;
+                if p.name == "rawValue" && !p.is_static && !p.settable && self.struct_info(id).raw_type == Some(want) {
+                    continue;
+                }
                 let what = format!(
                     "{}property '{}' with type '{want}'{}",
                     if p.is_static { "static " } else { "" },
@@ -776,7 +829,7 @@ impl Checker {
                     let getter = self.methods.get(&(id, member_key(FuncKind::StaticGetter, &p.name), vec![]));
                     match (stored, getter) {
                         (Some((ty, m)), _) => ty == want && (m || !p.settable),
-                        (None, Some(g)) => g.ret == want && !p.settable,
+                        (None, Some(g)) => g.ret.as_value() == want && !p.settable,
                         _ => false,
                     }
                 } else {
@@ -786,7 +839,7 @@ impl Checker {
                         self.methods.keys().any(|(s, k, _)| *s == id && *k == member_key(FuncKind::Setter, &p.name));
                     match (field, getter) {
                         (Some((ty, m)), _) => ty == want && (m || !p.settable),
-                        (None, Some(g)) => g.ret == want && (setter || !p.settable),
+                        (None, Some(g)) => g.ret.as_value() == want && (setter || !p.settable),
                         _ => false,
                     }
                 };
@@ -898,14 +951,17 @@ impl Checker {
             return true;
         }
         let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
-            return match p {
-                "Equatable" => self.is_equatable(t),
-                "Hashable" => self.is_hashable(t),
-                "Sequence" => builtin_element(t).is_some(),
-                "Comparable" => t.is_numeric() || matches!(t, Type::String | Type::Character),
-                "CustomStringConvertible" => t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Bool),
-                _ => false,
-            };
+            return self.builtin_literal(t, p)
+                || match p {
+                    "Equatable" => self.is_equatable(t),
+                    "Hashable" => self.is_hashable(t),
+                    "Sequence" => builtin_element(t).is_some(),
+                    "Comparable" => t.is_numeric() || matches!(t, Type::String | Type::Character),
+                    "CustomStringConvertible" => {
+                        t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Bool)
+                    }
+                    _ => false,
+                };
         };
         if p == "AnyObject" {
             return matches!(t, Type::Class(_)) && !self.struct_info(id).noncopyable;

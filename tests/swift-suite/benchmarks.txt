@@ -16,6 +16,11 @@ CharacterLiteralsSmall
 Chars
 ClassArrayGetter
 DeadArray
+DictTest
+DictTest2
+DictTest3
+DictTest4
+DictTest4Legacy
 DictionaryLiteralTest
 Exclusivity
 Fibonacci
@@ -36,6 +41,7 @@ ObserverForwarderStruct
 OpenClose
 Phonebook
 PolymorphicCalls
+Prims
 ProtocolDispatch
 ProtocolDispatch2
 RC4

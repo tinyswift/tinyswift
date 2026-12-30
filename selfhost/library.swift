@@ -359,6 +359,9 @@ extension Checker {
         let codableNames = ["Codable", "Encodable", "Decodable"]
         for item in source.items {
             own[itemName(item)] = true
+            if case .protocolDecl(let p) = item {
+                own[p.name] = true
+            }
             var conforms: [String] = []
             switch item {
             case .typeDecl(let d):
@@ -377,7 +380,7 @@ extension Checker {
                 codable = true
             }
         }
-        var names = ["prelude", "members"]
+        var names = ["prelude", "members", "literals"]
         if keepBodies {
             names.append("lowering")
         }
@@ -403,7 +406,23 @@ extension Checker {
             items += try parseItems(library.inlineArray.replacing("$N", with: String(n)))
         }
         var types: [Item] = []
+        // Protocols the program declares, and those that refine them.
+        var replaced: [String: Bool] = [:]
         for item in items {
+            switch item {
+            case .protocolDecl(let p):
+                if own[p.name] != nil || p.parents.contains(where: { replaced[$0] != nil }) {
+                    replaced[p.name] = true
+                    continue
+                }
+                givenProtocols[p.name] = true
+            case .extensionDecl(let e):
+                if replaced[e.name] != nil {
+                    continue
+                }
+            default:
+                break
+            }
             let name = itemName(item)
             if let first = name.split(separator: ".").first, own[first] != nil {
                 continue
@@ -609,6 +628,14 @@ extension Checker {
         let t = try call(callee, args, expected)
         rewrite = Rewrite(depth: exprDepth, expr: .call(callee, args), expected: expected)
         return t
+    }
+
+    // `redirect` for what is not a call itself: the calls around it keep
+    // their records.
+    mutating func redirectValue(_ callee: Callee, _ args: [Arg], _ expected: Ty?) throws -> Ty {
+        callDepth += 1
+        defer { callDepth -= 1 }
+        return try redirect(callee, args, expected)
     }
 
     mutating func redirectMethod(

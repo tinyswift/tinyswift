@@ -9,6 +9,8 @@ use crate::diag::{Diagnostic, Result};
 
 /// Slices, and the members of built-in types that `library_members` finds.
 const MEMBERS: &str = include_str!("members.swift");
+/// Raw values, literals and option sets.
+const LITERALS: &str = include_str!("literals.swift");
 
 const PRELUDE: &str = r#"struct __NoValue: Error {}
 enum CommandLine {
@@ -2829,6 +2831,15 @@ fn item_name(item: &Item) -> Option<&str> {
     }
 }
 
+/// The names of the types, functions and protocols of `items`.
+fn declared_names(items: &[Item]) -> std::collections::HashSet<String> {
+    let name = |i: &Item| match i {
+        Item::Protocol(p) => Some(p.name.clone()),
+        _ => item_name(i).map(str::to_string),
+    };
+    items.iter().filter_map(name).collect()
+}
+
 /// Whether the program declares a conformance to `Codable`, `Encodable`
 /// or `Decodable`.
 fn uses_codable(program: &Program) -> bool {
@@ -2896,9 +2907,8 @@ pub fn is_library(span: crate::diag::Span) -> bool {
 pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     let imports = |m: &str| program.imports.iter().any(|i| i == m);
     let (volatile, synchronization) = (imports("_Volatile"), imports("Synchronization"));
-    let own: std::collections::HashSet<String> =
-        program.items.iter().filter_map(item_name).map(str::to_string).collect();
-    let mut sources = vec![PRELUDE, MEMBERS];
+    let own = declared_names(&program.items);
+    let mut sources = vec![PRELUDE, MEMBERS, LITERALS];
     if foundation {
         sources.extend([FOUNDATION, FORMAT, JSON, FOUNDATION_JSON]);
     } else if uses_codable(program) {
@@ -2924,9 +2934,19 @@ pub(super) fn add_library(program: &mut Program, own: &std::collections::HashSet
         t.span.end += LIBRARY_BASE;
     }
     let lib = crate::parser::parse(tokens).expect("the standard library parses");
-    program.items.extend(
-        lib.items.into_iter().filter(|i| item_name(i).is_none_or(|n| !own.contains(n.split('.').next().unwrap_or(n)))),
-    );
+    // Protocols the program declares, and those that refine them.
+    let mut replaced = std::collections::HashSet::new();
+    program.items.extend(lib.items.into_iter().filter(|i| match i {
+        Item::Protocol(p) => {
+            let gone = own.contains(&p.name) || p.parents.iter().any(|(n, _)| replaced.contains(n));
+            if gone {
+                replaced.insert(p.name.clone());
+            }
+            !gone
+        }
+        Item::Extension(e) => !replaced.contains(&e.target),
+        _ => item_name(i).is_none_or(|n| !own.contains(n.split('.').next().unwrap_or(n))),
+    }));
 }
 
 /// The library's `InlineArray<N, Element>`, for one count `N`: a value
@@ -2995,6 +3015,7 @@ pub(super) fn sources() -> String {
     let sections = [
         ("prelude", PRELUDE),
         ("members", MEMBERS),
+        ("literals", LITERALS),
         ("foundation", FOUNDATION),
         ("format", FORMAT),
         ("json", JSON),
@@ -3020,6 +3041,7 @@ pub(super) fn library_names() -> &'static std::collections::HashMap<String, bool
         let sources = [
             PRELUDE,
             MEMBERS,
+            LITERALS,
             FOUNDATION,
             FORMAT,
             JSON,
@@ -3052,7 +3074,7 @@ pub(super) fn library_names() -> &'static std::collections::HashMap<String, bool
 
 /// The names the program's items declare.
 pub(super) fn own_names(program: &Program) -> std::collections::HashSet<String> {
-    program.items.iter().filter_map(item_name).map(str::to_string).collect()
+    declared_names(&program.items)
 }
 
 /// Foundation's `String(contentsOfFile:encoding:)` and

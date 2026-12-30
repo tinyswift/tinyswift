@@ -65,6 +65,10 @@ struct ExprPlace {
     var end = noPlace
     var nameAt = noPlace
     var nameEnd = noPlace
+    // The call that it is in, and where its arguments start.
+    var callAt = noPlace
+    var callEnd = noPlace
+    var callArgs = noPlace
 }
 
 // A type's body that is still open.

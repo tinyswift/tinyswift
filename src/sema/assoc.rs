@@ -87,6 +87,11 @@ impl Checker {
         if let Some(t) = self.aliases.get(&alias) {
             return Ok(Some(*t));
         }
+        if let Some(raw) = self.struct_info(id).raw_type
+            && member == "RawValue"
+        {
+            return Ok(Some(raw));
+        }
         let key = (id, member.to_string());
         if let Some(t) = self.assoc_bindings.get(&key) {
             return Ok(Some(*t));
@@ -101,6 +106,27 @@ impl Checker {
             self.assoc_bindings.insert(key, t);
         }
         Ok(t)
+    }
+
+    /// The error for a library protocol's member that needs the associated
+    /// type `member`, which the type being checked does not say.
+    pub(super) fn unbound_member(&self, at: Span, member: &str) -> Option<Diagnostic> {
+        let id = self.sig_owner.or(self.self_ctx.map(|c| c.0)).or(self.static_ctx)?;
+        if !stdlib::is_library(at) {
+            return None;
+        }
+        let info = self.struct_info(id);
+        let base = info.type_args.as_ref().map_or(&info.name, |a| &a.0);
+        let declared = self.declared_conforms.get(base)?;
+        let all = self.protocol_closure(declared.iter().map(|(p, _)| p.clone()));
+        let has = |p: &&String| self.protocols.get(*p).is_some_and(|d| d.assoc.iter().any(|a| a.name == member));
+        let proto = all.iter().find(has)?;
+        let message = format!("type '{}' does not conform to protocol '{proto}'", info.name);
+        Some(
+            Diagnostic::error(*self.type_places.get(base)?, message)
+                .with_note(format!("protocol requires nested type '{member}'"))
+                .with_note(format!("add 'typealias {member} = ...' to '{}'", info.name)),
+        )
     }
 
     /// Infers `member` from the members of `id` that satisfy requirements

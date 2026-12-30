@@ -191,6 +191,19 @@ impl SourceFile {
         (line - self.parts[self.file_of(offset)].first_line + 1, col + 1)
     }
 
+    /// Where files and lines start.
+    pub fn places(&self) -> crate::sema::magic::Places {
+        let module = |p: &Part| match self.parts.as_slice() {
+            _ if !p.module.is_empty() => p.module.clone(),
+            [one] => crate::module_name(std::path::Path::new(&one.name)),
+            _ => "main".to_string(),
+        };
+        crate::sema::magic::Places {
+            files: self.parts.iter().map(|p| (p.start, p.name.clone(), module(p))).collect(),
+            lines: self.line_starts.clone(),
+        }
+    }
+
     /// `file:line:col` for a byte offset.
     pub fn location(&self, offset: usize) -> String {
         let (l, c) = self.line_col(offset);

@@ -30,8 +30,24 @@ fn user_lt(t: Type) -> bool {
     OPERATORS.with(|o| o.borrow().get(&id).is_some_and(|x| x.1.is_some()))
 }
 
+thread_local! {
+    /// The number of each type with a hasher (`Checked::hashers`).
+    static HASHERS: std::cell::RefCell<HashMap<Type, usize>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Declares the hasher of type `t`, if it has one, before a use of `hash_c`.
+fn hash_decl(t: Type) -> String {
+    match HASHERS.with(|h| h.borrow().get(&t).copied()) {
+        Some(n) => format!("static int64_t ts_hasher_{n}({} v);\n", c_type(t)),
+        None => String::new(),
+    }
+}
+
 /// A hash of the value `v` (a C expression) of hashable type `t`.
 fn hash_c(t: Type, v: &str) -> String {
+    if let Some(n) = HASHERS.with(|h| h.borrow().get(&t).copied()) {
+        return format!("(uint64_t)ts_hasher_{n}({v})");
+    }
     match t {
         Type::String | Type::Character => format!("ts_hash_bytes(({v})->data, ({v})->len)"),
         Type::Enum(_) => format!("ts_mix((uint64_t)({v}).tag)"),
@@ -45,6 +61,7 @@ fn hash_c(t: Type, v: &str) -> String {
 /// which Swift shows when printing nested values (`main.Point(x: 1)`).
 pub fn generate(checked: &Checked, module: &str) -> String {
     OPERATORS.with(|o| *o.borrow_mut() = checked.operators.clone());
+    HASHERS.with(|h| *h.borrow_mut() = checked.hashers.iter().enumerate().map(|(i, (t, _))| (*t, i)).collect());
     let mut g = Gen {
         out: String::new(),
         indent: 0,
@@ -308,6 +325,10 @@ pub fn generate(checked: &Checked, module: &str) -> String {
                 writeln!(g.out, "static bool ts_op{name}_{ct}({ct} a, {ct} b) {{ return {call}; }}").unwrap();
             }
         }
+    }
+    for (i, (t, sym)) in checked.hashers.iter().enumerate() {
+        let (ct, f) = (c_type(*t), func(sym));
+        writeln!(g.out, "static int64_t ts_hasher_{i}({ct} v) {{ return {f}(v); }}").unwrap();
     }
     for st in &statics {
         g.statics.insert(st.unique.clone());
@@ -2178,6 +2199,14 @@ impl<'a> Gen<'a> {
                 self.line("}");
                 res
             }
+            // The value `()` of a call.
+            ExprKind::Tuple(elems) if e.ty == Type::unit() => {
+                for (_, x) in elems {
+                    let v = self.expr(x);
+                    self.line(&format!("{v};"));
+                }
+                format!("(({}){{ 0 }})", c_type(e.ty))
+            }
             ExprKind::Tuple(elems) => {
                 let any_call = elems.iter().any(|(_, x)| contains_call(x));
                 let mut vals = Vec::new();
@@ -3446,7 +3475,11 @@ impl<'a> Gen<'a> {
                 } else {
                     format!("if ({}) ts_arr_append(&{res}, &{rd}, &{y}.val);", opt_has(fr, &y))
                 };
-                self.line(&format!("{head} {{ {} {y} = {call}; {add} {rel} }}", c_type(fr)));
+                let get = match fr {
+                    Type::Void => format!("{call}; {} {y} = {{ 0 }};", c_type(Type::unit())),
+                    _ => format!("{} {y} = {call};", c_type(fr)),
+                };
+                self.line(&format!("{head} {{ {get} {add} {rel} }}"));
                 self.line(&format!("ts_release({a});"));
                 self.owned(rt, &res)
             }
@@ -3467,7 +3500,11 @@ impl<'a> Gen<'a> {
                 let call = fn_call(ft, f, &[res.clone(), x.clone()]);
                 let n = self.fresh();
                 let rel = self.release_s(rt, &res).unwrap_or_default();
-                self.line(&format!("{head} {{ {} {n} = {call}; {rel} {res} = {n}; }}", c_type(rt)));
+                let step = match rt == Type::unit() {
+                    true => format!("{call};"),
+                    false => format!("{} {n} = {call}; {rel} {res} = {n};", c_type(rt)),
+                };
+                self.line(&format!("{head} {{ {step} }}"));
                 self.line(&format!("ts_release({a});"));
                 self.owned(rt, &res)
             }
@@ -3565,6 +3602,7 @@ impl<'a> Gen<'a> {
         let mut out = String::new();
         writeln!(out, "typedef struct {te} {{ ts_dent d; {kc} k; {vc} v; }} {te};\n").unwrap();
         let hash = hash_c(kt, &format!("(*(const {kc} *)p)"));
+        out.push_str(&hash_decl(kt));
         writeln!(out, "static uint64_t ts_khash_{tm}(const void *p) {{\n    return {hash};\n}}\n").unwrap();
         let eq = binary_c(BinOp::Eq, kt, kt, &format!("(*(const {kc} *)a)"), &format!("(*(const {kc} *)b)"));
         writeln!(out, "static bool ts_keq_{tm}(const void *a, const void *b) {{\n    return {eq};\n}}\n").unwrap();
@@ -3757,8 +3795,9 @@ impl<'a> Gen<'a> {
             if user_lt(t) && !is_class {
                 writeln!(self.out, "static bool ts_oplt_{ct}({ct} a, {ct} b);").unwrap();
             }
-            if self.checked.hashable.contains(&id) {
+            if self.checked.hashable.contains(&id) && !self.checked.hashers.iter().any(|(h, _)| *h == t) {
                 let info = &self.checked.structs[id.0 as usize];
+                info.fields.iter().for_each(|f| self.out.push_str(&hash_decl(f.ty)));
                 let mut body = String::from("    uint64_t h = 0x9e3779b97f4a7c15ull;\n");
                 for f in &info.fields {
                     let hv = hash_c(f.ty, &format!("v.{}", field(&f.name)));
@@ -3882,6 +3921,9 @@ impl<'a> Gen<'a> {
         write!(out, "typedef struct {name} {{").unwrap();
         for (i, (_, et)) in elems.iter().enumerate() {
             write!(out, " {} p{i};", c_type(*et)).unwrap();
+        }
+        if elems.is_empty() {
+            out.push_str(" char _empty;");
         }
         writeln!(out, " }} {name};\n").unwrap();
         writeln!(out, "static void ts_print_{name}({name} v, bool qualified) {{").unwrap();
@@ -4133,6 +4175,10 @@ impl<'a> Gen<'a> {
             return self.swap_contents(args);
         }
         // The message is only computed if the condition is false.
+        if name == "print" {
+            self.print(args);
+            return "((void)0)".into();
+        }
         if let ("precondition", [cond, message]) = (name, args)
             && contains_call(&message.value)
         {
@@ -4148,7 +4194,6 @@ impl<'a> Gen<'a> {
         }
         let vals = self.args(args);
         match name {
-            "print" => unreachable!("print is a statement-level builtin"),
             _ if Type::numeric_by_name(name).is_some() && args[0].value.ty == Type::String => {
                 // Parsing a number: nil unless the whole string is one.
                 let dst = Type::numeric_by_name(name).unwrap();
@@ -4285,6 +4330,7 @@ impl<'a> Gen<'a> {
                 t
             }
             crate::sema::holds::DROP => format!("ts_access_drop({})", vals[0]),
+            "__tsHash" => format!("(int64_t)({})", hash_c(args[0].value.ty, &vals[0])),
             "__tsRawItems" => vals[0].clone(),
             "__tsRawLoad" => {
                 let t = self.fresh();

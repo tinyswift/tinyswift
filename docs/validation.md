@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 9,860 | 6,050 | 112 |
-| Unit tests of the standard library | 86 | 844 | 0 |
-| Programs whose output is checked | 49 | 183 | 1 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 10,083 | 5,826 | 113 |
+| Unit tests of the standard library | 142 | 788 | 0 |
+| Programs whose output is checked | 55 | 176 | 2 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -39,7 +39,7 @@ small programs, and runs each with tinyswift. No test file is copied here.
 ## Swift's own benchmarks
 
 `scripts/swift-bench.py` builds them with the LLVM, C and Cranelift back ends:
-55 of 182 files run and give the right results, and the others use something
+61 of 182 files run and give the right results, and the others use something
 that is not supported.
 
 `--time` compares their speed with `swiftc -O`, as the workflow "Swift's own
@@ -66,16 +66,15 @@ The features that Swift's tests use most and tinyswift lacks:
 * **Types:** optionals, tuples and functions as an `Any`, `AnyHashable`,
   `AnyObject` values, types of protocols (`P.Type`) and of objects whose
   class has subclasses as values, key paths, `Substring`,
-  `ContiguousArray`, `OptionSet`, generic types nested in generic ones,
-  classes that inherit from generic ones, class methods.
+  `ContiguousArray`, `StaticString`, generic types nested in generic ones,
+  parameter packs.
 * **Protocols:** the `Collection` family, extensions of `Sequence`,
-  `Hasher` and `hash(into:)`, `ExpressibleBy...Literal`.
+  `CodingKey` and hand-written `Codable`, custom `StringInterpolation` types.
 * **Declarations:** `willSet` and `didSet` of variables and static
   properties, property wrappers, result builders, macros,
   `callAsFunction`.
 * **Expressions:** `inout` in function types (so no
-  `reduce(into:)`), names of types used as functions (`map(String.init)`),
-  `#line` and `#function`.
+  `reduce(into:)`), names of types used as functions (`map(String.init)`).
 * **Patterns:** one-sided ranges (`case 1...:`), loops over `1...`.
 * **Numbers:** `Double.nan`, `magnitude`, arithmetic that reports overflow,
   `Int(exactly:)`, `UInt32(bitPattern:)`.

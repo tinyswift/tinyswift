@@ -183,7 +183,7 @@ extension Lower {
         if case .member(_, "mutableSpan") = e.kind {
             f.declaresSpan = true
         }
-        var v = try lower(e, want)
+        var v = try valued(e, want)
         f.declaresSpan = false
         if let w = want {
             v = try coerce(v, w)
@@ -312,11 +312,11 @@ extension Lower {
             case .expr(let e):
                 no += try leaving(test(e))
             case .bind(let mutable, let name, let e, _):
-                let v = try lower(e, nil)
+                let v = try valued(e, nil)
                 no += try leaving([branch(isSome(v))])
                 try declare(name, payload(v), mutable)
             case .match(let p, let e):
-                var v = subject(own(try lower(e, nil)))
+                var v = subject(own(try valued(e, nil)))
                 if c.isNoncopyable(v.ty) {
                     // The names take their parts over.
                     v.risk = 1
@@ -417,7 +417,10 @@ extension Lower {
             let first = branch(binary("Bool", "le", a.id, v.id))
             let b = try value(hi, v.ty)
             return [first, branch(binary("Bool", closed ? "le" : "lt", v.id, b.id))]
-        case .enumCase(_, let name, _, let subs):
+        case .enumCase(let type, let name, _, let subs):
+            if let e = c.staticPattern(type, name, v.ty), subs.isEmpty {
+                return try pattern(Pattern(kind: .expr(e.placed(p.at, end: p.end)), at: p.at, end: p.end), v, &bound)
+            }
             if optionalInner(v.ty) != nil {
                 if let sub = optionalSub(p) {
                     var no = [branch(isSome(v))]
@@ -703,7 +706,7 @@ extension Lower {
     func switchStmt(_ label: String, _ subject: Expr, _ cases: [SwitchCase]) throws {
         let depth = f.env.count
         push()
-        let found = try lower(subject, nil)
+        let found = try valued(subject, nil)
         let v = self.subject(found)
         if let s = found.storage, c.isNoncopyable(found.ty) {
             // The value stays what it is while the cases run.
@@ -849,6 +852,9 @@ extension Lower {
         if d.body.count == 1, case .expr(let e) = d.body[0].kind, !c.neverReturns(e) {
             single = true
         }
+        let function = c.function
+        c.function = functionName(d)
+        defer { c.function = function }
         try closureBody(
             name, names, sig.params, sig.inouts, sig.ret, same(sig.ret, .void) ? d.body : returningBranches(d.body), single, uid,
             d.params.map { p -> TypeRef? in p.type })

@@ -768,6 +768,8 @@ struct File {
     // Where the initializers marked `required` are, and `convenience`.
     var requiredInits: [Int] = []
     var convenienceInits: [Int] = []
+    // Where `@main` is written.
+    var mains: [Int] = []
     // The counts of the `InlineArray` types it names.
     var inlineArrays: [Int] = []
     // The dependencies it imports.
@@ -811,6 +813,11 @@ final class SourceFiles {
     let dependencies: [String]
     // Where each `Module.name`, which is one token, ends, by its start.
     var joinedEnds: [Int: Int] = [:]
+    // For `#line` and the like: the names of the files, where all lines
+    // start, and the module without dependencies.
+    var names: [String] = []
+    var lines: [Int] = []
+    var mainModule = "main"
 
     init(starts: [Int], modules: [String], root: String, dependencies: [String]) {
         self.starts = starts
@@ -1580,6 +1587,19 @@ func isPunctToken(_ t: Token, _ p: String) -> Bool {
     }
 }
 
+// Whether `t`, or what a string literal interpolates, is the name `n`.
+func mentions(_ t: Token, _ n: String) -> Bool {
+    guard case .str(let parts) = t.tok else {
+        return isIdentToken(t, n)
+    }
+    for p in parts {
+        if case .interp(let inner) = p, inner.contains(where: { mentions($0, n) }) {
+            return true
+        }
+    }
+    return false
+}
+
 func isIdentToken(_ t: Token, _ n: String) -> Bool {
     switch t.tok {
     case .ident(let q):
@@ -2018,7 +2038,10 @@ struct Parser {
     var finalAt: [Int] = []
     var requiredInits: [Int] = []
     var convenienceInits: [Int] = []
+    var mains: [Int] = []
     // Of the closure being parsed: see `Closure.usedParams`.
+    // Whether it parses the value in a string's `\(...)`.
+    var interpolated = false
     var usedParams = 0
     // The counts of the `InlineArray` types read.
     var inlineArrays: [Int] = []
@@ -2668,6 +2691,7 @@ struct Parser {
                     pieces.append(.lit(s))
                 case .interp(let inner):
                     var sub = Parser(toks: inner, pos: 0)
+                    sub.interpolated = true
                     sub.operators = operators
                     if sub.atEnd() {
                         throw ParseError(message: "expected expression in interpolation", at: sub.here())
@@ -2685,6 +2709,8 @@ struct Parser {
                 }
             }
             return .str(pieces)
+        case .ident("#line") where toks[pos - 1].newlineBefore || pos == 1 && !interpolated:
+            throw ParseError(message: "#line directive was renamed to #sourceLocation", at: lastPlace(), end: lastEnd())
         case .ident(let name):
             if name == "#expect" {
                 return try expectMacro()
@@ -2803,6 +2829,9 @@ struct Parser {
             let open = lastPlace()
             var labels: [String] = []
             var elems: [Expr] = []
+            if eat(")") {
+                return .tuple([], [])
+            }
             while true {
                 var label = ""
                 if !identAt(0).isEmpty && isPunctAt(1, ":") {
@@ -3523,6 +3552,10 @@ struct Parser {
                 continue
             }
             _ = nonisolatedModifier()
+            if isIdent("@main") {
+                mains.append(here())
+                _ = bump()
+            }
             if isIdent("@_expose") {
                 let start = here()
                 _ = bump()
@@ -3722,7 +3755,7 @@ struct Parser {
             items: out, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
             cdecls: cdecls,
             uncheckedSendable: uncheckedSendable, uncheckedAt: uncheckedAt, finalClasses: finalClasses,
-            finalAt: finalAt, requiredInits: requiredInits, convenienceInits: convenienceInits, inlineArrays: inlineArrays, moduleImports: moduleImports,
+            finalAt: finalAt, requiredInits: requiredInits, convenienceInits: convenienceInits, mains: mains, inlineArrays: inlineArrays, moduleImports: moduleImports,
             moduleImportsAt: moduleImportsAt)
     }
 
@@ -4932,7 +4965,7 @@ struct Parser {
             }
             let from = pos
             let stmts = try functionBody()
-            for k in from..<pos where isIdentToken(toks[k], param) {
+            for k in from..<pos where mentions(toks[k], param) {
                 used = true
             }
             found[word] = used
@@ -5062,6 +5095,7 @@ struct Parser {
         let start = here()
         try expect("func")
         let place = here()
+        let placeEnd = toks[pos].end
         let marked = toks[pos].mainActor
         let name = try functionName()
         var generics = try genericParams()
@@ -5083,6 +5117,9 @@ struct Parser {
         if silgen {
         } else if pendingExtern {
             pendingExtern = false
+            if isOperator(name) {
+                throw ParseError(message: "'@_extern(c)' operators are not supported yet", at: place, end: placeEnd)
+            }
             if isPunct("{") {
                 throw ParseError(message: "an '@_extern(c)' function cannot have a body")
             }
@@ -6470,7 +6507,8 @@ struct Parser {
             } else if p == ")" || p == "]" || p == "}" {
                 depth -= 1
                 if depth == 0 {
-                    return false
+                    // `()`
+                    return k == 1
                 }
             } else if depth == 1 && (p == "," || p == "_" || p == "let" || p == "var") {
                 return true

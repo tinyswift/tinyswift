@@ -574,7 +574,12 @@ extension Lower {
             types.append(irType(t))
             args.append(fresh())
         }
-        var results = resultTypes(d.sig.ret, [])
+        // (Final values of `inout` parameters follow the result.)
+        var finals: [Ty] = []
+        for k in 0..<d.sig.inouts.count where d.sig.inouts[k] {
+            finals.append(d.sig.params[k])
+        }
+        var results = resultTypes(d.sig.ret, finals)
         let shows = d.kind.hasPrefix("show") || d.kind == "className"
         if shows {
             types.append("Int")
@@ -617,7 +622,11 @@ extension Lower {
                 }
                 if let s = memberSig(n, d.kind, d.sig), !s.symbol.isEmpty {
                     let r = callRaw(need(s.symbol), [v.id] + args, results)
-                    terminate(r.isEmpty ? "return" : "return %\(own(coerced(Val(id: r[0], ty: s.ret, owned: true), d.sig.ret)).id)")
+                    var out = r
+                    if r.count > finals.count {
+                        out[0] = own(coerced(Val(id: r[0], ty: s.ret, owned: true), d.sig.ret)).id
+                    }
+                    terminate(out.isEmpty ? "return" : "return \(list(out))")
                 } else if fieldNamed(i, d.sig.name) != nil || d.sig.name == "rawValue" {
                     let x = own(coerced(try property(v, n, d.sig.name, d.sig.ret), d.sig.ret))
                     terminate("return %\(x.id)")
