@@ -145,7 +145,7 @@ impl Checker {
 
     /// The subclasses of the class `t`, those with the most superclasses
     /// last.
-    fn subclasses(&self, t: Type) -> Vec<Type> {
+    pub(super) fn subclasses(&self, t: Type) -> Vec<Type> {
         if let Type::Class(id) = t {
             let all = (0..self.structs.len() as u32).map(StructId);
             let depth = |mut s: StructId| {
@@ -314,7 +314,7 @@ impl Checker {
             let ExprKind::OptionalEval(x) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
             *e = *x;
         }
-        if self.member_of_class(e)? {
+        if self.member_of_class(e)? || self.mirror(e)? {
             return Ok(());
         }
         match &mut e.kind {

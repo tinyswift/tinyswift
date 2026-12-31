@@ -55,7 +55,7 @@ func tokenShape(_ t: Token) -> TokenShape {
     case .int(_):
         s.isInteger = true
         s.endsOperand = true
-    case .float(_), .str(_):
+    case .float(_), .str(_), .regex:
         s.endsOperand = true
     case .punct(let p):
         s.spelling = p
@@ -464,6 +464,8 @@ func sameToken(_ a: Tok, _ b: Tok) -> Bool {
     case (.float(let x), .float(let y)):
         return x == y
     case (.punct(let x), .punct(let y)):
+        return x == y
+    case (.regex(let x, _), .regex(let y, _)):
         return x == y
     case (.str(let x), .str(let y)):
         if x.count != y.count {

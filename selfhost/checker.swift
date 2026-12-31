@@ -1418,6 +1418,14 @@ func isLiteral(_ e: Expr) -> Bool {
     }
 }
 
+// A text, which may have interpolations.
+func isText(_ e: Expr) -> Bool {
+    if case .str = e.kind {
+        return true
+    }
+    return false
+}
+
 func isStrLiteral(_ e: Expr) -> Bool {
     switch e.kind {
     case .str(let pieces):
@@ -2211,6 +2219,8 @@ struct Checker {
     var starting = Starting()
     // Whether the program has values of a type `T.Type`.
     var hasMetatypes = false
+    // The functions that give the mirrors of types.
+    var mirrors: [String: Sig] = [:]
     // The types whose number `__tsTypeId()` gave.
     var typeNumbers: [String] = []
     // The type of the last expression used as a statement.
@@ -2248,6 +2258,8 @@ struct Checker {
     var functionSubscripts = false
     // Whether a property's getter is a method (see effects.swift).
     var getterMethods = false
+    // The properties whose getter changes the value, beside a setter.
+    var placedGetters: Set<String> = []
     // Whether a type has a method `callAsFunction` or `dynamicallyCall`
     // (see callable.swift).
     var callableTypes = false
@@ -2922,6 +2934,8 @@ struct Checker {
             case .named(let n):
                 return structs[n]!.isClass || !isNoncopyable(have)
             case .string, .character, .bool, .dict, .tuple, .function, .void:
+                return true
+            case .array(.existential), .optional(.existential):
                 return true
             case .array(let part), .optional(let part):
                 return memberOwner(part) != nil || isCollection(part) || genericParts(part)?.0 == otherValue
@@ -4909,6 +4923,10 @@ struct Checker {
         if f.name.hasPrefix(getterPrefix) {
             getterMethods = true
         }
+        if let l = f.params.first?.label, l.hasPrefix(getterPrefix), f.name == "subscript" {
+            getterMethods = true
+            placedGetters.insert(String(l.dropFirst(getterPrefix.count)))
+        }
         if owner != nil && makesCallable(f.name) {
             callableTypes = true
         }
@@ -5814,7 +5832,7 @@ struct Checker {
             if fieldNamed(info, f.name) != nil {
                 throw CheckError(message: "invalid redeclaration of '\(f.name)'", at: f.at, end: f.end)
             }
-            if f.name.hasPrefix("$") && !isFlag(f.name) && !f.name.hasPrefix("$lazy_") && !isStandIn(name) {
+            if f.name.hasPrefix("$") && !isFlag(f.name) && !f.name.hasPrefix(lazyPrefix) && !isStandIn(name) {
                 throw Unsupported(what: "this field")
             }
             var ty: Ty? = nil
@@ -6497,7 +6515,17 @@ struct Checker {
             }
         }
         guard let first = suits else {
-            let params = labels.map { l in d.body.fields.first(where: { $0.name == l })?.type }
+            var params: [TypeRef?] = []
+            for l in labels {
+                // (No label: a trailing closure.)
+                let f = d.body.fields.first {
+                    if l.isEmpty, let t = $0.type, case .function = t.kind {
+                        return !labels.contains($0.name)
+                    }
+                    return !l.isEmpty && ($0.name == l || $0.name == lazyPrefix + l)
+                }
+                params.append(f?.type)
+            }
             return try inferArguments(name, d.generics, [], params, [], args)
         }
         var made: [String] = []
@@ -6688,7 +6716,7 @@ struct Checker {
             if !["normal", "init", "getter", "setter", "static", "staticGetter"].contains(m.kind) {
                 throw Unsupported(what: "this method")
             }
-            if m.name.hasPrefix("~") {
+            if m.name.hasPrefix("~") && m.name != "~=" {
                 throw Unsupported(what: "operators")
             }
             var m = m
@@ -8499,6 +8527,9 @@ struct Checker {
             if isNilLiteral(e) && optionalInner(ty) != nil {
                 return
             }
+            if matchedByOperator(e, ty) {
+                return
+            }
             let inner = optionalInner(ty)
             let t = try expr(e, isLiteral(e) ? inner ?? ty : ty)
             if let inner, same(t, inner), equatable(t) {
@@ -8514,7 +8545,7 @@ struct Checker {
                     message: "cannot match values of type '\(display(t))' with an expression pattern", at: e.at, end: e.end)
             }
         case .range(let lo, let hi, _):
-            if !isNumeric(ty) && !same(ty, .string) && !same(ty, .character) {
+            if !isNumeric(ty) && !same(ty, .string) && !same(ty, .character) && !same(ty, scalarType) {
                 throw CheckError(message: "range patterns cannot match values of type '\(display(ty))'")
             }
             for b in [lo, hi] where !isNoBound(b) {
@@ -9388,7 +9419,7 @@ struct Checker {
     // write it. (A function of its own to keep the frame of `exprType` small.)
     mutating func prepared(_ e0: Expr) throws -> Expr {
         var e = try withTypes(withKeyPaths(magic(hasNested ? qualifyNested(e0) : e0)))
-        e = withOwnMember(withDynamicMember(e))
+        e = withOwnMember(withMatchMember(withDynamicMember(e)))
         if functionSubscripts, let call = staticSubscript(e) {
             e = call
         }
@@ -10178,7 +10209,8 @@ struct Checker {
             }
             if case .existential(let ps) = vt {
                 var between = false
-                if typeParams["__X"] == nil {
+                // (Of what an optional in an `Any` holds: see `asAny`.)
+                if typeParams["__X"] == nil || isParen(value) {
                     if case .existential = t {
                         between = true
                     } else {
@@ -12698,9 +12730,9 @@ struct Checker {
                         }
                     }
                 }
-                if hint == nil && isLiteral(probe) {
+                if hint == nil && (isLiteral(probe) || isText(probe)) {
                     resolveSelf = savedSelf
-                    hint = try literalHint(g, args, p, expected, bound)
+                    hint = try literalHint(g, args, probe, p, expected, bound)
                     resolveSelf = owner ?? resolveSelf
                 }
                 // An empty literal says nothing: the result might, or a
@@ -12882,6 +12914,13 @@ struct Checker {
         if owner == "AnyHashable", g.nameAt == noPlace, let held = bound["H"] {
             try noteHashable(held)
         }
+        if g.nameAt == noPlace {
+            if g.name == "dump", let held = bound["T"] {
+                noteErased(held, .existential([]))
+            } else if owner == "Mirror", let all = bound["C"], let held = try? memberType(all, "Element") {
+                noteErased(held, .existential([]))
+            }
+        }
         if g.nameAt == noPlace, let r = g.ret {
             key += typeText(r)
         }
@@ -12938,6 +12977,14 @@ struct Checker {
                 }
             }
             if let old = bound[n] {
+                // (A value can be an optional.)
+                if let inner = optionalInner(old), same(inner, t) {
+                    return
+                }
+                if let inner = optionalInner(t), same(inner, old) {
+                    bound[n] = t
+                    return
+                }
                 if !same(old, t) {
                     throw CheckError(
                         message:
@@ -13280,6 +13327,11 @@ struct Checker {
             }
             let type = Expr.name(name).placed(access.nameAt, end: access.nameAt)
             return try redirect(.method(type, failableName), args, .optional(selfTypeOf(name)))
+        }
+        // `S(x: 1)` with a `lazy var x`.
+        for k in 0..<args.count where keepsMemberwise && fieldNamed(info, lazyPrefix + labels[k]) != nil {
+            labels[k] = lazyPrefix + labels[k]
+            args[k] = Arg(label: labels[k], value: args[k].value)
         }
         let generics = genericCandidates(name, "init", false)
         if !info.inits.isEmpty || !generics.isEmpty {
@@ -17042,6 +17094,8 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     var dates = false
     var decimals = false
     var urls = false
+    var regex = false
+    var mirrors = false
     var asyncSequences = false
     var taskLocals = false
     var statics: [StaticDecl] = []
@@ -17068,6 +17122,8 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
         dates = dates || files[k].dates
         decimals = decimals || files[k].decimals
         urls = urls || files[k].urls
+        regex = regex || files[k].regex
+        mirrors = mirrors || files[k].mirrors
         asyncSequences = asyncSequences || files[k].asyncSequences
         taskLocals = taskLocals || files[k].taskLocals
         exposes += files[k].exposes
@@ -17128,7 +17184,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     }
     return File(
         items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
-        cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, requiredInits: required, convenienceInits: convenience, mains: mains, inlineArrays: inlineArrays, codable: codable, collections: collections, more: more, moreCollections: moreCollections, buffers: buffers, dates: dates, decimals: decimals, urls: urls, asyncSequences: asyncSequences, taskLocals: taskLocals, access: access,
+        cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, requiredInits: required, convenienceInits: convenience, mains: mains, inlineArrays: inlineArrays, codable: codable, collections: collections, more: more, moreCollections: moreCollections, buffers: buffers, dates: dates, decimals: decimals, urls: urls, regex: regex, mirrors: mirrors, asyncSequences: asyncSequences, taskLocals: taskLocals, access: access,
         bodies: bodies, unsafeSpans: unsafeSpans, unsafeFunctions: unsafeFunctions, localTypes: files[0].localTypes, unavailable: files[0].unavailable, any: files[0].any, sources: files[0].sources, overloads: files[0].overloads)
 }
 

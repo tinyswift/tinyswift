@@ -1,0 +1,40 @@
+key = value key value key = value
+key value 3
+n 42 1
+a
+["number", "name", "text", "other"]
+["The", "quick", "brown", "fox"]
+The Quick  Brown Fox
+The slow  brown fox true false true
+slow  brown fox 3
+["a", "b", "c"] a+b
+aa aa true 3
+not a regex
+true
+["12", "123"]
+11
+none
+true 1
+true y
+true
+5 5 2
+["a", "a", "a"] ["aa", "aa"] ["aaaaa"] ["aab"]
+["ab", "c"] ["a", "c", "a", "c"] ["a", "b"]
+["abc", "ac"] ["the", "the"] ["", "x", "", ""]
+["hello", "HELLO"] ["Ab"] ["abc"]
+["abc", "a\nc"] ["ab", "cd"] ["ab"]
+("aa", "a") true
+1 1
+true true
+a+b
+["1", "2", "3"] 4
+["1", "2,,3"] 1;2;3
+Ann.Lee@Example.com ann.lee 11
+bob@test.org bob 8
+["héllo", "wörld"] 1
+_ _ a\tb
+a,b,c b
+x 1
+GET /a 201 10
+POST /b 405 11
+no match: bad

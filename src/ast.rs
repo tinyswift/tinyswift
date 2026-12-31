@@ -1586,6 +1586,10 @@ pub struct Program {
     pub decimals: bool,
     /// Whether it needs Foundation's `urls.swift`.
     pub urls: bool,
+    /// Whether it needs `mirror.swift`.
+    pub mirrors: bool,
+    /// Whether it needs `regex.swift`.
+    pub regex: bool,
     /// Whether it needs `async_sequences.swift`.
     pub async_sequences: bool,
     /// Whether it needs `task_locals.swift`.

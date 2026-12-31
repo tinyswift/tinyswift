@@ -24,6 +24,10 @@ impl Checker {
                     let (callee, args) = (Callee::Name(getter, span), Vec::new());
                     e.kind = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
                 } else if self.lookup_near(n).is_none() {
+                    if self.self_ctx.is_some_and(|(id, _)| self.has_getter_place(id, n)) {
+                        e.kind = place_of(Expr::new(ExprKind::SelfRef, span), &getter, span);
+                        return;
+                    }
                     let this = self.self_ctx.filter(|(id, _)| self.has_getter_method(*id, n, false));
                     let base = match (this, self.static_ctx) {
                         (Some(_), _) => ExprKind::SelfRef,
@@ -52,7 +56,10 @@ impl Checker {
                         None => self.member_owner(t).is_some_and(|id| self.has_getter_method(id, n, false)),
                     }
                 };
-                if found {
+                let owner = self.type_of(recv);
+                if !found && owner.is_some_and(|id| self.has_getter_place(id, n)) {
+                    e.kind = place_of((**recv).clone(), &getter, *at);
+                } else if found {
                     let at = *at;
                     let recv = (**recv).clone();
                     e.kind = call_of(recv, &getter, Vec::new(), span);
@@ -65,10 +72,22 @@ impl Checker {
         }
     }
 
+    /// The same for the target of an assignment, if it is a property with a
+    /// setter.
+    pub(super) fn rewrite_place(&mut self, e: &mut Expr) {
+        if self.getter_methods && matches!(e.kind, ExprKind::Name(_) | ExprKind::Member(..)) {
+            let mut place = e.clone();
+            self.rewrite_getter(&mut place);
+            if matches!(place.kind, ExprKind::Subscript(..)) {
+                *e = place;
+            }
+        }
+    }
+
     /// Whether the getter of the property `n` of the type `id` is a method.
     /// (A plain property can have one too, which `forward_getters` made.)
     fn has_getter_method(&self, id: StructId, n: &str, is_static: bool) -> bool {
-        if !self.has_function_subscript(id, &format!("{GETTER}{n}"), is_static) {
+        if !self.has_function_subscript(id, &format!("{GETTER}{n}"), is_static) || self.has_getter_place(id, n) {
             return false;
         }
         let key = member_key(if is_static { FuncKind::StaticGetter } else { FuncKind::Getter }, n);
@@ -83,6 +102,22 @@ impl Checker {
             from = info.superclass;
         }
         true
+    }
+
+    /// Whether the property `n` of the type `id` has a getter that changes
+    /// the value and a setter: they are a subscript's (`place_accessor` in
+    /// the parser).
+    fn has_getter_place(&self, id: StructId, n: &str) -> bool {
+        self.methods.contains_key(&(id, member_key(FuncKind::Normal, "subscript"), vec![Some(format!("{GETTER}{n}"))]))
+    }
+
+    /// The type whose members `recv` has, if `recv` is a value.
+    fn type_of(&mut self, recv: &Expr) -> Option<StructId> {
+        if matches!(&recv.kind, ExprKind::Name(n) if n == "super") || self.type_name_expr(recv).is_some() {
+            return None;
+        }
+        let t = self.expr(&mut recv.clone(), None).ok()?;
+        self.member_owner(t)
     }
 
     /// Whether the nearest local variable `n` is a computed one.
@@ -126,7 +161,14 @@ impl Checker {
                 let plain = methods.iter().any(|m| {
                     matches!(m.kind, FuncKind::Getter | FuncKind::StaticGetter) && m.name == n && m.params.is_empty()
                 });
-                if methods.iter().any(|m| m.name == r.name) || !plain && !stored.iter().any(|f| f == n) {
+                let label = Some(&r.name);
+                let in_place = methods
+                    .iter()
+                    .any(|m| m.name == "subscript" && m.params.first().is_some_and(|p| p.label.as_ref() == label));
+                if methods.iter().any(|m| m.name == r.name)
+                    || !plain && !in_place && !stored.iter().any(|f| f == n)
+                    || in_place && !r.mutating
+                {
                     continue;
                 }
                 let is_static = r.kind == FuncKind::Static;
@@ -136,7 +178,7 @@ impl Checker {
                 methods.push(FuncDecl {
                     throws: None,
                     is_async: false,
-                    mutating: false,
+                    mutating: in_place,
                     name_span: span,
                     span,
                     body,
@@ -145,4 +187,10 @@ impl Checker {
             }
         }
     }
+}
+
+/// `v.x` where `$get_x` changes `v` and `x` is at `span`.
+fn place_of(base: Expr, getter: &str, span: Span) -> ExprKind {
+    let index = ExprKind::Tuple(vec![(Some(getter.to_string()), Expr::new(ExprKind::Int(0), span))]);
+    ExprKind::Subscript(Box::new(base), Box::new(Expr::new(index, span)))
 }

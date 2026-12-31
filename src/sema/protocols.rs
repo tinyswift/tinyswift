@@ -389,7 +389,9 @@ impl Checker {
             match item {
                 Item::Struct(s) if self.extended_builtins.contains(&s.name) => {}
                 Item::Struct(s) if wants_eq && !s.is_class && !has_eq(&s.methods) => {
-                    let mut f = synthesized_eq(&s.name, &s.fields, None, s.name_span);
+                    // (What stores a `lazy` property does not count.)
+                    let fields: Vec<_> = s.fields.iter().filter(|f| !f.name.starts_with(LAZY)).cloned().collect();
+                    let mut f = synthesized_eq(&s.name, &fields, None, s.name_span);
                     f.requires = eq_requires;
                     s.methods.push(f);
                     self.synthesized_eq.insert(s.name.clone());

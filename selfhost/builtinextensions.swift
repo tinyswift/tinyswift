@@ -682,7 +682,18 @@ extension Checker {
             let (all, given) = withMemberDefaults(declared, args, labels)
             let same = declared.filter { $0.labels == given && !isForwarded(n, $0) }
             var fits = false
-            for g in generic where paramLabels(g.decl) == given {
+            for g in generic {
+                // (A regular expression, not a text.)
+                if case .generic("Regex", _)? = g.decl.params.first?.type.kind {
+                    if let a = args.first, let given = try? expr(a.value, nil), display(given).hasPrefix("Regex<") {
+                        fits = true
+                    }
+                    continue
+                }
+                let filled = withMemberDefaults(genericCandidates(n, name, false), args, labels)
+                if paramLabels(g.decl) != given && paramLabels(g.decl) != filled.1 {
+                    continue
+                }
                 // (A closure is for another one than `sorted(by: KeyPath<...>)`.)
                 var suits = true
                 for (k, a) in all.enumerated() {

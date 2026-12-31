@@ -348,9 +348,18 @@ extension Lower {
         }
     }
 
+    // Whether the slot `k` of a value of the type `t` stores a `lazy`
+    // property, which does not count when values are compared.
+    func isLazySlot(_ t: Ty, _ k: Int) -> Bool {
+        if case .named(let n) = t, !info(n).isEnum {
+            return info(n).fields[k].name.hasPrefix(lazyPrefix)
+        }
+        return false
+    }
+
     func sameSlots(_ a: Val, _ b: Val, _ from: Int, _ types: [Ty]) throws -> [Edge] {
         var no: [Edge] = []
-        for k in 0..<types.count {
+        for k in 0..<types.count where !isLazySlot(a.ty, k) {
             let x = Val(id: load(types[k], a.id, from + 8 * k), ty: types[k])
             let y = Val(id: load(types[k], b.id, from + 8 * k), ty: types[k])
             no.append(branch(try equal(x, y)))
@@ -397,7 +406,7 @@ extension Lower {
 
     func combined(_ v: Val, _ from: Int, _ types: [Ty], _ first: Int) throws -> Int {
         var h = first
-        for k in 0..<types.count {
+        for k in 0..<types.count where !isLazySlot(v.ty, k) {
             let x = Val(id: load(types[k], v.id, from + 8 * k), ty: types[k])
             h = callRaw("rt:_tsHashCombine", [h, try hash(x)], ["Int"])[0]
         }

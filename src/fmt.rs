@@ -248,6 +248,7 @@ fn operand_end(t: &Tok) -> bool {
             | Tok::Int(_)
             | Tok::Float(_)
             | Tok::Str(_)
+            | Tok::Regex(..)
             | Tok::True
             | Tok::False
             | Tok::Nil

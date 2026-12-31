@@ -1,0 +1,24 @@
+Point(a: 4, $__lazy_storage_$_double: nil, $__lazy_storage_$_names: nil)
+made
+8 8 16 true true
+9 ["w", "y", "z"] Point(a: 4, $__lazy_storage_$_double: Optional(9), $__lazy_storage_$_names: Optional(["w", "y", "z"]))
+made
+n5 2
+Box(n: 5, $__lazy_storage_$_text: Optional("n5"), inner: lazy_structs.Point(a: 1, $__lazy_storage_$_double: Optional(21), $__lazy_storage_$_names: nil))
+given
+set
+n1 2
+n2 2
+["x"]
+14
+made
+6
+1
+1 2
+11
+18
+n1
+n1!
+lazy
+▿ lazy_structs.N
+  - $__lazy_storage_$_name: nil

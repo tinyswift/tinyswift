@@ -27,6 +27,9 @@ extension Checker {
 
     // `x.name`, also in `x.name(...)`, as the subscript that it means.
     func withDynamicMember(_ e: Expr) -> Expr {
+        if !placedGetters.isEmpty, case .subscriptExpr = placedGetter(e).kind {
+            return placedGetter(e)
+        }
         if !dynamicMembers {
             return e
         }

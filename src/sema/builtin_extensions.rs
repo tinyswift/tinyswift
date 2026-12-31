@@ -486,6 +486,13 @@ impl Checker {
                 }
                 None => self.generic_candidates(&key).iter().any(|c| {
                     let f = &c.decl;
+                    // (A regular expression, not a text.)
+                    let named = |p: &Param| matches!(&p.ty.kind, TypeRefKind::Generic(n, _) if n == "Regex");
+                    if let Some((_, a)) = f.params.iter().zip(&trial).find(|(p, _)| named(p)) {
+                        return self
+                            .expr(&mut a.value.clone(), None)
+                            .is_ok_and(|t| t.to_string().starts_with("Regex<"));
+                    }
                     let closure = |a: &Arg| matches!(a.value.kind, ExprKind::Closure(_));
                     !f.params.iter().zip(&trial).any(|(p, a)| closure(a) && p.ty.is_data())
                 }),

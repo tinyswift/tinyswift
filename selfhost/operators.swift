@@ -726,7 +726,7 @@ func firstAny(_ tokens: [Token]) -> Int {
         let t = tokens[k]
         switch t.tok {
         case .ident(let n):
-            if n == "Any" || n == "AnyHashable" || n == "is" {
+            if ["Any", "AnyHashable", "is", "Mirror", "dump"].contains(n) {
                 return t.at
             }
             if n == "as" && k + 1 < tokens.count {
@@ -804,7 +804,7 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
     var table = OperatorTable()
     var kept: [[Token]] = []
     for tokens in all {
-        kept.append(unmarkBranches(table.unavailable.drop(tokens)))
+        kept.append(unmarkBranches(table.unavailable.drop(try expandRegexes(tokens))))
     }
     kept = globalActors(kept)
     kept = try expandPacks(kept)

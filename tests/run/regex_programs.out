@@ -1,0 +1,13 @@
+4 ["ERROR=2", "INFO=1", "WARN=1"]
+["532/-", "-/500"]
+[x1, '+', 3.5, '*', '(', y_2, '-', 10.0, ')']
+Hi Ann, you have 3 new <things?>.
+some_long_name snakeCaseName
+-12 int
+0xFF hex
+abc word
+? none
+[true, false, false]
+["sister", "sis"]
+true true ["a", "b"]
+["k1", "k2"] v2

@@ -70,14 +70,20 @@ pub(super) fn is_opened(r: &Req) -> bool {
     r.name.starts_with("__w")
 }
 
+/// Starts what `parsed` takes for the hidden name of a `lazy` property.
+pub(super) const LAZY_NAME: &str = "__lazy_name_";
+
 /// `src` as declarations with every token at `span`, and `callee` for the
 /// name `__callee`.
 pub(super) fn parsed(src: &str, callee: &str, span: Span) -> Vec<FuncDecl> {
     let mut tokens = crate::lexer::lex(src).expect("generated code lexes");
     for t in &mut tokens {
         t.span = span;
-        if matches!(&t.tok, Tok::Ident(n) if n == "__callee") {
+        let Tok::Ident(n) = &t.tok else { continue };
+        if n == "__callee" {
             t.tok = Tok::Ident(callee.to_string());
+        } else if let Some(name) = n.strip_prefix(LAZY_NAME) {
+            t.tok = Tok::Ident(format!("{LAZY}{name}"));
         }
     }
     let program = crate::parser::parse(tokens).expect("generated code parses");
@@ -775,6 +781,13 @@ func __c{n}({own}) {effects}{result}{{
             let callee = Callee::Name(AS_ANY.into(), span);
             let call = Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span);
             *e = Expr::new(ExprKind::OptionalEval(Box::new(call)), span);
+            return self.expr(e, Some(some));
+        }
+        // (Which is itself an `Any` in an `Any?`.)
+        if matches!(t, Type::Existential(_)) {
+            let ty = self.written(any, span);
+            let value = Box::new(Expr::new(ExprKind::Paren(Box::new(checked(value, t))), span));
+            *e = Expr::new(ExprKind::Cast { value, kind: CastKind::AsOptional, ty, target: any }, span);
             return self.expr(e, Some(some));
         }
         if same_shape(t, any) {

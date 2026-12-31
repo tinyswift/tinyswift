@@ -30,6 +30,7 @@ pub mod parallel;
 pub mod parser;
 mod places;
 pub mod raw_values;
+pub mod regex;
 pub mod registry;
 pub mod sema;
 pub mod semver;

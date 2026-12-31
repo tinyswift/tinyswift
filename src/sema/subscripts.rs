@@ -86,6 +86,7 @@ impl Checker {
         let unchecked = e.clone();
         let ExprKind::Subscript(base, index) = &e.kind else { return Ok(None) };
         let args = arguments(index);
+        let place = place(e.span, index);
         let labels: Vec<_> = args.iter().map(|a| a.label.clone()).collect();
         let name = self.member_name(id, false, "subscript", Some(&labels), e.span.start);
         let key = (id, member_key(FuncKind::Getter, name.as_deref().unwrap_or("subscript")), labels);
@@ -97,7 +98,7 @@ impl Checker {
         }
         let mut checked = Expr::new(ExprKind::Checked(base.clone()), base.span);
         checked.ty = base.ty;
-        e.kind = call_of(checked, "subscript", args, e.span);
+        e.kind = call_of(checked, "subscript", args, place);
         let t = match self.call(e, expected) {
             // A built-in type has subscripts of its own.
             Err(_) if self.struct_info(id).builtin.is_some() => {
@@ -165,7 +166,17 @@ impl Checker {
             }
         };
         args.push(Arg { label: Some("newValue".into()), value });
-        Ok(Some(Expr::new(call_of((**base).clone(), SUBSCRIPT_SETTER, args, target.span), target.span)))
+        let place = place(target.span, index);
+        Ok(Some(Expr::new(call_of((**base).clone(), SUBSCRIPT_SETTER, args, place), target.span)))
+    }
+}
+
+/// What names the subscript `x[index]` at `span`: the name of the property for
+/// one that stands for a property (see `rewrite_getter`).
+fn place(span: Span, index: &Expr) -> Span {
+    match &index.kind {
+        ExprKind::Tuple(elems) if elems[0].0.as_ref().is_some_and(|l| l.starts_with(GETTER)) => index.span,
+        _ => span,
     }
 }
 

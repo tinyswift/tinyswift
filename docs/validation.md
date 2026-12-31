@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 13,852 | 3,635 | 260 |
-| Unit tests of the standard library | 262 | 661 | 7 |
-| Programs whose output is checked | 97 | 127 | 9 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 14,017 | 3,462 | 268 |
+| Unit tests of the standard library | 286 | 633 | 11 |
+| Programs whose output is checked | 98 | 126 | 9 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -75,7 +75,8 @@ The features that Swift's tests use most and tinyswift lacks:
 
 Each gives an error at compile time.
 
-One difference gives no error. Swift settles once for a generic function what
+Two differences give no error. `Character.wholeNumberValue` knows the digits
+0 to 9 only, not those of other scripts. And Swift settles once for a generic function what
 its names refer to, by what its constraints promise. tinyswift compiles the
 function for each type; it settles functions, methods, properties and
 initializers as Swift does, but a subscript or an operator of a protocol's

@@ -1115,7 +1115,17 @@ func __Character_get_isHexDigit(_ c: Character) -> Bool {
     return c.hexDigitValue != nil
 }
 func __Character_get_isCased(_ c: Character) -> Bool {
-    return c.isUppercase || c.isLowercase || String(c) != c.uppercased() || String(c) != c.lowercased()
+    if c.isUppercase || c.isLowercase {
+        return true
+    }
+    // Titlecase letters, such as U+01C5.
+    let all = c.unicodeScalars
+    switch all.count == 1 ? all[0].value : 0 {
+    case 0x1C5, 0x1C8, 0x1CB, 0x1F2, 0x1F88...0x1F8F, 0x1F98...0x1F9F, 0x1FA8...0x1FAF, 0x1FBC, 0x1FCC, 0x1FFC:
+        return true
+    default:
+        return false
+    }
 }
 // `UInt8.random(in: 1...6)`; those of `Int` and `Double` are in `stdlib.rs`.
 func __tsRandomIn<T: FixedWidthInteger>(_ range: Range<T>) -> T {

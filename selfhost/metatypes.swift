@@ -354,6 +354,8 @@ extension Checker {
                 }
                 (typeAt, typeEnd) = (e.at, e.end)
                 return metatypeCall(try genericType(metatypeName, [t]), args).placed(like: e)
+            case .name(mirrorOf) where args.count == 1:
+                return try mirror(args[0].value, e)
             case .name(typeOfName):
                 return try typeHeld(args[0].value, e)
             case .name("__tsTypeId"):
