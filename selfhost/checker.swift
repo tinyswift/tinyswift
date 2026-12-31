@@ -6573,11 +6573,14 @@ struct Checker {
             }
             (typeParams, selfType, staticCtx, ret) = saved
             scopes = savedScopes
-            if isLibraryType(w.name) {
+            // (Of a library type, those are checked that the program's extensions
+            // add.)
+            let library = isLibraryType(w.name)
+            if library && w.methods.allSatisfy({ $0.nameAt == noPlace }) {
                 continue
             }
             let sigs = methodSigs(w.name, w.methods)
-            for k in 0..<w.methods.count {
+            for k in 0..<w.methods.count where !library || w.methods[k].nameAt != noPlace {
                 let types = memberParams(w.methods[k], w.types)
                 let body = PendingBody(decl: w.methods[k], sig: sigs[k], types: types, owner: w.name)
                 if let key = opaqueMember(sigs[k].ret), opaqueMembers[key] != nil {
