@@ -214,6 +214,28 @@ func joinedToken(_ t: Token) -> Token {
     return Token(tok: t.tok, newlineBefore: false, spaceBefore: false, at: t.at, end: t.end)
 }
 
+// The raw value of a case, which can be any that 64 bits hold.
+struct CaseNumber {
+    var isNegative: Bool
+    var magnitude: UInt64
+    var isTooLarge = false
+
+    // The value of the case after it.
+    func next() -> CaseNumber {
+        var n = self
+        if isNegative && magnitude > 0 {
+            n.magnitude -= 1
+            n.isNegative = n.magnitude > 0
+        } else if magnitude == UInt64.max {
+            n.isTooLarge = true
+        } else {
+            n.isNegative = false
+            n.magnitude += 1
+        }
+        return n
+    }
+}
+
 // Gives the cases without a value theirs: one more than the one before, or
 // the case's name if the raw type is a text.
 func fillRawValues(_ raw: String, _ cases: inout [RawCase]) throws {
@@ -225,7 +247,7 @@ func fillRawValues(_ raw: String, _ cases: inout [RawCase]) throws {
             }
         }
     }
-    var next: Int? = 0
+    var next: CaseNumber? = CaseNumber(isNegative: false, magnitude: 0)
     for k in 0..<cases.count {
         let name = cases[k].name
         if cases[k].value.isEmpty {
@@ -239,16 +261,19 @@ func fillRawValues(_ raw: String, _ cases: inout [RawCase]) throws {
                 cases[k].value = quotedTokens("\"\(identText(name))\"", name.at, name.end)
                 next = nil
             } else if let n = next {
-                cases[k].value = quotedTokens("\(n)", name.at, name.end)
-                next = n + 1
+                if n.isTooLarge {
+                    throw ParseError(message: "integer literal is too large", at: name.at, end: name.end)
+                }
+                cases[k].value = quotedTokens((n.isNegative ? "-" : "") + String(n.magnitude), name.at, name.end)
+                next = n.next()
             } else {
                 throw ParseError(
                     message: "enum case must declare a raw value when the preceding raw value is not an integer",
                     at: name.at, end: name.end)
             }
         } else if let t = cases[k].value.last, case .int(let v) = t.tok {
-            let n = (try? intValue(v)) ?? 0
-            next = cases[k].value.count == 1 ? n &+ 1 : 1 - n
+            let isNegative = cases[k].value.count > 1
+            next = CaseNumber(isNegative: isNegative, magnitude: integerLiteral(v) ?? 0).next()
         } else {
             next = nil
         }

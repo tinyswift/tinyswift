@@ -209,6 +209,9 @@ fn fill(raw: &str, cases: &mut [Case]) -> Result<()> {
                     let message = "enum case must declare a raw value when the preceding raw value is not an integer";
                     return Err(Diagnostic::error(at, message));
                 };
+                if n > u64::MAX as i128 {
+                    return Err(Diagnostic::error(at, "integer literal is too large"));
+                }
                 c.value = quote(&n.to_string(), at);
                 Some(n + 1)
             }
