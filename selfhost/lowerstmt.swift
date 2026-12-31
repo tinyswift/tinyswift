@@ -295,6 +295,10 @@ extension Lower {
         if case .named(let n) = x.ty {
             isClass = info(n).isClass
         }
+        if case .name = rest.kind {
+            // `a? = b` changes `a` itself.
+            isClass = false
+        }
         push()
         try declare(name, own(x), !isClass)
         try assignment(rest, o, value)
@@ -411,6 +415,9 @@ extension Lower {
             if isNilLiteral(e) && optionalInner(v.ty) != nil {
                 let some = isSome(v)
                 return [branch(op("Bool", "not %\(some)"))]
+            }
+            if let inner = optionalInner(v.ty), same(try c.expr(e, isLiteral(e) ? inner : v.ty), inner) {
+                return try pattern(Pattern(kind: .optionalSome(p), at: p.at, end: p.end), v, &bound)
             }
             let x = try value(e, v.ty)
             let same = try equal(x, v)

@@ -271,6 +271,10 @@ impl Checker {
         let lt = self.operand(l)?;
         let rt = self.operand(r)?;
         let logic = matches!(op, BinOp::And | BinOp::Or);
+        // `1.0 / 3` is a `Double`, not a `Decimal`.
+        if is_literal_expr(l) && is_literal_expr(r) && lt.ty != rt.ty && expected.is_none_or(Type::is_numeric) {
+            return Ok(None);
+        }
         if let (Some(a), Some(b)) = (lt.ty, rt.ty) {
             let own = |t: Type| self.member_owner(t).is_some_and(|id| self.struct_info(id).builtin.is_none());
             // Those of `Equatable` and `Comparable` types, and the like.

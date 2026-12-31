@@ -1175,6 +1175,7 @@ test/Constraints/class.swift:8
 test/Constraints/class.swift:9
 test/Constraints/closure_resolution_order.swift:11
 test/Constraints/closure_resolution_order.swift:33
+test/Constraints/closure_resolution_order.swift:37
 test/Constraints/closure_resolution_order.swift:7
 test/Constraints/closures.swift:1035
 test/Constraints/closures.swift:1092
@@ -1224,6 +1225,7 @@ test/Constraints/closures.swift:391
 test/Constraints/closures.swift:392
 test/Constraints/closures.swift:397
 test/Constraints/closures.swift:398
+test/Constraints/closures.swift:406
 test/Constraints/closures.swift:414
 test/Constraints/closures.swift:435
 test/Constraints/closures.swift:437
@@ -2780,6 +2782,7 @@ test/Constraints/patterns.swift:100
 test/Constraints/patterns.swift:101
 test/Constraints/patterns.swift:105
 test/Constraints/patterns.swift:109
+test/Constraints/patterns.swift:166
 test/Constraints/patterns.swift:175
 test/Constraints/patterns.swift:179
 test/Constraints/patterns.swift:205
@@ -3081,6 +3084,7 @@ test/Constraints/rdar65320500.swift:5
 test/Constraints/rdar66234725.swift:15
 test/Constraints/rdar66234725.swift:3
 test/Constraints/rdar66234725.swift:5
+test/Constraints/rdar71858936.swift:17
 test/Constraints/rdar71858936.swift:3
 test/Constraints/requirement_failures_in_contextual_type.swift:24
 test/Constraints/requirement_failures_in_contextual_type.swift:26
@@ -3268,10 +3272,17 @@ test/Constraints/subscript.swift:92
 test/Constraints/subscript.swift:97
 test/Constraints/suspicious_bit_casts.swift:13
 test/Constraints/suspicious_bit_casts.swift:14
+test/Constraints/suspicious_bit_casts.swift:155
 test/Constraints/suspicious_bit_casts.swift:16
 test/Constraints/suspicious_bit_casts.swift:17
 test/Constraints/suspicious_bit_casts.swift:19
+test/Constraints/suspicious_bit_casts.swift:225
+test/Constraints/suspicious_bit_casts.swift:29
 test/Constraints/suspicious_bit_casts.swift:3
+test/Constraints/suspicious_bit_casts.swift:34
+test/Constraints/suspicious_bit_casts.swift:38
+test/Constraints/suspicious_bit_casts.swift:46
+test/Constraints/suspicious_bit_casts.swift:51
 test/Constraints/switch_expr.swift:108
 test/Constraints/switch_expr.swift:114
 test/Constraints/switch_expr.swift:12
@@ -5218,6 +5229,7 @@ test/Interpreter/metadata_cycles.swift:rdar://18067671
 test/Interpreter/metadata_cycles.swift:rdar://18685206
 test/Interpreter/metadata_cycles.swift:rdar://18847269
 test/Interpreter/metadata_cycles.swift:rdar://19320857
+test/Interpreter/metadata_cycles.swift:rdar://33767511
 test/Interpreter/metatype.swift
 test/Interpreter/moveonly.swift:AddressOnly
 test/Interpreter/moveonly.swift:deinit_not_called_in_init_when_assigned
@@ -5235,8 +5247,10 @@ test/Interpreter/moveonly_loop.swift
 test/Interpreter/moveonly_maximize.swift
 test/Interpreter/moveonly_reinit_noncontiguous.swift
 test/Interpreter/moveonly_resilient_deinit_on_throw_same_module.swift
+test/Interpreter/multi_payload_shifting.swift:test-shift-fix
 test/Interpreter/noimplicitcopy_parameters.swift
 test/Interpreter/object.swift
+test/Interpreter/optional_lvalues.swift
 test/Interpreter/parameterized_existentials.swift:basic
 test/Interpreter/parameterized_existentials.swift:casting
 test/Interpreter/parameterized_existentials.swift:casting~2
@@ -5246,6 +5260,7 @@ test/Interpreter/protocol_extensions.swift:Count
 test/Interpreter/protocol_extensions.swift:MutatingAlgorithms
 test/Interpreter/protocol_initializers.swift:ClassInit_Failure
 test/Interpreter/protocol_initializers.swift:ClassInit_Success
+test/Interpreter/protocol_lookup.swift
 test/Interpreter/protocols.swift
 test/Interpreter/rdar15674812.swift
 test/Interpreter/selector_arguments.swift
@@ -5271,7 +5286,10 @@ test/Interpreter/variadic_generic_tuples.swift:expandTuple
 test/Interpreter/variadic_generic_types.swift:FancyTuple
 test/Interpreter/variadic_generic_types.swift:OuterRepeated
 test/Interpreter/variadic_generic_types.swift:SequenceElementTuple
+test/Interpreter/weak.swift
 test/Interpreter/wildcard_dispatch_on_catch.swift
+test/Interpreter/withoutActuallyEscaping.swift:ExpectNoCrash
+test/Interpreter/withoutActuallyEscaping.swift:ExpectThrowingNoCrash
 test/Interpreter/writeback.swift
 test/Misc/expression_too_complex_3.swift:5
 test/Misc/serialized-diagnostics-interpret-mode.swift:14
@@ -5558,6 +5576,7 @@ test/Parse/enum.swift:170
 test/Parse/enum.swift:174
 test/Parse/enum.swift:179
 test/Parse/enum.swift:185
+test/Parse/enum.swift:191
 test/Parse/enum.swift:198
 test/Parse/enum.swift:20
 test/Parse/enum.swift:202
@@ -5588,11 +5607,13 @@ test/Parse/enum.swift:296
 test/Parse/enum.swift:3
 test/Parse/enum.swift:30
 test/Parse/enum.swift:303
+test/Parse/enum.swift:318
 test/Parse/enum.swift:33
 test/Parse/enum.swift:341
 test/Parse/enum.swift:348
 test/Parse/enum.swift:35
-test/Parse/enum.swift:355
+test/Parse/enum.swift:350
+test/Parse/enum.swift:360
 test/Parse/enum.swift:365
 test/Parse/enum.swift:371
 test/Parse/enum.swift:383
@@ -5989,6 +6010,7 @@ test/Parse/omit_return.swift:452
 test/Parse/omit_return.swift:456
 test/Parse/omit_return.swift:46
 test/Parse/omit_return.swift:460
+test/Parse/omit_return.swift:464
 test/Parse/omit_return.swift:468
 test/Parse/omit_return.swift:472
 test/Parse/omit_return.swift:484
@@ -6333,6 +6355,7 @@ test/Parse/omit_return_ifdecl.swift:635
 test/Parse/omit_return_ifdecl.swift:641
 test/Parse/omit_return_ifdecl.swift:647
 test/Parse/omit_return_ifdecl.swift:653
+test/Parse/omit_return_ifdecl.swift:659
 test/Parse/omit_return_ifdecl.swift:665
 test/Parse/omit_return_ifdecl.swift:671
 test/Parse/omit_return_ifdecl.swift:689
@@ -6445,6 +6468,7 @@ test/Parse/optional_chain_lvalues.swift:33
 test/Parse/optional_chain_lvalues.swift:35
 test/Parse/optional_chain_lvalues.swift:38
 test/Parse/optional_chain_lvalues.swift:39
+test/Parse/optional_chain_lvalues.swift:41
 test/Parse/optional_chain_lvalues.swift:42
 test/Parse/optional_chain_lvalues.swift:45
 test/Parse/optional_chain_lvalues.swift:48
@@ -7092,6 +7116,7 @@ test/SILGen/unreachable_code.swift:75
 test/SILGen/unreachable_code.swift:85
 test/SILGen/unreachable_code.swift:9
 test/SILGen/unreachable_code.swift:94
+test/SILGen/without_actually_escaping_that_doesnt_actually_escape.swift:3
 test/SILGen/witness-init-requirement-with-base-class-init.swift:24
 test/SILGen/witness-init-requirement-with-base-class-init.swift:32
 test/SILGen/witness-init-requirement-with-base-class-init.swift:36
@@ -7203,6 +7228,7 @@ test/SILOptimizer/castoptimizer-wrongscope.swift:12
 test/SILOptimizer/castoptimizer-wrongscope.swift:13
 test/SILOptimizer/castoptimizer-wrongscope.swift:14
 test/SILOptimizer/closure_lifetime_fixup_undef.swift:6
+test/SILOptimizer/constant_propagation_diagnostics.swift:4
 test/SILOptimizer/consume_operator_nonlocalmemory.swift:13
 test/SILOptimizer/consume_operator_nonlocalmemory.swift:15
 test/SILOptimizer/consume_operator_nonlocalmemory.swift:21
@@ -7433,6 +7459,7 @@ test/SILOptimizer/if_expr.swift:5
 test/SILOptimizer/infinite_recursion.swift:100
 test/SILOptimizer/infinite_recursion.swift:108
 test/SILOptimizer/infinite_recursion.swift:109
+test/SILOptimizer/infinite_recursion.swift:111
 test/SILOptimizer/infinite_recursion.swift:120
 test/SILOptimizer/infinite_recursion.swift:13
 test/SILOptimizer/infinite_recursion.swift:143
@@ -7468,6 +7495,7 @@ test/SILOptimizer/infinite_recursion.swift:92
 test/SILOptimizer/invalid_escaping_captures.swift:111
 test/SILOptimizer/invalid_escaping_captures.swift:140
 test/SILOptimizer/invalid_escaping_captures.swift:149
+test/SILOptimizer/invalid_escaping_captures.swift:158
 test/SILOptimizer/invalid_escaping_captures.swift:166
 test/SILOptimizer/invalid_escaping_captures.swift:180
 test/SILOptimizer/invalid_escaping_captures.swift:182
@@ -8346,6 +8374,7 @@ test/Sema/diag_unintended_optional_behavior.swift:169
 test/Sema/diag_unintended_optional_behavior.swift:189
 test/Sema/diag_unintended_optional_behavior.swift:191
 test/Sema/diag_unintended_optional_behavior.swift:200
+test/Sema/diag_unintended_optional_behavior.swift:210
 test/Sema/diag_unintended_optional_behavior.swift:3
 test/Sema/diag_unintended_optional_behavior.swift:62
 test/Sema/diag_unintended_optional_behavior.swift:7
@@ -8416,6 +8445,7 @@ test/Sema/editor_placeholders.swift:5
 test/Sema/editor_placeholders.swift:7
 test/Sema/enum_raw_representable.swift:10
 test/Sema/enum_raw_representable.swift:117
+test/Sema/enum_raw_representable.swift:12
 test/Sema/enum_raw_representable.swift:122
 test/Sema/enum_raw_representable.swift:123
 test/Sema/enum_raw_representable.swift:124
@@ -8447,7 +8477,9 @@ test/Sema/enum_raw_representable.swift:3
 test/Sema/enum_raw_representable.swift:35
 test/Sema/enum_raw_representable.swift:39
 test/Sema/enum_raw_representable.swift:43
+test/Sema/enum_raw_representable.swift:44
 test/Sema/enum_raw_representable.swift:46
+test/Sema/enum_raw_representable.swift:47
 test/Sema/enum_raw_representable.swift:69
 test/Sema/enum_raw_representable.swift:7
 test/Sema/enum_raw_representable.swift:74
@@ -8986,6 +9018,7 @@ test/TypeCoercion/protocols.swift:90
 test/TypeCoercion/return_coercion.swift:3
 test/TypeCoercion/return_coercion.swift:4
 test/TypeCoercion/return_coercion.swift:5
+test/TypeCoercion/return_coercion.swift:7
 test/TypeCoercion/subtyping.swift:13
 test/TypeCoercion/subtyping.swift:17
 test/TypeCoercion/subtyping.swift:18
@@ -9563,6 +9596,7 @@ test/decl/class/effectful_properties.swift:90
 test/decl/class/nonoverride.swift:3
 test/decl/enum/bool_raw_value.swift:14
 test/decl/enum/bool_raw_value.swift:26
+test/decl/enum/bool_raw_value.swift:8
 test/decl/enum/enumtest.swift:114
 test/decl/enum/enumtest.swift:115
 test/decl/enum/enumtest.swift:117
@@ -11217,12 +11251,14 @@ test/decl/protocol/special/coding/enum_codable_codingkeys_typealias.swift:30
 test/decl/protocol/special/coding/enum_codable_exclude_element.swift:3
 test/decl/protocol/special/coding/enum_codable_excluded_optional_properties.swift:16
 test/decl/protocol/special/coding/enum_codable_excluded_optional_properties.swift:3
+test/decl/protocol/special/coding/enum_codable_ignore_nonconforming_property.swift:26
 test/decl/protocol/special/coding/enum_codable_ignore_nonconforming_property.swift:3
 test/decl/protocol/special/coding/enum_codable_invalid_codingkeys.swift:15
 test/decl/protocol/special/coding/enum_codable_invalid_codingkeys.swift:25
 test/decl/protocol/special/coding/enum_codable_invalid_codingkeys.swift:5
 test/decl/protocol/special/coding/enum_codable_member_type_lookup.swift:7
 test/decl/protocol/special/coding/enum_codable_nonconforming_property.swift:11
+test/decl/protocol/special/coding/enum_codable_nonconforming_property.swift:16
 test/decl/protocol/special/coding/enum_codable_nonconforming_property.swift:3
 test/decl/protocol/special/coding/enum_codable_reordered_codingkeys.swift:4
 test/decl/protocol/special/coding/enum_codable_simple.swift:55
@@ -11298,6 +11334,8 @@ test/decl/protocol/special/coding/enum_coding_key_extension.swift:35
 test/decl/protocol/special/coding/enum_coding_key_extension.swift:36
 test/decl/protocol/special/coding/enum_coding_key_extension.swift:5
 test/decl/protocol/special/coding/enum_coding_key_extension.swift:9
+test/decl/protocol/special/coding/enum_coding_key_int_raw_type.swift
+test/decl/protocol/special/coding/enum_coding_key_no_raw_type.swift
 test/decl/protocol/special/coding/enum_coding_key_partial_implementation.swift:10
 test/decl/protocol/special/coding/enum_coding_key_partial_implementation.swift:104
 test/decl/protocol/special/coding/enum_coding_key_partial_implementation.swift:105
@@ -11363,6 +11401,7 @@ test/decl/protocol/special/coding/enum_coding_key_partial_implementation.swift:9
 test/decl/protocol/special/coding/enum_coding_key_partial_implementation.swift:95
 test/decl/protocol/special/coding/enum_coding_key_partial_implementation.swift:96
 test/decl/protocol/special/coding/enum_coding_key_partial_implementation.swift:98
+test/decl/protocol/special/coding/enum_coding_key_string_raw_type.swift
 test/decl/protocol/special/coding/enum_coding_key_unavailable_element.swift
 test/decl/protocol/special/coding/immutable_property.swift:3
 test/decl/protocol/special/coding/iuo_crash.swift:6
@@ -11654,6 +11693,7 @@ test/decl/var/properties.swift:1055
 test/decl/var/properties.swift:106
 test/decl/var/properties.swift:1065
 test/decl/var/properties.swift:11
+test/decl/var/properties.swift:113
 test/decl/var/properties.swift:1152
 test/decl/var/properties.swift:1156
 test/decl/var/properties.swift:1177
@@ -11915,6 +11955,7 @@ test/expr/capture/inout.swift:16
 test/expr/capture/nested_class.swift:15
 test/expr/capture/nested_class.swift:26
 test/expr/capture/nested_class.swift:3
+test/expr/capture/nested_class.swift:41
 test/expr/capture/noescape-error.swift:3
 test/expr/capture/noescape-error.swift:4
 test/expr/capture/noescape-error.swift:6
@@ -12061,7 +12102,6 @@ test/expr/closure/closures.swift:11
 test/expr/closure/closures.swift:1147
 test/expr/closure/closures.swift:115
 test/expr/closure/closures.swift:1152
-test/expr/closure/closures.swift:1159
 test/expr/closure/closures.swift:116
 test/expr/closure/closures.swift:119
 test/expr/closure/closures.swift:1192
@@ -12108,6 +12148,7 @@ test/expr/closure/closures.swift:494
 test/expr/closure/closures.swift:498
 test/expr/closure/closures.swift:5
 test/expr/closure/closures.swift:503
+test/expr/closure/closures.swift:505
 test/expr/closure/closures.swift:518
 test/expr/closure/closures.swift:564
 test/expr/closure/closures.swift:677
@@ -12763,6 +12804,7 @@ test/expr/unary/if_expr.swift:29
 test/expr/unary/if_expr.swift:295
 test/expr/unary/if_expr.swift:300
 test/expr/unary/if_expr.swift:308
+test/expr/unary/if_expr.swift:313
 test/expr/unary/if_expr.swift:318
 test/expr/unary/if_expr.swift:327
 test/expr/unary/if_expr.swift:34
@@ -12886,6 +12928,7 @@ test/expr/unary/switch_expr.swift:351
 test/expr/unary/switch_expr.swift:358
 test/expr/unary/switch_expr.swift:363
 test/expr/unary/switch_expr.swift:371
+test/expr/unary/switch_expr.swift:376
 test/expr/unary/switch_expr.swift:386
 test/expr/unary/switch_expr.swift:401
 test/expr/unary/switch_expr.swift:41
@@ -13021,6 +13064,7 @@ test/stdlib/StaticPrintDisabled.swift
 test/stdlib/Strideable.swift:Contains
 test/stdlib/Strideable.swift:Double
 test/stdlib/Strideable.swift:FloatingPointStride
+test/stdlib/StringAPICString.swift:String.withCString
 test/stdlib/StringCompatibilityDiagnostics.swift:3
 test/stdlib/StringDescribing.swift:String(describing:)_shouldn't_include_extra_stuff_if_the_class_is_private
 test/stdlib/StringDiagnostics_without_Foundation.swift:12
@@ -13032,12 +13076,15 @@ test/stdlib/UTF8SpanQueriesComparisons.swift:UTF8Span/Sequence_equal
 test/stdlib/UnicodeScalarDiagnostics.swift:6
 test/stdlib/UnicodeScalarDiagnostics.swift:8
 test/stdlib/UnsafePointerDiagnostics.swift:102
+test/stdlib/UnsafePointerDiagnostics.swift:133
 test/stdlib/UnsafePointerDiagnostics.swift:143
 test/stdlib/UnsafePointerDiagnostics.swift:359
 test/stdlib/UnsafePointerDiagnostics_warning.swift:218
 test/stdlib/UnsafeRawBufferPointer.swift:copy.bytes.overflow
 test/stdlib/UnsafeRawBufferPointer.swift:copy.sequence.overflow
+test/stdlib/UnsafeRawBufferPointer.swift:copyBytes.sequence.overflow
 test/stdlib/UnsafeRawBufferPointer.swift:copyBytes.withoutContiguousStorage
+test/stdlib/UnsafeRawBufferPointer.swift:copyMemory.overflow
 test/stdlib/UnsafeRawBufferPointer.swift:empty
 test/stdlib/UnsafeRawBufferPointer.swift:initFromArray
 test/stdlib/UnsafeRawBufferPointer.swift:initFromValue
@@ -13052,6 +13099,12 @@ test/stdlib/UnsafeRawBufferPointer.swift:store.after
 test/stdlib/UnsafeRawBufferPointer.swift:store.before
 test/stdlib/UnsafeRawBufferPointer.swift:store.unaligned
 test/stdlib/UnsafeRawBufferPointer.swift:store.valid
+test/stdlib/UnsafeRawBufferPointer.swift:subscript.get.overflow
+test/stdlib/UnsafeRawBufferPointer.swift:subscript.get.underflow
+test/stdlib/UnsafeRawBufferPointer.swift:subscript.range.get.overflow
+test/stdlib/UnsafeRawBufferPointer.swift:subscript.range.get.underflow
+test/stdlib/UnsafeRawBufferPointer.swift:subscript.set.overflow
+test/stdlib/UnsafeRawBufferPointer.swift:subscript.set.underflow
 test/stdlib/UnsafeRawBufferPointer.swift:withUnsafeBytes.Sequence
 test/stdlib/integer_comparison_typeinference.swift:Int8
 test/stdlib/sort_integers.swift
@@ -13158,6 +13211,7 @@ test/stmt/foreach.swift:272
 test/stmt/foreach.swift:277
 test/stmt/foreach.swift:29
 test/stmt/foreach.swift:321
+test/stmt/foreach.swift:346
 test/stmt/foreach.swift:356
 test/stmt/foreach.swift:4
 test/stmt/foreach.swift:40
@@ -13180,6 +13234,7 @@ test/stmt/if_while_var.swift:117
 test/stmt/if_while_var.swift:12
 test/stmt/if_while_var.swift:120
 test/stmt/if_while_var.swift:125
+test/stmt/if_while_var.swift:132
 test/stmt/if_while_var.swift:144
 test/stmt/if_while_var.swift:145
 test/stmt/if_while_var.swift:148
@@ -13220,6 +13275,7 @@ test/stmt/if_while_var.swift:6
 test/stmt/if_while_var.swift:61
 test/stmt/if_while_var.swift:62
 test/stmt/if_while_var.swift:64
+test/stmt/if_while_var.swift:66
 test/stmt/if_while_var.swift:67
 test/stmt/if_while_var.swift:7
 test/stmt/if_while_var.swift:70
@@ -13261,6 +13317,7 @@ test/stmt/statements.swift:290
 test/stmt/statements.swift:300
 test/stmt/statements.swift:347
 test/stmt/statements.swift:351
+test/stmt/statements.swift:395
 test/stmt/statements.swift:405
 test/stmt/statements.swift:422
 test/stmt/statements.swift:430
@@ -13429,6 +13486,8 @@ test/type/opaque_generic_superclass_constraint.swift:5
 test/type/opaque_parameters.swift:114
 test/type/opaque_parameters.swift:116
 test/type/opaque_parameters.swift:12
+test/type/opaque_parameters.swift:120
+test/type/opaque_parameters.swift:126
 test/type/opaque_parameters.swift:13
 test/type/opaque_parameters.swift:136
 test/type/opaque_parameters.swift:16
@@ -13766,6 +13825,7 @@ validation-test/SILOptimizer/issue-72615.swift:13
 validation-test/SILOptimizer/issue-72615.swift:28
 validation-test/SILOptimizer/issue-72615.swift:6
 validation-test/SILOptimizer/issue-73859.swift
+validation-test/SILOptimizer/rdar133969821.swift
 validation-test/SILOptimizer/rdar137960229.swift:3
 validation-test/SILOptimizer/rdar137960229.swift:7
 validation-test/Sema/OverridesAndOverloads.swift:contravariant_return_type_override,_base_class_to_derived_class
@@ -13831,6 +13891,7 @@ validation-test/Sema/type_checker_crashers_fixed/rdar139235128.swift:9
 validation-test/Sema/type_checker_crashers_fixed/rdar141012049.swift:3
 validation-test/Sema/type_checker_crashers_fixed/rdar151943924.swift:3
 validation-test/Sema/type_checker_crashers_fixed/rdar151943924.swift:8
+validation-test/Sema/type_checker_crashers_fixed/rdar27261929.swift:12
 validation-test/Sema/type_checker_crashers_fixed/rdar27261929.swift:8
 validation-test/Sema/type_checker_crashers_fixed/rdar45470505.swift:3
 validation-test/Sema/type_checker_crashers_fixed/rdar48994658.swift:16
@@ -14051,6 +14112,10 @@ validation-test/stdlib/BoolDiagnostics_Dataflow.swift:45
 validation-test/stdlib/BoolDiagnostics_Dataflow.swift:52
 validation-test/stdlib/BoolDiagnostics_Dataflow.swift:6
 validation-test/stdlib/ComplexOperators.swift:104
+validation-test/stdlib/ComplexOperators.swift:121
+validation-test/stdlib/ComplexOperators.swift:127
+validation-test/stdlib/ComplexOperators.swift:145
+validation-test/stdlib/ComplexOperators.swift:151
 validation-test/stdlib/ComplexOperators.swift:16
 validation-test/stdlib/ComplexOperators.swift:27
 validation-test/stdlib/ComplexOperators.swift:31
@@ -14058,14 +14123,24 @@ validation-test/stdlib/ComplexOperators.swift:32
 validation-test/stdlib/ComplexOperators.swift:33
 validation-test/stdlib/ComplexOperators.swift:34
 validation-test/stdlib/ComplexOperators.swift:35
+validation-test/stdlib/ComplexOperators.swift:36
+validation-test/stdlib/ComplexOperators.swift:37
+validation-test/stdlib/ComplexOperators.swift:38
 validation-test/stdlib/ComplexOperators.swift:39
 validation-test/stdlib/ComplexOperators.swift:40
+validation-test/stdlib/ComplexOperators.swift:43
+validation-test/stdlib/ComplexOperators.swift:44
+validation-test/stdlib/ComplexOperators.swift:47
+validation-test/stdlib/ComplexOperators.swift:48
 validation-test/stdlib/ComplexOperators.swift:51
 validation-test/stdlib/ComplexOperators.swift:57
 validation-test/stdlib/ComplexOperators.swift:6
 validation-test/stdlib/ComplexOperators.swift:63
 validation-test/stdlib/ComplexOperators.swift:69
 validation-test/stdlib/ComplexOperators.swift:75
+validation-test/stdlib/ComplexOperators.swift:81
+validation-test/stdlib/ComplexOperators.swift:87
+validation-test/stdlib/ComplexOperators.swift:93
 validation-test/stdlib/ComplexOperators.swift:99
 validation-test/stdlib/ErrorHandling.swift:ErrorHandling/Array_flatMap
 validation-test/stdlib/ErrorHandling.swift:ErrorHandling/Collection_map
@@ -14076,11 +14151,13 @@ validation-test/stdlib/ErrorHandling.swift:ErrorHandling/forEach
 validation-test/stdlib/ErrorHandling.swift:ErrorHandling/min
 validation-test/stdlib/ErrorHandling.swift:ErrorHandling/reduce
 validation-test/stdlib/ErrorHandling.swift:ErrorHandling/split
+validation-test/stdlib/ErrorHandling.swift:ErrorHandling/withCString_extends_lifetime
 validation-test/stdlib/ErrorHandling.swift:ErrorHandling/withUnsafeMutableBufferPointer_restores_array_on_throw
 validation-test/stdlib/Generator.swift:IteratorsModelSequenceByDeclaration
 validation-test/stdlib/Generator.swift:RangeIteratorConformsToSequence
 validation-test/stdlib/HashedCollectionFilter.swift:Dictionary.filter(_:)_->_[Key:_Value]
 validation-test/stdlib/HashedCollectionFilter.swift:Set.filter(_:)_->_Set<Element>
+validation-test/stdlib/HashedCollectionFilter.swift:Set.filter(_:)_->_[Element]_available
 validation-test/stdlib/OptionSet.swift:==.EmptySet
 validation-test/stdlib/OptionSet.swift:==.MultipleOptions
 validation-test/stdlib/OptionSet.swift:==.SingleOption
@@ -14096,6 +14173,9 @@ validation-test/stdlib/OptionSet.swift:FormSymmetricDifference.SingleOption
 validation-test/stdlib/OptionSet.swift:FormUnion.EmptySet
 validation-test/stdlib/OptionSet.swift:FormUnion.MultipleOptions
 validation-test/stdlib/OptionSet.swift:FormUnion.SingleOption
+validation-test/stdlib/OptionSet.swift:Insert.EmptySet
+validation-test/stdlib/OptionSet.swift:Insert.MultipleOptions
+validation-test/stdlib/OptionSet.swift:Insert.SingleOption
 validation-test/stdlib/OptionSet.swift:Intersection.EmptySet
 validation-test/stdlib/OptionSet.swift:Intersection.MultipleOptions
 validation-test/stdlib/OptionSet.swift:Intersection.SingleOption

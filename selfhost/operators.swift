@@ -166,7 +166,7 @@ struct OperatorTable {
     // The associated types that protocols name in their headers, which are
     // looked for in all files, too: what `P<Int>` is about.
     var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"], "AsyncSequence": ["Element", "Failure"],
-        "AsyncIteratorProtocol": ["Element", "Failure"]]
+        "AsyncIteratorProtocol": ["Element", "Failure"], "RangeExpression": ["Bound"]]
 
     // The `typealias` declarations at the top level.
     var typeMacros: [String: TypeMacro] = [:]
@@ -836,7 +836,13 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
             }
         }
     }
+    for f in 0..<out.count {
+        try expandRawValues(&out[f])
+    }
     table.wrappers = try findWrappers(&out)
+    for f in 0..<out.count {
+        expandAnyPatterns(&out[f])
+    }
     table.builders = try findBuilders(&out)
     return (out, table)
 }

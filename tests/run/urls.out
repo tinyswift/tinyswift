@@ -1,0 +1,49 @@
+https://user:secret@example.com:8080/a/b.txt?x=1&y=2#top
+  https example.com 8080 user /a/b.txt x=1&y=2 top
+  b.txt txt ["/", "a", "b.txt"] false false
+http://example.com
+  http example.com 0 -  - -
+    [] false false
+https://example.com/some/folder/
+  https example.com 0 - /some/folder - -
+  folder  ["/", "some", "folder"] true false
+mailto:someone@example.com
+  mailto - 0 - someone@example.com - -
+  someone@example.com com ["someone@example.com"] false false
+https://example.com/caf%C3%A9%20bar/x.tar.gz
+  https example.com 0 - /café bar/x.tar.gz - -
+  x.tar.gz gz ["/", "café bar", "x.tar.gz"] false false
+true true https://example.com/a%20b
+intro.html https://example.com/docs/guide/intro.html false
+../api/ https://example.com/docs/api/ false
+/root https://example.com/root false
+?q=1 https://example.com/docs/guide/index.html?q=1 false
+#part https://example.com/docs/guide/index.html#part false
+//other.org/x https://other.org/x false
+https://swift.org https://swift.org true
+./a/./b/../c https://example.com/docs/guide/a/c false
+a/b?c -- https://example.com/docs/guide/index.html a/b?c a/b /docs/guide/a/b https://example.com/docs/guide/index.html
+https://example.com/files/my%20report.pdf
+https://example.com/files/a/b/ https://example.com/files/c https://example.com/files/x%2Fy
+https://example.com/files/sub/
+https://example.com/files/z.md
+https://example.com/files/p/
+https://example.com/files?q=a%26b%3Dc%20d&flag
+https://example.com/files/one.json?n=1 https://e.com/b/c
+file:///no%20such%20folder/notes.txt /no such folder/notes.txt true /no such folder
+https://api.example.com/v1/search%20items?q=swift%20%26%20c&page=2#results https://api.example.com/v1/search%20items?q=swift%20%26%20c&page=2#results
+q=swift & c&page=2 q=swift%20%26%20c&page=2 /v1/search%20items
+https://me@api.example.com:8443/v1/search%20items#results
+name Ann Lee
+empty 
+none nil
+n 3
+3 name=Ann Lee
+true none
+/docs/guide/index.html
+a%20b/c?d=%C3%A9&f
+a%20b%2Fc%3Fd
+50% café invalid invalid
+name%3Dx%2By
+{"title":"Home","url":"https://example.com/a?b=1"} true
+1 1

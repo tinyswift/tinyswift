@@ -1,6 +1,8 @@
 //! tinyswift: a small, fast compiler for a subset of Swift.
 
+pub mod any_patterns;
 pub mod ast;
+pub mod build_cache;
 pub mod cheader;
 pub mod codegen_c;
 pub mod conditional;
@@ -26,6 +28,8 @@ pub mod package;
 pub mod packs;
 pub mod parallel;
 pub mod parser;
+mod places;
+pub mod raw_values;
 pub mod registry;
 pub mod sema;
 pub mod semver;

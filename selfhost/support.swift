@@ -185,6 +185,12 @@ func __tsObjectBits<T>(_ x: T) -> Int {
     return __irCast(x)
 }
 
+// How many references there are to the object at `bits`.
+func __tsReferences(_ bits: Int) -> Int {
+    // (What is loaded from an array comes after its header.)
+    return __irRawLoad(__irCast(bits), -32)
+}
+
 // The library's `UnsafeMutableRawPointer(bitPattern:)` checks for 0.
 func __tsRawFromBits(_ x: Int) -> UnsafeMutableRawPointer {
     return __irCast(x)

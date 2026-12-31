@@ -1,4 +1,4 @@
+// expect-error: 3:5: 'weak' may only be applied to class types, not 'Int?'
 struct S {
     weak var a: Int?
 }
-// expect-error: 2:5: 'weak' properties are only supported in classes for now

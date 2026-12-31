@@ -118,6 +118,10 @@ extension Checker {
         switch e.kind {
         case .member(let base, let written):
             let (name, labels) = nameParts(written)
+            // `Box.init` of a `Box<T>`: the arguments say what `T` is.
+            if name == "init", case .name(let n) = base.kind, let m = genericInitializer(n, labels, want) {
+                return calling(.plain(.name(n)), m, want, e)
+            }
             if mayNameType(base) {
                 guard let ref = namedType(base), let t = try? resolveValue(ref) else {
                     return nil
@@ -244,7 +248,45 @@ extension Checker {
                 return Meant(labels: names, params: types)
             }
         }
-        return try choose(t, "init", "init", labels, want)
+        var chosen = try choose(t, "init", "init", labels, want)
+        // (An `init?` itself throws where it returns `nil`.)
+        if let m = chosen, let f = failables(n).first(where: { $0.labels == m.labels }) {
+            chosen!.throwing = f.throwsType != nil
+        }
+        return chosen
+    }
+
+    // The initializer that `n.init` means for the parameters that are
+    // wanted, if `n` is a generic type.
+    func genericInitializer(_ n: String, _ labels: [String]?, _ want: ([Ty], Ty)?) -> Meant? {
+        guard let (ps, _) = want else {
+            return nil
+        }
+        var parts: [Ty] = []
+        if ps.count == 1, case .tuple(_, let elems) = ps[0] {
+            parts = elems
+        }
+        var all: [[String]] = []
+        if let d = genericStructs[n] {
+            for m in d.body.methods where m.kind == "init" {
+                all.append(m.params.map { $0.label ?? "" })
+            }
+            if all.isEmpty && d.kind == "struct" {
+                all.append(d.body.fields.map { $0.name })
+            }
+        } else if let d = genericEnums[n] {
+            for m in d.body.methods where m.kind == "init" {
+                all.append(m.params.map { $0.label ?? "" })
+            }
+        } else {
+            return (n == "Array" || n == "Set") && ps.count == 1 && labels == nil ? Meant(labels: [""], params: ps) : nil
+        }
+        for types in [ps, parts] {
+            for l in all where !l.isEmpty && l.count == types.count && (labels == nil || labels! == l) {
+                return Meant(labels: l, params: types)
+            }
+        }
+        return nil
     }
 
     // `{ $a, $b in called($a, label: $b) }`.

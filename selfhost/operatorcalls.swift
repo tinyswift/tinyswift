@@ -268,6 +268,12 @@ extension Checker {
                 return nil
             }
             let operands = [try operand(l), try operand(r)]
+            // `1.0 / 3` is a `Double`, not a `Decimal`.
+            if isLiteral(l) && isLiteral(r), let a = operands[0].ty, let b = operands[1].ty, !same(a, b),
+                expected.map({ isNumeric($0) }) != false
+            {
+                return nil
+            }
             if let a = operands[0].ty, let b = operands[1].ty {
                 let logic = op == "&&" || op == "||" || op == "<<" || op == ">>" || op == "&<<" || op == "&>>"
                 // Those of `Equatable` and `Comparable` types, and the like.

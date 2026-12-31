@@ -7,12 +7,13 @@ use super::*;
 use crate::lexer::{StrPart, Tok, Token};
 
 const ANY_HASHABLE: &str = "AnyHashable";
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 28] = [
     ANY_HASHABLE,
     "TextOutputStream",
     "MemoryLayout",
     "Identifiable",
     "ObjectIdentifier",
+    "isKnownUniquelyReferenced",
     "AnyIterator",
     "AnySequence",
     "IteratorSequence",
@@ -26,9 +27,29 @@ const NAMES: [&str; 18] = [
     "StringInterpolationProtocol",
     "RandomNumberGenerator",
     "SystemRandomNumberGenerator",
+    "unsafeBitCast",
+    "withoutActuallyEscaping",
+    "_isDebugAssertConfiguration",
+    "withCString",
+    "utf16Offset",
+    "@__Weakly",
+    "@__Unownedly",
+    "cString",
+    "validatingCString",
 ];
 const COLLECTION_TYPES: [&str; 6] =
     ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement", "difference", "CollectionDifference"];
+
+/// Foundation's calendar, time zones and formatters of dates
+/// (`dates.swift`).
+pub(super) const DATE_NAMES: [&str; 5] = ["TimeZone", "Calendar", "DateComponents", "DateFormatter", "Locale"];
+
+/// Foundation's decimal numbers and formatter of numbers (`decimals.swift`).
+pub(super) const DECIMAL_NAMES: [&str; 5] =
+    ["Decimal", "NSNumber", "NSDecimalNumber", "NumberFormatter", "NSDecimalRound"];
+
+/// Foundation's URLs (`urls.swift`).
+pub(super) const URL_NAMES: [&str; 3] = ["URL", "URLComponents", "URLQueryItem"];
 
 /// What gives or names a buffer pointer (`buffers.swift`).
 const BUFFER_NAMES: [&str; 10] = [
@@ -48,8 +69,11 @@ const BUFFER_NAMES: [&str; 10] = [
 /// buffer pointers.
 pub(crate) fn uses(tokens: &[Token]) -> (bool, bool, bool) {
     let named = |names: &[&str]| tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(n) if names.contains(&n.as_str())));
-    let prints =
-        |w: &[Token]| matches!(&w[0].tok, Tok::Ident(n) if n == "to") && w[1].tok == Tok::Colon && w[2].tok == Tok::Amp;
+    let prints = |w: &[Token]| {
+        matches!(&w[0].tok, Tok::Ident(n) if n == "to")
+            && w[1].tok == Tok::Colon
+            && matches!(w[2].tok, Tok::Amp | Tok::Op(BinOp::BitAnd))
+    };
     (
         named(&NAMES)
             || tokens.windows(2).any(is_lazy)
@@ -65,6 +89,13 @@ pub(crate) fn uses_data(tokens: &[Token]) -> bool {
     let is = |t: &Token, name: &str| matches!(&t.tok, Tok::Ident(n) if n == name);
     let imports = |w: &[Token]| is(&w[1], "Foundation") && is(&w[0], "import");
     tokens.windows(2).any(imports) && tokens.iter().any(|t| is(t, "Data"))
+}
+
+/// Whether `tokens` name one of the types for dates, for decimal numbers, and
+/// for URLs.
+pub(crate) fn uses_formats(tokens: &[Token]) -> (bool, bool, bool) {
+    let named = |names: &[&str]| tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(n) if names.contains(&n.as_str())));
+    (named(&DATE_NAMES), named(&DECIMAL_NAMES), named(&URL_NAMES))
 }
 
 /// Whether `w` is `.lazy`.

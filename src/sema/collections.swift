@@ -68,6 +68,8 @@ struct Slice<Base: Collection>: Collection {
         return base[position]
     }
     subscript(bounds: Range<Base.Index>) -> Slice<Base> {
+        precondition(bounds.lowerBound >= startIndex, "Out of bounds: range begins before startIndex")
+        precondition(bounds.upperBound <= endIndex, "Out of bounds: range ends after endIndex")
         return Slice(base: base, bounds: bounds)
     }
     func index(after i: Base.Index) -> Base.Index {
@@ -192,6 +194,8 @@ extension Collection where Element: Equatable {
 }
 extension Collection where SubSequence == Slice<Self> {
     subscript(bounds: Range<Index>) -> Slice<Self> {
+        precondition(bounds.lowerBound >= startIndex, "Out of bounds: range begins before startIndex")
+        precondition(bounds.upperBound <= endIndex, "Out of bounds: range ends after endIndex")
         return Slice(base: self, bounds: bounds)
     }
 }
@@ -552,5 +556,10 @@ extension Dictionary: Collection {
         precondition(
             removeValue(forKey: item.key) != nil, "Attempting to access Dictionary elements using an invalid Index")
         return item
+    }
+}
+extension RangeExpression {
+    func relative<C: Collection>(to collection: C) -> Range<Bound> where C.Index == Bound {
+        return __within(collection.startIndex, collection.endIndex) { collection.index(after: $0) }
     }
 }

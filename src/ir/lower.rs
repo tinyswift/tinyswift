@@ -2772,10 +2772,17 @@ impl<'a> FnBuilder<'a> {
                 self.dict_assign(base, key, value)?;
             }
             StmtKind::Assign { target, op, value } => {
+                // (What the value calls may move the array that the target
+                // is in.)
+                let ready = match in_array(target) && crate::places::acts(value) {
+                    true => Some(self.expr(value)?),
+                    false => None,
+                };
                 let p = self.place(target)?;
+                let value = |f: &mut Self| ready.map_or_else(|| f.expr(value), Ok);
                 match op {
                     AssignOp::Assign => {
-                        let v = self.expr(value)?;
+                        let v = value(self)?;
                         let own = match &target.kind {
                             ExprKind::Member(base, name, _) => self.cx.field_ownership(base.ty, name),
                             _ => Ownership::Strong,
@@ -2787,14 +2794,14 @@ impl<'a> FnBuilder<'a> {
                         }
                     }
                     AssignOp::Compound(BinOp::Add) if matches!(target.ty, Type::Array(_)) => {
-                        let r = self.one(value)?;
+                        let r = value(self)?[0];
                         let cur = self.read_place(&p);
                         let v = self.append_all(target.ty, cur[0], r);
                         self.write_place(&p, vec![v]);
                         self.release(&[r]);
                     }
                     AssignOp::Compound(BinOp::Add) if target.ty == Type::String => {
-                        let r = self.one(value)?;
+                        let r = value(self)?[0];
                         let cur = self.read_place(&p);
                         let v = self.emit_call("rt:_tsStrAppend", vec![cur[0], r], &[Type::String]);
                         self.write_place(&p, v);
@@ -2804,7 +2811,7 @@ impl<'a> FnBuilder<'a> {
                         if p.len() != 1 || !scalar(target.ty) {
                             return Err(unsupported(target.span, "compound assignment to this type"));
                         }
-                        let r = self.one(value)?;
+                        let r = value(self)?[0];
                         let cur = self.read_place(&p);
                         let v = self.emit(target.ty, Op::Binary(*bop, cur[0], r));
                         self.write_place(&p, vec![v]);
@@ -4617,6 +4624,10 @@ impl<'a> FnBuilder<'a> {
                 self.release(&[x]);
                 return Ok(Some(r));
             }
+            "__tsReferences" => {
+                let object = self.one(&args[0].value)?;
+                return Ok(Some(self.emit(Type::Int, Op::Load(object, 0))));
+            }
             "__tsVolatileLoad" | "__tsVolatileStore" => {
                 return Err(unsupported(e.span, "memory-mapped registers (they need the C backend)"));
             }
@@ -4944,4 +4955,14 @@ fn literal(e: &Expr) -> Option<String> {
 /// native backends translate to and from C's addresses.
 fn typed_pointer(t: Type) -> bool {
     t.pointer_info().is_some_and(|(p, _)| p != Type::Void)
+}
+
+/// Whether the assignment target `e` is an element of an array or a
+/// dictionary, or part of one.
+fn in_array(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Subscript(..) => true,
+        ExprKind::Member(x, ..) | ExprKind::Paren(x) | ExprKind::ForceUnwrap(x) => in_array(x),
+        _ => crate::sema::definite::children(e).first().is_some_and(|x| in_array(x)),
+    }
 }

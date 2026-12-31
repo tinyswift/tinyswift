@@ -5,10 +5,18 @@
 use super::opening::checked;
 use super::*;
 
-/// Whether `patterns` only ask for types.
+/// Whether `patterns` only ask for types, but for some that take any value.
 pub(super) fn only_casts<'a>(patterns: impl IntoIterator<Item = &'a Pattern>) -> bool {
-    let mut all = patterns.into_iter().peekable();
-    all.peek().is_some() && all.all(|p| matches!(p.kind, PatternKind::Cast(..)))
+    let mut casts = false;
+    let all = patterns.into_iter().all(|p| match p.kind {
+        PatternKind::Cast(..) => {
+            casts = true;
+            true
+        }
+        PatternKind::Wildcard | PatternKind::Bind { .. } => true,
+        _ => false,
+    });
+    all && casts
 }
 
 fn as_any(value: Expr) -> Expr {

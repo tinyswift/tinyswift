@@ -907,6 +907,8 @@ fn symbols(text: &str, modules: &[String]) -> Vec<Symbol> {
         out
     };
     let mut out = Vec::new();
+    let place = |i: &Item| if let Item::Enum(e) = i { Some(e.name_span.start) } else { None };
+    let enums: Vec<usize> = program.items.iter().filter_map(place).collect();
     for item in &program.items {
         match item {
             Item::Func(f) => out.push(func(f, false)),
@@ -921,6 +923,8 @@ fn symbols(text: &str, modules: &[String]) -> Vec<Symbol> {
                 let mut children = members(&[], &e.methods, &e.statics);
                 children.extend(e.cases.iter().map(|c| sym(&c.name, ENUM_MEMBER, c.span, c.span, Vec::new())));
                 children.sort_by_key(|s| s.selection.start);
+                // (What the compiler adds for a raw type is at the name.)
+                children.retain(|s| s.selection.start != e.name_span.start);
                 out.push(sym(&e.name, ENUM, e.name_span, e.name_span, children));
             }
             Item::Protocol(p) => out.push(sym(&p.name, INTERFACE, p.name_span, p.name_span, Vec::new())),
@@ -937,6 +941,7 @@ fn symbols(text: &str, modules: &[String]) -> Vec<Symbol> {
                     });
                 }
             }
+            Item::TypeAlias { name_span, .. } if enums.contains(&name_span.start) => {}
             Item::TypeAlias { name, name_span, span, .. } => {
                 out.push(sym(name, TYPE_PARAMETER, *span, *name_span, Vec::new()))
             }

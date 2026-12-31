@@ -597,6 +597,16 @@ pub fn generate(checked: &Checked, module: &str) -> String {
     let existentials = g.existential_tables();
     let closures = format!("{}\n{existentials}\n{}", g.closure_decls, g.closure_defs);
     let mut unicode = String::new();
+    // Whether strings are compared.
+    const COMPARING: [&str; 4] = ["ts_str_eq(", "ts_str_cmp(", "ts_hash_bytes(", "ts_find_char("];
+    let program = &g.out[g.out.find("/*TS_UNICODE*/").unwrap()..];
+    let compares = |s: &str| COMPARING.iter().any(|f| s.contains(f));
+    let normal = g.need_unicode || g.need_props || compares(program) || compares(&closures);
+    if normal {
+        unicode.push_str(&crate::unicode::c_scalar_runtime());
+        unicode.push_str(&crate::unicode::c_normal_runtime());
+    }
+    unicode.push_str(COMPARING_STRINGS);
     if g.need_unicode || g.need_props {
         unicode.push_str(&crate::unicode::c_grapheme_runtime());
         unicode.push_str(UNICODE_STRINGS);
@@ -2518,6 +2528,11 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Upcast(inner) => {
                 let v = self.expr(inner);
+                if let Some(elems) = e.ty.tuple_elems() {
+                    let v = self.hoist(inner.ty, v);
+                    let all: Vec<String> = (0..elems.len()).map(|i| format!("{v}.p{i}")).collect();
+                    return format!("(({}){{ {} }})", c_type(e.ty), all.join(", "));
+                }
                 match e.ty.optional_inner() {
                     None => format!("(({}){v})", c_type(e.ty)),
                     Some(t) => {
@@ -2998,8 +3013,14 @@ impl<'a> Gen<'a> {
                         let at = Type::array(Type::String);
                         self.owned(at, &format!("ts_str_split({r}, {}, &{})", vals[0], arr_desc(at)))
                     }
-                    "String.hasPrefix" => format!("ts_str_has_prefix({r}, {})", vals[0]),
-                    "String.hasSuffix" => format!("ts_str_has_suffix({r}, {})", vals[0]),
+                    "String.hasPrefix" => {
+                        self.need_unicode = true;
+                        format!("ts_str_has_prefix({r}, {})", vals[0])
+                    }
+                    "String.hasSuffix" => {
+                        self.need_unicode = true;
+                        format!("ts_str_has_suffix({r}, {})", vals[0])
+                    }
                     "String.uppercased" => {
                         let v = self.autorelease_e(Type::String, &format!("ts_str_map_case({r}, true)"));
                         self.hoist(Type::String, v)
@@ -4409,6 +4430,7 @@ impl<'a> Gen<'a> {
             }
             // Memory-mapped hardware registers (`import _Volatile`).
             "__tsObjectBits" => format!("((int64_t)(intptr_t)({}))", vals[0]),
+            "__tsReferences" => format!("(((ts_obj *)(intptr_t)({}))->rc)", vals[0]),
             "__tsVolatileLoad" => {
                 format!("(*(volatile {} *)(uintptr_t)({}))", c_type(e.ty), vals[0])
             }
@@ -4620,7 +4642,7 @@ pub(crate) fn contains_call(e: &Expr) -> bool {
         ExprKind::Cast { .. } => true,
         // Creating a capturing closure allocates its environment first.
         ExprKind::Closure(c) => !c.captures.is_empty(),
-        ExprKind::Upcast(i) => e.ty.optional_inner().is_some() || contains_call(i),
+        ExprKind::Upcast(i) => e.ty.optional_inner().is_some() || e.ty.tuple_elems().is_some() || contains_call(i),
         ExprKind::Erase(_) | ExprKind::Consume(_) | ExprKind::Access(..) => true,
         ExprKind::Paren(i) | ExprKind::Checked(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => {
             contains_call(i)
@@ -4724,6 +4746,70 @@ fn binary_c(op: BinOp, operand_ty: Type, rhs_ty: Type, l: &str, r: &str) -> Stri
 
 /// String operations that work on grapheme clusters (emitted with the
 /// Unicode tables).
+const COMPARING_STRINGS: &str = r#"
+/* Where a and b differ in their first n bytes, or n. */
+static int64_t ts_first_difference(const char *a, const char *b, int64_t n) {
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t x, y;
+        memcpy(&x, a + i, 8);
+        memcpy(&y, b + i, 8);
+        if (x != y) break;
+    }
+    while (i < n && a[i] == b[i]) i++;
+    return i;
+}
+
+/* Strings are equal, and in order, by their scalars in NFC. ASCII ends what
+   is before it, and nothing before it changes it. */
+static bool ts_same_text(const char *a, int64_t an, const char *b, int64_t bn) {
+    int64_t i = ts_first_difference(a, b, an < bn ? an : bn);
+    if (i == an && i == bn) return true;
+#ifdef TS_NORMAL
+    if ((i < an && (unsigned char)a[i] >= 0x80) || (i < bn && (unsigned char)b[i] >= 0x80))
+        return ts_compare_texts(a, an, b, bn, i) == 0;
+#endif
+    return false;
+}
+static inline bool ts_str_eq(ts_str a, ts_str b) {
+    return a == b || ts_same_text(a->data, a->len, b->data, b->len);
+}
+
+static int ts_str_cmp(ts_str a, ts_str b) {
+    int64_t i = ts_first_difference(a->data, b->data, a->len < b->len ? a->len : b->len);
+    int x = i < a->len ? (unsigned char)a->data[i] : -1, y = i < b->len ? (unsigned char)b->data[i] : -1;
+#ifdef TS_NORMAL
+    if (x >= 0x80 || y >= 0x80 || (i + 1 < a->len && (unsigned char)a->data[i + 1] >= 0xCC)
+        || (i + 1 < b->len && (unsigned char)b->data[i + 1] >= 0xCC))
+        return ts_compare_texts(a->data, a->len, b->data, b->len, i);
+#endif
+    return x < y ? -1 : x > y;
+}
+
+static uint64_t ts_hash_bytes(const char *p, int64_t n) {
+    uint64_t h = 0xCBF29CE484222325u;
+    unsigned char top = 0;
+    for (int64_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c > top) top = c;
+        h = (h ^ c) * 0x100000001B3u;
+    }
+#ifdef TS_NORMAL
+    if (top >= 0xCC && !ts_is_nfc(p, n)) {
+        ts_nfc s = { p, n, 0, 0, 0, { 0 } };
+        h = 0xCBF29CE484222325u;
+        for (int64_t c; (c = ts_nfc_next(&s)) >= 0;) {
+            int more = c < 0x80 ? 0 : c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+            uint64_t first = more ? (uint64_t)((0xF00 >> (more + 1)) & 0xFF) | (uint64_t)c >> (6 * more) : (uint64_t)c;
+            h = (h ^ first) * 0x100000001B3u;
+            while (more--) h = (h ^ (0x80 | (((uint64_t)c >> (6 * more)) & 0x3F))) * 0x100000001B3u;
+        }
+    }
+#endif
+    return ts_mix(h);
+}
+"#;
+
 const UNICODE_STRINGS: &str = r#"
 /* String(chars): the characters joined together. */
 static ts_str ts_str_from_chars(const ts_arr *a) {
@@ -4735,12 +4821,65 @@ static ts_str ts_str_from_chars(const ts_arr *a) {
     return ts_sb_finish(&b);
 }
 
+/* Whether a character of s ends at byte i, which may be amid one only where
+   a scalar outside of ASCII is around. */
+static bool ts_between_chars(ts_str s, int64_t i) {
+    if (i == 0 || i >= s->len) return true;
+    if ((unsigned char)s->data[i] < 0x80 && (unsigned char)s->data[i - 1] < 0x80) return true;
+    return ts_grapheme_end(s->data, s->len, ts_grapheme_start(s, i)) == i;
+}
+
 static bool ts_str_contains(ts_str s, ts_str x) {
     if (x->len == 0) return true;
     for (int64_t i = 0; i + x->len <= s->len; i++) {
-        if (memcmp(s->data + i, x->data, (size_t)x->len) == 0) return true;
+        if (memcmp(s->data + i, x->data, (size_t)x->len) == 0 && ts_between_chars(s, i) && ts_between_chars(s, i + x->len))
+            return true;
+    }
+    if (ts_is_nfc(s->data, s->len) && ts_is_nfc(x->data, x->len)) return false;
+    for (int64_t i = 0; i < s->len; i = ts_grapheme_end(s->data, s->len, i)) {
+        int64_t j = i, k = 0;
+        while (j < s->len && k < x->len) {
+            int64_t jj = ts_grapheme_end(s->data, s->len, j), kk = ts_grapheme_end(x->data, x->len, k);
+            if (!ts_same_text(s->data + j, jj - j, x->data + k, kk - k)) break;
+            j = jj;
+            k = kk;
+        }
+        if (k == x->len) return true;
     }
     return false;
+}
+
+static bool ts_str_has_prefix(ts_str s, ts_str x) {
+    int64_t n = s->len < x->len ? s->len : x->len, i = ts_first_difference(s->data, x->data, n);
+    if (i == x->len) return ts_between_chars(s, i);
+    if ((i >= s->len || (unsigned char)s->data[i] < 0x80) && (unsigned char)x->data[i] < 0x80) return false;
+    int64_t j = 0, k = 0;
+    while (j < s->len && k < x->len) {
+        int64_t jj = ts_grapheme_end(s->data, s->len, j), kk = ts_grapheme_end(x->data, x->len, k);
+        if (!ts_same_text(s->data + j, jj - j, x->data + k, kk - k)) return false;
+        j = jj;
+        k = kk;
+    }
+    return k == x->len;
+}
+
+static bool ts_str_has_suffix(ts_str s, ts_str x) {
+    int64_t j = s->len, k = x->len;
+    while (j > 0 && k > 0 && s->data[j - 1] == x->data[k - 1]) {
+        j--;
+        k--;
+    }
+    if (k == 0) return ts_between_chars(s, j);
+    if ((j == 0 || (unsigned char)s->data[j - 1] < 0x80) && (unsigned char)x->data[k - 1] < 0x80) return false;
+    j = s->len;
+    k = x->len;
+    while (j > 0 && k > 0) {
+        int64_t jj = ts_grapheme_start(s, j), kk = ts_grapheme_start(x, k);
+        if (!ts_same_text(s->data + jj, j - jj, x->data + kk, k - kk)) return false;
+        j = jj;
+        k = kk;
+    }
+    return k == 0;
 }
 
 /* The characters of s, as an array of one-character strings. */
@@ -4783,7 +4922,7 @@ static ts_arr *ts_str_split(ts_str s, ts_str sep, const ts_arr_type *t) {
         /* ASCII before ASCII ends a character, but for "\r\n". */
         bool ascii = i + 1 < s->len && (s->data[i] & 0x80) == 0 && (s->data[i + 1] & 0x80) == 0 && s->data[i] != '\r';
         int64_t j = ascii || i == s->len ? i + 1 : ts_grapheme_end(s->data, s->len, i);
-        bool at_sep = i < s->len && j - i == sep->len && memcmp(s->data + i, sep->data, (size_t)sep->len) == 0;
+        bool at_sep = i < s->len && ts_same_text(s->data + i, j - i, sep->data, sep->len);
         if (at_sep || i == s->len) {
             if (i > start) {
                 ts_str piece = ts_str_new(s->data + start, i - start);
@@ -5229,17 +5368,6 @@ static void ts_str_append(ts_str *p, ts_str b) {
     ts_release(a);
 }
 
-static inline bool ts_str_eq(ts_str a, ts_str b) {
-    return a == b || (a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0);
-}
-
-static inline int ts_str_cmp(ts_str a, ts_str b) {
-    int64_t n = a->len < b->len ? a->len : b->len;
-    int c = memcmp(a->data, b->data, (size_t)n);
-    if (c) return c;
-    return a->len < b->len ? -1 : a->len > b->len;
-}
-
 /* `Int("42")`: the whole string must be an integer in [lo, hi]. */
 static bool ts_parse_int(ts_str s, int64_t lo, int64_t hi, int64_t *out) {
     const char *p = s->data, *end = s->data + s->len;
@@ -5285,14 +5413,6 @@ static bool ts_parse_double(ts_str s, double *out) {
     char *end;
     *out = strtod(buf, &end);
     return end == buf + s->len;
-}
-
-static inline bool ts_str_has_prefix(ts_str s, ts_str p) {
-    return p->len <= s->len && memcmp(s->data, p->data, (size_t)p->len) == 0;
-}
-
-static inline bool ts_str_has_suffix(ts_str s, ts_str p) {
-    return p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, (size_t)p->len) == 0;
 }
 
 static ts_str ts_str_map_case(ts_str s, bool upper) {
@@ -5959,12 +6079,6 @@ static inline uint64_t ts_mix(uint64_t x) {
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBu;
     return x ^ (x >> 31);
-}
-
-static uint64_t ts_hash_bytes(const char *p, int64_t n) {
-    uint64_t h = 0xCBF29CE484222325u;
-    for (int64_t i = 0; i < n; i++) h = (h ^ (unsigned char)p[i]) * 0x100000001B3u;
-    return ts_mix(h);
 }
 
 /* A table with room for `cap` entries, holding the live entries of `src`

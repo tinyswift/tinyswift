@@ -410,3 +410,81 @@ func __Float_init_exact(_ x: Double) -> Float? {
     let y = Float(x)
     return Double(y) == x ? y : nil
 }
+func __Double_negate(_ x: inout Double) {
+    x = -x
+}
+func __Double_formSquareRoot(_ x: inout Double) {
+    x = x.squareRoot()
+}
+func __Double_round(_ x: inout Double, _ rule: FloatingPointRoundingRule = .toNearestOrAwayFromZero) {
+    x = x.rounded(rule)
+}
+func __Double_formTruncatingRemainder(_ x: inout Double, dividingBy y: Double) {
+    x = x.truncatingRemainder(dividingBy: y)
+}
+func __Double_remainder(_ x: Double, dividingBy y: Double) -> Double {
+    if !y.isFinite {
+        return y == y && x.isFinite ? x : Double.nan
+    }
+    let b = y.magnitude
+    var a = x.magnitude
+    if b <= Double.greatestFiniteMagnitude / 2 {
+        a = a.truncatingRemainder(dividingBy: b + b)
+    }
+    // (`a - b / 2` might not be exact.)
+    if a > b - a {
+        a -= b
+        if a >= b - a {
+            a -= b
+        }
+    }
+    return x.sign == .minus ? -a : a
+}
+func __Double_formRemainder(_ x: inout Double, dividingBy y: Double) {
+    x = x.remainder(dividingBy: y)
+}
+func __Float_negate(_ x: inout Float) {
+    x = -x
+}
+func __Float_formSquareRoot(_ x: inout Float) {
+    x = x.squareRoot()
+}
+func __Float_round(_ x: inout Float, _ rule: FloatingPointRoundingRule = .toNearestOrAwayFromZero) {
+    x = x.rounded(rule)
+}
+func __Float_formTruncatingRemainder(_ x: inout Float, dividingBy y: Float) {
+    x = x.truncatingRemainder(dividingBy: y)
+}
+func __Float_remainder(_ x: Float, dividingBy y: Float) -> Float {
+    if !y.isFinite {
+        return y == y && x.isFinite ? x : Float.nan
+    }
+    let b = y.magnitude
+    var a = x.magnitude
+    if b <= Float.greatestFiniteMagnitude / 2 {
+        a = a.truncatingRemainder(dividingBy: b + b)
+    }
+    // (`a - b / 2` might not be exact.)
+    if a > b - a {
+        a -= b
+        if a >= b - a {
+            a -= b
+        }
+    }
+    return x.sign == .minus ? -a : a
+}
+func __Float_formRemainder(_ x: inout Float, dividingBy y: Float) {
+    x = x.remainder(dividingBy: y)
+}
+func __Float_advanced(_ x: Float, by n: Float) -> Float {
+    return x + n
+}
+func __Float_distance(_ x: Float, to y: Float) -> Float {
+    return y - x
+}
+func __Float_isLess(_ x: Float, than y: Float) -> Bool {
+    return x < y
+}
+func __Integer_negate<T: FixedWidthInteger & SignedInteger>(_ x: inout T) {
+    x = 0 - x
+}

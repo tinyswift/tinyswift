@@ -78,7 +78,7 @@ pub struct Made {
 }
 
 /// What may stand before the declaration of a type.
-const BEFORE: [&str; 9] =
+pub const BEFORE: [&str; 9] =
     ["public", "package", "internal", "fileprivate", "private", "open", "final", "indirect", "nonisolated"];
 
 fn word(t: Option<&Token>) -> &str {
@@ -146,6 +146,151 @@ pub fn close_angle(tokens: &[Token], from: usize) -> usize {
 const TASK_LOCAL: &str = "@propertyWrapper final class TaskLocal<Value> { init(wrappedValue: Value) {} \
     var wrappedValue: Value { x } var projectedValue: TaskLocal<Value> { self } }";
 
+const WEAK: &str = "@propertyWrapper struct __Weakly<T> { init(wrappedValue: T?) {} \
+    var wrappedValue: T? { get { x } set { } } }";
+const UNOWNED: &str = "@propertyWrapper struct __Unownedly<T> { init(wrappedValue: T) {} \
+    var wrappedValue: T { get { x } set { } } }";
+
+/// What braces are around.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Inside {
+    Struct,
+    OtherType,
+    #[default]
+    Code,
+}
+
+/// The type of the object `name`, where it is plain to see in what comes
+/// before `end`: `let name: C`, `(name: C)` or `let name = C(...)`.
+fn plain_type_of(tokens: &[Token], name: &str, end: usize) -> Vec<Token> {
+    for k in (1..end.saturating_sub(2)).rev() {
+        if word(tokens.get(k)) != name {
+            continue;
+        }
+        let variable = matches!(tokens[k - 1].tok, Tok::Let | Tok::Var);
+        let parameter = matches!(tokens[k - 1].tok, Tok::LParen | Tok::Comma | Tok::Underscore | Tok::Ident(_));
+        let value = variable && is(tokens.get(k + 1), &Tok::Assign);
+        let upper = word(tokens.get(k + 2)).starts_with(char::is_uppercase);
+        if !upper || !(value || (variable || parameter) && is(tokens.get(k + 1), &Tok::Colon)) {
+            continue;
+        }
+        let mut last = k + 3;
+        if is(tokens.get(last), &Tok::Lt) {
+            while last < end && !is(tokens.get(last), &Tok::Gt) {
+                last += 1;
+            }
+            last += 1;
+        }
+        if last < end && (!value || is(tokens.get(last), &Tok::LParen)) {
+            return tokens[k + 2..last].to_vec();
+        }
+    }
+    Vec::new()
+}
+
+/// Makes `weak var x: C?` that is no property of a class
+/// `@__Weakly var x: C? = nil`, a wrapper of the library (in
+/// `sema/more.swift`), and `unowned let y: C` `@__Unownedly var y: C`.
+/// Whether there are some of each.
+fn weak_variables(tokens: &mut Vec<Token>) -> (bool, bool) {
+    let mut open: Vec<Inside> = Vec::new();
+    let mut next = Inside::Code;
+    let mut found = Vec::new();
+    let mut some = (false, false);
+    for (k, t) in tokens.iter().enumerate() {
+        match &t.tok {
+            Tok::Struct => next = Inside::Struct,
+            Tok::Enum => next = Inside::OtherType,
+            Tok::Func | Tok::Var | Tok::Let => next = Inside::Code,
+            Tok::LBrace => open.push(std::mem::take(&mut next)),
+            Tok::RBrace => _ = open.pop(),
+            Tok::Ident(n)
+                if (n == "weak" || n == "unowned")
+                    && open.last() != Some(&Inside::OtherType)
+                    && !(k > 0 && word(tokens.get(k - 1)) == "static") =>
+            {
+                // (`weak private(set) var`, too.)
+                let mut i = k + 1;
+                while BEFORE.contains(&word(tokens.get(i))) {
+                    i += if is(tokens.get(i + 1), &Tok::LParen) { 4 } else { 1 };
+                }
+                let weak = n == "weak";
+                if is(tokens.get(i), &Tok::Var) || !weak && is(tokens.get(i), &Tok::Let) {
+                    found.push((k, i));
+                    some = (some.0 || weak, some.1 || !weak);
+                }
+            }
+            Tok::Ident(n) if ["class", "actor", "protocol", "extension"].contains(&n.as_str()) => {
+                next = Inside::OtherType;
+            }
+            Tok::Init => next = Inside::Code,
+            Tok::Ident(n) if n == "subscript" || n == "deinit" => next = Inside::Code,
+            _ => {}
+        }
+    }
+    for &(k, var) in found.iter().rev() {
+        let weak = word(tokens.get(k)) == "weak";
+        tokens[var].tok = Tok::Var;
+        // `= nil`, unless it has a value.
+        let mut end = var + 1;
+        let mut depth = 0;
+        while end < tokens.len() - 1 {
+            let t = &tokens[end];
+            match t.tok {
+                Tok::LParen | Tok::LBracket | Tok::Lt => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::Gt => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 && (t.newline_before || matches!(t.tok, Tok::Assign | Tok::Semi | Tok::RBrace | Tok::LBrace))
+            {
+                break;
+            }
+            end += 1;
+        }
+        if weak && !is(tokens.get(end), &Tok::Assign) {
+            let at = tokens[end - 1].span;
+            tokens.splice(end..end, quote("= nil", at));
+        }
+        // `weak var x = y`
+        if end == var + 2 && is(tokens.get(end), &Tok::Assign) {
+            let ends = tokens.get(end + 2).is_none_or(|t| t.newline_before || matches!(t.tok, Tok::Semi | Tok::RBrace));
+            let mut of = match &tokens[end + 1].tok {
+                Tok::Ident(n) if ends => plain_type_of(tokens, n, k),
+                _ => Vec::new(),
+            };
+            if !of.is_empty() {
+                let at = tokens[end - 1].span;
+                for t in &mut of {
+                    t.span = at;
+                }
+                of.extend(if weak { quote("?", at) } else { Vec::new() });
+                of.splice(0..0, quote(":", at));
+                tokens.splice(end..end, of);
+            }
+        }
+        let mut mark =
+            Token { tok: Tok::Ident(if weak { "@__Weakly" } else { "@__Unownedly" }.into()), ..tokens[k].clone() };
+        if tokens.remove(k).newline_before {
+            tokens[k].newline_before = true;
+        }
+        // Before `private` and the like.
+        let mut first = k;
+        while first > 0 && !tokens[first].newline_before {
+            let before = word(tokens.get(first - 1));
+            if BEFORE.contains(&before) {
+                first -= 1;
+            } else if is(tokens.get(first - 1), &Tok::RParen) && first > 3 && word(tokens.get(first - 2)) == "set" {
+                first -= 4;
+            } else {
+                break;
+            }
+        }
+        mark.newline_before = std::mem::take(&mut tokens[first].newline_before);
+        tokens.insert(first, mark);
+    }
+    some
+}
+
 /// Whether `tokens` have variables marked with the library's `@TaskLocal`.
 pub fn uses_task_locals(tokens: &[Token]) -> bool {
     tokens.iter().any(|t| word(Some(t)) == "@TaskLocal")
@@ -191,6 +336,10 @@ pub fn find(tokens: &mut Vec<Token>) -> Result<HashMap<String, Wrapper>> {
     if uses_task_locals(tokens) {
         // (The library's, in `sema/task_locals.swift`.)
         found = find(&mut crate::lexer::lex(TASK_LOCAL)?)?;
+    }
+    let (weak, unowned) = weak_variables(tokens);
+    for text in [WEAK].iter().filter(|_| weak).chain([UNOWNED].iter().filter(|_| unowned)) {
+        found.extend(find(&mut crate::lexer::lex(text)?)?);
     }
     let marks: Vec<Span> = tokens.iter().filter(|t| word(Some(t)) == "@propertyWrapper").map(|t| t.span).collect();
     if marks.is_empty() {

@@ -1,0 +1,9 @@
+copy
+3 4
+true
+false [1]
+false
+false
+B false
+C true
+B C <B> <C>

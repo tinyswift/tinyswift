@@ -63,12 +63,18 @@ func heldCast(_ x: Expr, _ kind: String, _ type: TypeRef, _ e: Expr) -> Expr {
 
 // Whether `patterns` only ask for types.
 func onlyCasts(_ patterns: [Pattern]) -> Bool {
-    return !patterns.isEmpty && patterns.allSatisfy { p in
-        if case .cast = p.kind {
-            return true
+    var casts = false
+    for p in patterns {
+        switch p.kind {
+        case .cast:
+            casts = true
+        case .wildcard, .bind:
+            break
+        default:
+            return false
         }
-        return false
     }
+    return casts
 }
 
 func asAny(_ x: Expr) -> Expr {

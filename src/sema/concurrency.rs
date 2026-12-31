@@ -615,6 +615,11 @@ final class __Continuation<T> {
         __tsCoWake(self)
         __tsCoUnlock(self)
     }
+    func resume(with result: Result<T, Never>) {
+        if case .success(let value) = result {
+            resume(returning: value)
+        }
+    }
 }
 final class __VoidContinuation {
     var __resumed = false
@@ -627,6 +632,9 @@ final class __VoidContinuation {
         __resumed = true
         __tsCoWake(self)
         __tsCoUnlock(self)
+    }
+    func resume(with result: Result<Void, Never>) {
+        resume()
     }
 }
 final class __ThrowingContinuation<T> {
@@ -652,6 +660,18 @@ final class __ThrowingContinuation<T> {
         __tsCoWake(self)
         __tsCoUnlock(self)
     }
+    func resume(with result: Result<T, any Error>) {
+        switch result {
+        case .success(let value): resume(returning: value)
+        case .failure(let error): resume(throwing: error)
+        }
+    }
+    func resume<E: Error>(with result: Result<T, E>) {
+        switch result {
+        case .success(let value): resume(returning: value)
+        case .failure(let error): resume(throwing: error)
+        }
+    }
 }
 final class __VoidThrowingContinuation {
     var __resumed = false
@@ -675,6 +695,18 @@ final class __VoidThrowingContinuation {
         __error = error
         __tsCoWake(self)
         __tsCoUnlock(self)
+    }
+    func resume(with result: Result<Void, any Error>) {
+        switch result {
+        case .success: resume()
+        case .failure(let error): resume(throwing: error)
+        }
+    }
+    func resume<E: Error>(with result: Result<Void, E>) {
+        switch result {
+        case .success: resume()
+        case .failure(let error): resume(throwing: error)
+        }
     }
 }
 func __tsWithContinuation<T>(_ seed: T?, _ body: (__Continuation<T>) -> Void) async -> T {

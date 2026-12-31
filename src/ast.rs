@@ -1106,6 +1106,27 @@ impl Passing {
     }
 }
 
+impl Expr {
+    /// Whether a parameter with `self` as its default takes no function,
+    /// whatever its type is.
+    fn is_no_function(&self) -> bool {
+        match &self.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::ArrayLit(_)
+            | ExprKind::DictLit(_)
+            | ExprKind::ImplicitMember(..) => true,
+            // `#function`
+            ExprKind::Name(n) => n.starts_with('#'),
+            ExprKind::Call { callee: Callee::ImplicitMember(..), .. } => true,
+            ExprKind::Call { callee: Callee::Name(n, _), .. } => n.starts_with(char::is_uppercase),
+            _ => false,
+        }
+    }
+}
+
 impl TypeRef {
     /// Whether the type is known to hold no function: a trailing closure
     /// belongs to another parameter.
@@ -1130,6 +1151,7 @@ impl Param {
             Param { variadic: true, .. } => Passing::Pack,
             Param { autoclosure: true, .. } => Passing::Autoclosure,
             Param { ty, .. } if ty.is_data() => Passing::Data,
+            Param { default: Some(d), .. } if d.is_no_function() => Passing::Data,
             _ => Passing::Value,
         }
     }
@@ -1298,6 +1320,8 @@ pub struct EnumCaseDecl {
     pub name: String,
     pub span: Span,
     pub payload: Vec<(Option<String>, TypeRef)>,
+    /// The default values of the payload.
+    pub defaults: Vec<Option<Expr>>,
     pub raw: Option<Expr>,
     /// `indirect case`, or any case of an `indirect enum`: the payload is
     /// stored out of line, so the enum can contain itself.
@@ -1556,6 +1580,12 @@ pub struct Program {
     pub more: bool,
     pub more_collections: bool,
     pub buffers: bool,
+    /// Whether it needs Foundation's `dates.swift` and `decimals.swift`, when
+    /// it imports Foundation.
+    pub dates: bool,
+    pub decimals: bool,
+    /// Whether it needs Foundation's `urls.swift`.
+    pub urls: bool,
     /// Whether it needs `async_sequences.swift`.
     pub async_sequences: bool,
     /// Whether it needs `task_locals.swift`.

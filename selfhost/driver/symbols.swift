@@ -234,6 +234,12 @@ struct SymbolFinder {
 
     func symbols(_ items: [Item]) -> [Symbol] {
         var out: [Symbol] = []
+        var enums: [Int] = []
+        for item in items {
+            if case .enumDecl(let d) = item {
+                enums.append(d.nameAt)
+            }
+        }
         for item in items {
             switch item {
             case .function(let f):
@@ -244,7 +250,8 @@ struct SymbolFinder {
                 out.append(s)
             case .enumDecl(let d):
                 var s = named(d.name, .enumType, d.nameAt)
-                s.children = members(d.body)
+                // (What the compiler adds for a raw type is at the name.)
+                s.children = members(d.body).filter { $0.nameAt != d.nameAt }
                 out.append(s)
             case .protocolDecl(let p):
                 out.append(named(p.name, .interface, p.nameAt))
@@ -257,6 +264,9 @@ struct SymbolFinder {
                     out.append(s)
                 }
             case .typeAlias(let name, let type, let at):
+                if enums.contains(at) {
+                    continue
+                }
                 // From `typealias` to the end of the type.
                 out.append(Symbol(name, .typeParameter, before[at] ?? at, type.end, at, ends[at] ?? at))
             case .statement(let s):
