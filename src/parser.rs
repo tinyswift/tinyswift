@@ -23,6 +23,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     };
     let (tokens, unavailable) = crate::unavailable::drop(tokens);
     let tokens = crate::token_rules::unmark_branches(tokens);
+    let tokens = global_actors(tokens);
     let tokens = crate::packs::expand(tokens)?;
     let tokens = match &source {
         Some(f) => crate::modules::qualify(tokens, f),
@@ -36,6 +37,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let any = find_any(&tokens);
     let codable = tokens.iter().any(|t| crate::sema::CODABLE.contains(&word_of(t)));
     let (more, more_collections, buffers) = crate::sema::more::uses(&tokens);
+    let task_locals = wrappers::uses_task_locals(&tokens);
+    let async_sequences = tokens.iter().any(|t| crate::sema::ASYNC_SEQUENCES.contains(&word_of(t)));
     let collections =
         more_collections || buffers || tokens.iter().any(|t| crate::sema::COLLECTIONS.contains(&word_of(t)));
     let (mut access, bodies) = access_marks(&tokens);
@@ -96,6 +99,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         mains: Vec::new(),
     };
     let mut program = p.program()?;
+    crate::sema::interpolation::add_companions(&mut program.items);
     for (from, to) in std::mem::take(&mut p.same_access) {
         if let Some(&mark) = access.get(&from) {
             access.insert(to, mark);
@@ -122,6 +126,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     program.more = more;
     program.more_collections = more_collections;
     program.buffers = buffers;
+    program.async_sequences = async_sequences;
+    program.task_locals = task_locals;
     Ok(program)
 }
 
@@ -473,6 +479,21 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
             i += 2;
             continue;
         }
+        // `String.StringInterpolation` is `DefaultStringInterpolation`.
+        if word == "String"
+            && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Dot))
+            && tokens.get(i + 2).is_some_and(|t| word_of(t) == "StringInterpolation")
+            && !matches!(out.last().map(|t| &t.tok), Some(Tok::Dot))
+        {
+            let mut t = t.clone();
+            t.span = t.span.to(tokens[i + 2].span);
+            t.tok = Tok::Ident("DefaultStringInterpolation".into());
+            t.newline_before |= newline;
+            newline = false;
+            out.push(t);
+            i += 3;
+            continue;
+        }
         if let Some(next) = no_op_attribute_end(&tokens, i) {
             newline |= t.newline_before;
             i = next;
@@ -501,6 +522,41 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// The library's, whose `Failure` is not known: a sequence throws if its
+/// iterator says so.
+const ASYNC_PROTOCOLS: [&str; 2] = ["AsyncSequence", "AsyncIteratorProtocol"];
+
+/// What is marked with a type that has the mark `@globalActor` belongs to the
+/// main actor instead: the main thread does that work, too, one after the
+/// other.
+fn global_actors(mut tokens: Vec<Token>) -> Vec<Token> {
+    let mut actors = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if word_of(t) == "@globalActor" {
+            let declares =
+                |t: &&Token| matches!(t.tok, Tok::Struct | Tok::Enum) || matches!(word_of(t), "class" | "actor");
+            let at = tokens[i..].iter().position(|t| declares(&t)).map(|k| i + k + 1);
+            actors.extend(at.and_then(|k| tokens.get(k)).map(|t| format!("@{}", word_of(t))));
+        }
+    }
+    if actors.is_empty() {
+        return tokens;
+    }
+    let mut newline = false;
+    tokens.retain_mut(|t| {
+        if word_of(t) == "@globalActor" {
+            newline |= t.newline_before;
+            return false;
+        }
+        t.newline_before |= std::mem::take(&mut newline);
+        if actors.iter().any(|a| a == word_of(t)) {
+            t.tok = Tok::Ident("@MainActor".into());
+        }
+        true
+    });
+    tokens
+}
+
 /// Finds what is marked `@MainActor`: the functions and types (where their
 /// names start) and closures (where they start), and whether anything else
 /// is.
@@ -512,6 +568,8 @@ fn main_actor_marks(tokens: &[Token]) -> (Vec<usize>, bool) {
     let mut marks = Vec::new();
     let mut elsewhere = false;
     for i in 0..tokens.len() {
+        // (`MainActor.run { .. }`)
+        elsewhere |= word(i) == "MainActor" && tokens.get(i + 1).is_some_and(|t| t.tok == Tok::Dot);
         if word(i) != "@MainActor" {
             continue;
         }
@@ -821,6 +879,9 @@ fn primary_types(tokens: &[Token]) -> HashMap<String, Vec<String>> {
     let mut out = HashMap::new();
     for p in ["Sequence", "IteratorProtocol"].iter().chain(&crate::sema::COLLECTIONS) {
         out.insert(p.to_string(), vec!["Element".to_string()]);
+    }
+    for p in ASYNC_PROTOCOLS {
+        out.insert(p.to_string(), vec!["Element".to_string(), "Failure".to_string()]);
     }
     for i in 0..tokens.len() {
         if !matches!(&tokens[i].tok, Tok::Ident(w) if w == "protocol") {
@@ -1653,6 +1714,8 @@ impl Parser {
             collections: false,
             unavailable: Default::default(),
             more: false,
+            async_sequences: false,
+            task_locals: false,
             more_collections: false,
             buffers: false,
             library_len: 0,
@@ -3774,6 +3837,18 @@ impl Parser {
             {
                 self.bump();
                 self.bump();
+                // `Outer.Inner.case`
+                let mut n = n;
+                while let (Tok::Ident(m), Tok::Dot, Tok::Ident(_)) =
+                    (self.peek().clone(), self.peek_at(1), self.peek_at(2))
+                {
+                    if !m.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        break;
+                    }
+                    n = format!("{n}.{m}");
+                    self.bump();
+                    self.bump();
+                }
                 let n = self.plain_type(n).0;
                 let (case, _) = self.ident("enum case name")?;
                 let subpatterns = self.subpatterns(bind)?;
@@ -4872,6 +4947,9 @@ impl Parser {
             ));
         }
         for (p, t) in primary.iter().zip(args) {
+            if p == "Failure" && ASYNC_PROTOCOLS.contains(&&*name) {
+                continue;
+            }
             let path = if subject.is_empty() { p.clone() } else { format!("{subject}.{p}") };
             same.push(AssocReq::Same(path, at, t));
         }
@@ -4984,7 +5062,7 @@ impl Parser {
                 self.bump();
                 ty = Some(self.type_ref()?);
             } else if matches!(self.peek(), Tok::Let | Tok::Var) {
-                let mut p = self.pattern(None)?;
+                let mut p = self.trailing(false, |p| p.pattern(None))?;
                 if let PatternKind::Cast(sub, t, _) = p.kind {
                     ty = Some(t);
                     p = *sub;
@@ -4994,7 +5072,7 @@ impl Parser {
                 }
                 pattern = Some(p);
             } else {
-                let p = self.pattern(None)?;
+                let p = self.trailing(false, |p| p.pattern(None))?;
                 if let PatternKind::Cast(sub, t, _) = p.kind {
                     let guard = if self.eat(&Tok::Where) { Some(self.trailing(false, Self::expr)?) } else { None };
                     let body = self.block()?;
@@ -6163,12 +6241,56 @@ impl Parser {
         Ok(Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span))
     }
 
+    /// After the type `e`: `Int?.none` and `Optional<Int>.some(1)`, which are
+    /// `nil as Int?` and `1 as Int?`.
+    fn optional_case(&mut self, e: &Expr) -> Result<Option<Expr>> {
+        let (ty, dot) = match &e.kind {
+            ExprKind::Name(n) if *self.peek() == Tok::Question && n.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                let of = Box::new(named_type(n, e.span));
+                (TypeRef { kind: TypeRefKind::Optional(of, false), span: e.span }, 1)
+            }
+            ExprKind::TypeExpr(t) if matches!(t.kind, TypeRefKind::Optional(..)) => (t.clone(), 0),
+            ExprKind::TypeExpr(t) => match &t.kind {
+                TypeRefKind::Generic(n, args) if n == "Optional" && args.len() == 1 => {
+                    let of = Box::new(args[0].clone());
+                    (TypeRef { kind: TypeRefKind::Optional(of, false), span: t.span }, 0)
+                }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let case = match self.peek_at(dot + 1) {
+            Tok::Ident(n) if *self.peek_at(dot) == Tok::Dot => n.clone(),
+            _ => return Ok(None),
+        };
+        let some = case == "some" && *self.peek_at(dot + 2) == Tok::LParen;
+        if case != "none" && !some {
+            return Ok(None);
+        }
+        for _ in 0..dot + 2 {
+            self.bump();
+        }
+        let mut value = Expr::new(ExprKind::Nil, self.prev_span());
+        if some {
+            self.bump();
+            value = self.trailing(true, Self::expr)?;
+            self.expect(&Tok::RParen, "to end argument list")?;
+        }
+        let span = e.span.to(self.prev_span());
+        let kind = ExprKind::Cast { value: Box::new(value), kind: CastKind::As, ty, target: Type::Unknown };
+        Ok(Some(Expr::new(kind, span)))
+    }
+
     /// What follows `e`: members, calls, subscripts, `!` and `?`.
     fn postfix_rest(&mut self, mut e: Expr) -> Result<Expr> {
         let mut chained = false;
         loop {
             // Postfix `!` and `?` must directly follow their operand.
             let tight = !self.tok().space_before;
+            if let Some(made) = self.optional_case(&e)? {
+                e = made;
+                continue;
+            }
             match self.peek() {
                 Tok::Custom(Fix::Postfix, op) => {
                     let name = Fix::Postfix.function(op);
@@ -6407,14 +6529,19 @@ impl Parser {
         start: Span,
         try_span: Span,
         tried: bool,
-        vars: Vec<Option<(String, Span)>>,
+        mut vars: Vec<Option<(String, Span)>>,
         tuple: bool,
         seq: Expr,
-        body: Block,
+        mut body: Block,
     ) -> Result<Stmt> {
         let span = start.to(self.prev_span());
         if tuple {
-            return Err(Diagnostic::error(span, "tuple patterns in 'for await' loops are not supported yet"));
+            // `for await (k, v) in g { ... }`: `let (k, v) = x` comes first.
+            let element = "$asyncElement".to_string();
+            let init = Expr::new(ExprKind::Name(element.clone()), seq.span);
+            let names = std::mem::replace(&mut vars, vec![Some((element, seq.span))]);
+            let kind = StmtKind::TupleDecl { mutable: false, names, init, types: Vec::new() };
+            body.stmts.insert(0, Stmt { kind, span: seq.span });
         }
         let it = "$asyncIterator".to_string();
         let sspan = seq.span;
@@ -6666,7 +6793,9 @@ impl Parser {
                 let (name, nspan) = match self.peek().clone() {
                     Tok::Ident(n) => (n, self.bump().span),
                     // `.init(x)`, of the type that is expected here.
-                    Tok::Init if *self.peek_at(1) == Tok::LParen => (String::from("init"), self.bump().span),
+                    Tok::Init if matches!(self.peek_at(1), Tok::LParen | Tok::LBrace) => {
+                        (String::from("init"), self.bump().span)
+                    }
                     other => {
                         return Err(Diagnostic::error(
                             self.span(),
@@ -6750,7 +6879,8 @@ impl Parser {
                             if *sub.peek() == Tok::Eof {
                                 return Err(Diagnostic::error(sub.span(), "expected expression in interpolation"));
                             }
-                            let e = sub.expr()?;
+                            let at = sub.span();
+                            let mut args = sub.call_args()?;
                             if *sub.peek() != Tok::Eof {
                                 return Err(Diagnostic::error(
                                     sub.span(),
@@ -6758,6 +6888,14 @@ impl Parser {
                                 ));
                             }
                             self.used_params = self.used_params.max(sub.used_params);
+                            // `\(x, label: y)`
+                            let e = if args.len() == 1 && args[0].label.is_none() {
+                                args.remove(0).value
+                            } else {
+                                let callee = Callee::Name(crate::sema::interpolation::INTERPOLATE.into(), at);
+                                let kind = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
+                                Expr::new(kind, at.to(sub.prev_span()))
+                            };
                             out.push(InterpPart::Expr(e));
                         }
                     }
@@ -6905,8 +7043,9 @@ impl Parser {
                     let in_expr = std::mem::replace(&mut self.in_expr, true);
                     let ty = self.reparse_type(save);
                     self.in_expr = in_expr;
+                    // (`(Int, Set<Int>).self`)
                     if let Ok(ty) = &ty
-                        && *self.peek() == Tok::Dot
+                        && matches!(self.peek(), Tok::Dot | Tok::RParen | Tok::RBracket | Tok::Comma)
                     {
                         let span = ty.span;
                         return Ok(Expr::new(ExprKind::TypeExpr(ty.clone()), span));

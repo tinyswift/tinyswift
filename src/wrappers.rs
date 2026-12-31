@@ -143,6 +143,37 @@ pub fn close_angle(tokens: &[Token], from: usize) -> usize {
     tokens.len() - 1
 }
 
+const TASK_LOCAL: &str = "@propertyWrapper final class TaskLocal<Value> { init(wrappedValue: Value) {} \
+    var wrappedValue: Value { x } var projectedValue: TaskLocal<Value> { self } }";
+
+/// Whether `tokens` have variables marked with the library's `@TaskLocal`.
+pub fn uses_task_locals(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| word(Some(t)) == "@TaskLocal")
+        && !tokens.windows(2).any(|w| {
+            word(w.get(1)) == "TaskLocal" && (matches!(w[0].tok, Tok::Struct | Tok::Enum) || word(w.first()) == "class")
+        })
+}
+
+/// The type of the value `init` where it is plain to see: a literal, or a
+/// call of the type's initializer.
+fn plain_type(init: &[Token]) -> Option<Vec<Token>> {
+    let name = match &init.first()?.tok {
+        Tok::Int(_) => "Int",
+        Tok::Float(_) => "Double",
+        Tok::Str(_) => "String",
+        Tok::True | Tok::False => "Bool",
+        Tok::Ident(n)
+            if n.starts_with(|c: char| c.is_uppercase())
+                && is(init.get(1), &Tok::LParen)
+                && close(init, 1) == init.len() - 1 =>
+        {
+            return Some(init[..1].to_vec());
+        }
+        _ => return None,
+    };
+    (init.len() == 1).then(|| quote(name, init[0].span))
+}
+
 /// Takes the marks `@propertyWrapper` out of `tokens` and says what the
 /// types that have them are like, by name.
 pub fn find(tokens: &mut Vec<Token>) -> Result<HashMap<String, Wrapper>> {
@@ -156,6 +187,10 @@ pub fn find(tokens: &mut Vec<Token>) -> Result<HashMap<String, Wrapper>> {
         {
             return Err(Diagnostic::error(t.span, format!("cannot declare entity named '{n}'")));
         }
+    }
+    if uses_task_locals(tokens) {
+        // (The library's, in `sema/task_locals.swift`.)
+        found = find(&mut crate::lexer::lex(TASK_LOCAL)?)?;
     }
     let marks: Vec<Span> = tokens.iter().filter(|t| word(Some(t)) == "@propertyWrapper").map(|t| t.span).collect();
     if marks.is_empty() {
@@ -462,7 +497,8 @@ impl Wrapper {
                 bound.insert(g.clone(), a.to_vec());
             }
         } else {
-            bind(&self.value.ty, &v.ty, &self.generics, &mut bound);
+            let plain = v.init.as_deref().filter(|_| v.ty.is_empty()).and_then(plain_type);
+            bind(&self.value.ty, plain.as_ref().unwrap_or(&v.ty), &self.generics, &mut bound);
         }
         // (Other types may be the same by another name.)
         if let [ty @ .., last] = &self.value.ty[..]

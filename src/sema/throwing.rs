@@ -183,6 +183,10 @@ impl Checker {
             _ => None,
         };
         let t = self.expr(e, expected)?;
+        if is_never(t) {
+            // (There is no such value.)
+            return self.convert(e, any);
+        }
         if !self.is_error_type(t) {
             return Err(Diagnostic::error(e.span, format!("thrown expression type '{t}' does not conform to 'Error'")));
         }
@@ -509,6 +513,24 @@ fn given_throws(e: &Expr) -> bool {
         ExprKind::InjectOptional(e) | ExprKind::Paren(e) => given_throws(e),
         ExprKind::Nil => false,
         _ => e.ty.optional_inner().unwrap_or(e.ty).func_throws(),
+    }
+}
+
+/// Whether `e` is (part of) a variable, rather than the result of a call.
+fn is_storage(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Name(_) | ExprKind::SelfRef => true,
+        ExprKind::Member(b, ..)
+        | ExprKind::TupleField(b, _)
+        | ExprKind::Subscript(b, _)
+        | ExprKind::DictDefault(b, ..)
+        | ExprKind::ForceUnwrap(b)
+        | ExprKind::BindOptional(b)
+        | ExprKind::InOut(b)
+        | ExprKind::Access(b, _)
+        | ExprKind::Upcast(b)
+        | ExprKind::Paren(b) => is_storage(b),
+        _ => false,
     }
 }
 
@@ -1227,7 +1249,10 @@ fn children(e: &mut Expr) -> Vec<(&mut Expr, Eval)> {
             match callee {
                 // A static method's receiver is a type, not a value.
                 Callee::Method(r, _, _) if r.ty == Type::Unknown && matches!(target, CallTarget::Func(_)) => {}
-                Callee::Method(r, _, _) => v.push((&mut **r, if recv_place { Place } else { Always })),
+                Callee::Method(r, _, _) => {
+                    let how = if recv_place && is_storage(r) { Place } else { Always };
+                    v.push((&mut **r, how));
+                }
                 Callee::Value(f) => v.push((&mut **f, Always)),
                 _ => {}
             }

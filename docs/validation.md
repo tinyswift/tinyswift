@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 13,757 | 3,734 | 256 |
-| Unit tests of the standard library | 223 | 706 | 1 |
-| Programs whose output is checked | 80 | 145 | 8 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 13,794 | 3,693 | 260 |
+| Unit tests of the standard library | 224 | 705 | 1 |
+| Programs whose output is checked | 88 | 137 | 8 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -39,7 +39,7 @@ small programs, and runs each with tinyswift. No test file is copied here.
 ## Swift's own benchmarks
 
 `scripts/swift-bench.py` builds them with the LLVM, C and Cranelift back ends:
-86 of 182 files run and give the right results, and the others use something
+88 of 182 files run and give the right results, and the others use something
 that is not supported.
 
 `--time` compares their speed with `swiftc -O`, as the workflow "Swift's own
@@ -68,7 +68,7 @@ The features that Swift's tests use most and tinyswift lacks:
   variables of the function around them.
 * **Errors:** closures and function types with a type of error
   (`() throws(E) -> T`).
-* **Protocols:** arrays as an `any Collection`, custom `StringInterpolation` types.
+* **Protocols:** arrays as an `any Collection`.
 * **Declarations:** macros; several property wrappers on one variable, and
   wrappers of parameters; result builders whose `buildEither` has a type
   parameter that only the other branch says.

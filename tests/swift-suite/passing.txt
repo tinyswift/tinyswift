@@ -560,6 +560,13 @@ test/Compatibility/stdlib_generic_typealiases.swift:3
 test/Concurrency/Runtime/async_let_throw_completion_order.swift
 test/Concurrency/Runtime/async_let_throws.swift
 test/Concurrency/Runtime/async_parameter_pack.swift
+test/Concurrency/Runtime/async_task_handle_cancellation.swift
+test/Concurrency/Runtime/async_task_locals_async_let.swift
+test/Concurrency/Runtime/async_task_locals_in_task_group_may_need_to_copy.swift
+test/Concurrency/Runtime/async_task_locals_prevent_illegal_use_but_specific_case_is_ok.swift
+test/Concurrency/Runtime/async_task_locals_synchronous_bind.swift
+test/Concurrency/Runtime/async_task_locals_wrapper.swift
+test/Concurrency/Runtime/async_taskgroup_addUnlessCancelled.swift
 test/Concurrency/Runtime/custom_executors_default.swift
 test/Concurrency/Runtime/isolated_deinit_main_sync.swift
 test/Concurrency/ShrinkWrap.swift
@@ -596,6 +603,7 @@ test/Concurrency/attr_execution/conversions.swift:24
 test/Concurrency/attr_execution/conversions.swift:25
 test/Concurrency/attr_execution/conversions.swift:28
 test/Concurrency/attr_execution/conversions.swift:32
+test/Concurrency/attr_execution/conversions.swift:5
 test/Concurrency/attr_execution/conversions.swift:65
 test/Concurrency/global_actor_function_types_swift6.swift:3
 test/Concurrency/global_actor_function_types_swift6.swift:6
@@ -613,7 +621,9 @@ test/Concurrency/isolated_conformance.swift:101
 test/Concurrency/isolated_conformance.swift:106
 test/Concurrency/isolated_conformance.swift:113
 test/Concurrency/isolated_conformance.swift:118
+test/Concurrency/isolated_conformance.swift:125
 test/Concurrency/isolated_conformance.swift:130
+test/Concurrency/isolated_conformance.swift:137
 test/Concurrency/isolated_conformance.swift:142
 test/Concurrency/isolated_conformance.swift:16
 test/Concurrency/isolated_conformance.swift:164
@@ -632,6 +642,8 @@ test/Concurrency/isolated_conformance.swift:5
 test/Concurrency/isolated_conformance.swift:71
 test/Concurrency/isolated_conformance.swift:74
 test/Concurrency/isolated_conformance.swift:78
+test/Concurrency/isolated_conformance.swift:82
+test/Concurrency/isolated_conformance.swift:89
 test/Concurrency/isolated_conformance.swift:94
 test/Concurrency/isolated_conformance_sil.swift:16
 test/Concurrency/isolated_conformance_sil.swift:24
@@ -644,6 +656,7 @@ test/Concurrency/issue-80363.swift:17
 test/Concurrency/issue-80363.swift:20
 test/Concurrency/issue-80363.swift:5
 test/Concurrency/issue-80363.swift:7
+test/Concurrency/local_functions.swift:32
 test/Concurrency/local_functions.swift:6
 test/Concurrency/reasync_protocol.swift:6
 test/Concurrency/reasync_ranking.swift:10
@@ -994,6 +1007,7 @@ test/Constraints/array_literal.swift:121
 test/Constraints/array_literal.swift:124
 test/Constraints/array_literal.swift:13
 test/Constraints/array_literal.swift:18
+test/Constraints/array_literal.swift:184
 test/Constraints/array_literal.swift:194
 test/Constraints/array_literal.swift:195
 test/Constraints/array_literal.swift:196
@@ -3004,9 +3018,15 @@ test/Constraints/rdar39931339.swift:6
 test/Constraints/rdar39931339.swift:8
 test/Constraints/rdar39931475.swift:3
 test/Constraints/rdar42678836.swift:3
+test/Constraints/rdar42750089.swift:15
+test/Constraints/rdar42750089.swift:21
+test/Constraints/rdar42750089.swift:27
+test/Constraints/rdar42750089.swift:29
 test/Constraints/rdar42750089.swift:3
 test/Constraints/rdar42750089.swift:34
+test/Constraints/rdar42750089.swift:37
 test/Constraints/rdar42750089.swift:45
+test/Constraints/rdar42750089.swift:7
 test/Constraints/rdar44569159.swift:14
 test/Constraints/rdar44569159.swift:3
 test/Constraints/rdar44569159.swift:4
@@ -5246,6 +5266,7 @@ test/Interpreter/unused-type.swift
 test/Interpreter/variadic_generic_captures_2.swift:Test
 test/Interpreter/variadic_generic_conditional_conformances.swift:cast
 test/Interpreter/variadic_generic_conditional_conformances.swift:conditional
+test/Interpreter/variadic_generic_tuples.swift:expandTuple
 test/Interpreter/variadic_generic_types.swift:FancyTuple
 test/Interpreter/variadic_generic_types.swift:OuterRepeated
 test/Interpreter/variadic_generic_types.swift:SequenceElementTuple
@@ -5615,7 +5636,6 @@ test/Parse/errors.swift:77
 test/Parse/escaped_identifiers.swift:11
 test/Parse/escaped_identifiers.swift:13
 test/Parse/escaped_identifiers.swift:16
-test/Parse/escaped_identifiers.swift:25
 test/Parse/escaped_identifiers.swift:28
 test/Parse/escaped_identifiers.swift:29
 test/Parse/escaped_identifiers.swift:3
@@ -5647,6 +5667,7 @@ test/Parse/execution_behavior_attrs.swift:5
 test/Parse/foreach.swift:11
 test/Parse/foreach.swift:3
 test/Parse/foreach_async.swift:14
+test/Parse/foreach_async.swift:24
 test/Parse/foreach_async.swift:5
 test/Parse/function_call.swift:3
 test/Parse/function_call.swift:4
@@ -5718,7 +5739,10 @@ test/Parse/integer_types.swift:42
 test/Parse/integer_types.swift:46
 test/Parse/integer_types.swift:50
 test/Parse/integer_types.swift:7
-test/Parse/invalid_string_interpolation_protocol.swift:28
+test/Parse/invalid_string_interpolation_protocol.swift:36
+test/Parse/invalid_string_interpolation_protocol.swift:49
+test/Parse/invalid_string_interpolation_protocol.swift:54
+test/Parse/invalid_string_interpolation_protocol.swift:64
 test/Parse/invalid_ternary_expr.swift:3
 test/Parse/move_expr.swift:13
 test/Parse/move_expr.swift:19
@@ -6306,6 +6330,7 @@ test/Parse/omit_return_ifdecl.swift:629
 test/Parse/omit_return_ifdecl.swift:63
 test/Parse/omit_return_ifdecl.swift:635
 test/Parse/omit_return_ifdecl.swift:641
+test/Parse/omit_return_ifdecl.swift:647
 test/Parse/omit_return_ifdecl.swift:653
 test/Parse/omit_return_ifdecl.swift:665
 test/Parse/omit_return_ifdecl.swift:671
@@ -6327,6 +6352,7 @@ test/Parse/omit_return_ifdecl.swift:762
 test/Parse/omit_return_ifdecl.swift:768
 test/Parse/omit_return_ifdecl.swift:780
 test/Parse/omit_return_ifdecl.swift:785
+test/Parse/omit_return_ifdecl.swift:79
 test/Parse/omit_return_ifdecl.swift:796
 test/Parse/omit_return_ifdecl.swift:800
 test/Parse/omit_return_ifdecl.swift:806
@@ -6698,6 +6724,7 @@ test/Parse/try_swift5.swift:185
 test/Parse/try_swift5.swift:189
 test/Parse/try_swift5.swift:190
 test/Parse/try_swift5.swift:191
+test/Parse/try_swift5.swift:196
 test/Parse/try_swift5.swift:20
 test/Parse/try_swift5.swift:201
 test/Parse/try_swift5.swift:207
@@ -6835,6 +6862,7 @@ test/SILGen/c_function_pointers.swift:88
 test/SILGen/c_function_pointers.swift:95
 test/SILGen/capture_order.swift:184
 test/SILGen/capture_order.swift:186
+test/SILGen/closure_literal_reabstraction_tuple_ownership.swift:5
 test/SILGen/consume_operator_trivial_value_of_nontrivial_type.swift:4
 test/SILGen/consume_operator_trivial_value_of_nontrivial_type.swift:7
 test/SILGen/diagnose_duplicate_functions.swift:13
@@ -7947,8 +7975,10 @@ test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:129
 test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:143
 test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:145
 test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:149
+test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:153
 test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:160
 test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:17
+test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:172
 test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:19
 test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:25
 test/SILOptimizer/sil_combine_concrete_existential_ossa.swift:36
@@ -7966,6 +7996,8 @@ test/SILOptimizer/templvalueopt_crash.swift:16
 test/SILOptimizer/templvalueopt_crash.swift:18
 test/SILOptimizer/templvalueopt_crash.swift:6
 test/SILOptimizer/wrong_cow_arrayopt.swift
+test/SPI/spi_global_actor.swift:17
+test/SPI/spi_global_actor.swift:5
 test/SPI/spi_members.swift:10
 test/SPI/spi_members.swift:105
 test/SPI/spi_members.swift:137
@@ -7973,6 +8005,7 @@ test/SPI/spi_members.swift:20
 test/SPI/spi_members.swift:27
 test/SPI/spi_members.swift:3
 test/SPI/spi_members.swift:75
+test/Sanitizers/tsan/norace-task-group-cancellation.swift
 test/Sema/atomic-diagnose-var.swift:10
 test/Sema/atomic-diagnose-var.swift:15
 test/Sema/atomic-diagnose-var.swift:22
@@ -8197,6 +8230,7 @@ test/Sema/diag_defer_block_end.swift:23
 test/Sema/diag_defer_block_end.swift:3
 test/Sema/diag_defer_block_end.swift:4
 test/Sema/diag_defer_block_end.swift:5
+test/Sema/diag_deprecated_string_interpolation.swift:3
 test/Sema/diag_dictionary_keys_duplicated.swift:10
 test/Sema/diag_dictionary_keys_duplicated.swift:102
 test/Sema/diag_dictionary_keys_duplicated.swift:107
@@ -8305,6 +8339,8 @@ test/Sema/diag_unintended_optional_behavior.swift:149
 test/Sema/diag_unintended_optional_behavior.swift:150
 test/Sema/diag_unintended_optional_behavior.swift:169
 test/Sema/diag_unintended_optional_behavior.swift:189
+test/Sema/diag_unintended_optional_behavior.swift:191
+test/Sema/diag_unintended_optional_behavior.swift:200
 test/Sema/diag_unintended_optional_behavior.swift:3
 test/Sema/diag_unintended_optional_behavior.swift:62
 test/Sema/diag_unintended_optional_behavior.swift:7
@@ -8536,6 +8572,7 @@ test/Sema/keypaths_noncopyable.swift:7
 test/Sema/lifetime_depend_nofeature.swift:9
 test/Sema/moveonly_casts.swift:128
 test/Sema/moveonly_casts.swift:137
+test/Sema/moveonly_casts.swift:140
 test/Sema/moveonly_casts.swift:19
 test/Sema/moveonly_casts.swift:3
 test/Sema/moveonly_casts.swift:5
@@ -9174,8 +9211,13 @@ test/attr/attr_inheritActorContext.swift:3
 test/attr/attr_inheritActorContext.swift:6
 test/attr/attr_inheritActorContext.swift:8
 test/attr/attr_inlinable_close_match.swift:3
-test/attr/attr_inlinable_global_actor.swift:35
-test/attr/attr_inlinable_global_actor.swift:37
+test/attr/attr_inlinable_global_actor.swift:12
+test/attr/attr_inlinable_global_actor.swift:19
+test/attr/attr_inlinable_global_actor.swift:27
+test/attr/attr_inlinable_global_actor.swift:39
+test/attr/attr_inlinable_global_actor.swift:41
+test/attr/attr_inlinable_global_actor.swift:44
+test/attr/attr_inlinable_global_actor.swift:5
 test/attr/attr_inlinable_old_spelling.swift:3
 test/attr/attr_inlinable_old_spelling.swift:6
 test/attr/attr_inlinable_typealias.swift:10
@@ -9487,12 +9529,14 @@ test/decl/class/actor/conformance.swift:71
 test/decl/class/actor/conformance.swift:77
 test/decl/class/actor/conformance.swift:89
 test/decl/class/actor/conformance.swift:9
+test/decl/class/actor/global_actor_conformance.swift:12
 test/decl/class/actor/global_actor_conformance.swift:5
 test/decl/class/actor/global_actor_conformance.swift:51
 test/decl/class/actor/global_actor_conformance.swift:55
 test/decl/class/actor/global_actor_conformance.swift:58
 test/decl/class/actor/global_actor_conformance.swift:67
 test/decl/class/actor/global_actor_conformance.swift:69
+test/decl/class/actor/global_actor_conformance.swift:7
 test/decl/class/actor/initializers.swift:26
 test/decl/class/actor/initializers.swift:5
 test/decl/class/circular_inheritance.swift:13
@@ -13039,6 +13083,7 @@ test/stmt/errors.swift:16
 test/stmt/errors.swift:164
 test/stmt/errors.swift:165
 test/stmt/errors.swift:167
+test/stmt/errors.swift:168
 test/stmt/errors.swift:179
 test/stmt/errors.swift:18
 test/stmt/errors.swift:2
@@ -13128,6 +13173,7 @@ test/stmt/if_while_var.swift:28
 test/stmt/if_while_var.swift:286
 test/stmt/if_while_var.swift:294
 test/stmt/if_while_var.swift:3
+test/stmt/if_while_var.swift:305
 test/stmt/if_while_var.swift:32
 test/stmt/if_while_var.swift:34
 test/stmt/if_while_var.swift:36

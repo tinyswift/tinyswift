@@ -4,10 +4,10 @@
 //! needs too, and buffer pointers.
 
 use super::*;
-use crate::lexer::{Tok, Token};
+use crate::lexer::{StrPart, Tok, Token};
 
 const ANY_HASHABLE: &str = "AnyHashable";
-const NAMES: [&str; 13] = [
+const NAMES: [&str; 16] = [
     ANY_HASHABLE,
     "TextOutputStream",
     "MemoryLayout",
@@ -21,6 +21,9 @@ const NAMES: [&str; 13] = [
     "sequence",
     "numericCast",
     "withExtendedLifetime",
+    "StringInterpolation",
+    "DefaultStringInterpolation",
+    "StringInterpolationProtocol",
 ];
 const COLLECTION_TYPES: [&str; 4] = ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement"];
 
@@ -44,7 +47,37 @@ pub(crate) fn uses(tokens: &[Token]) -> (bool, bool, bool) {
     let named = |names: &[&str]| tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(n) if names.contains(&n.as_str())));
     let prints =
         |w: &[Token]| matches!(&w[0].tok, Tok::Ident(n) if n == "to") && w[1].tok == Tok::Colon && w[2].tok == Tok::Amp;
-    (named(&NAMES) || tokens.windows(3).any(prints), named(&COLLECTION_TYPES), named(&BUFFER_NAMES))
+    (
+        named(&NAMES)
+            || tokens.windows(2).any(is_lazy)
+            || tokens.windows(3).any(prints)
+            || tokens.iter().any(interpolates_more),
+        named(&COLLECTION_TYPES),
+        named(&BUFFER_NAMES),
+    )
+}
+
+/// Whether `w` is `.lazy`.
+fn is_lazy(w: &[Token]) -> bool {
+    w[0].tok == Tok::Dot && matches!(&w[1].tok, Tok::Ident(n) if n == "lazy")
+}
+
+/// Whether `t` is a literal with `\(x, label: y)` in it.
+fn interpolates_more(t: &Token) -> bool {
+    let Tok::Str(parts) = &t.tok else { return false };
+    parts.iter().any(|p| {
+        let StrPart::Interp(inner) = p else { return false };
+        let mut depth = 0;
+        inner.get(1).is_some_and(|t| t.tok == Tok::Colon)
+            || inner.iter().any(|t| {
+                match t.tok {
+                    Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                    Tok::RParen | Tok::RBracket | Tok::RBrace => depth -= 1,
+                    _ => {}
+                }
+                depth == 0 && t.tok == Tok::Comma || interpolates_more(t)
+            })
+    })
 }
 
 impl Checker {
@@ -79,13 +112,16 @@ impl Checker {
         self.funcs.keys().any(|k| k.0 == name) || self.generic_funcs.contains_key(name)
     }
 
+    /// Whether `t` is the library's `AnyHashable`.
+    pub(super) fn is_any_hashable(&self, t: Type) -> bool {
+        matches!(t, Type::Struct(id) if self.struct_info(id).name == ANY_HASHABLE)
+            && self.type_places.get(ANY_HASHABLE).is_some_and(|p| stdlib::is_library(*p))
+    }
+
     /// `let h: AnyHashable = x`: turns `e` into `AnyHashable(x)`.
     pub(super) fn as_any_hashable(&mut self, e: &mut Expr, expected: Option<Type>) {
         let Some(t) = expected.map(|t| t.optional_inner().unwrap_or(t)) else { return };
-        let Type::Struct(id) = t else { return };
-        if self.struct_info(id).name != ANY_HASHABLE
-            || !self.type_places.get(ANY_HASHABLE).is_some_and(|p| stdlib::is_library(*p))
-        {
+        if !self.is_any_hashable(t) {
             return;
         }
         if matches!(e.kind, ExprKind::Nil | ExprKind::ImplicitMember(..)) {

@@ -268,6 +268,12 @@ impl Walker<'_> {
                 self.expr(base)
             }
             ExprKind::Call { callee, args, target } => {
+                // `s.uppercased()`, which the library does.
+                if let Callee::Name(n, _) = callee
+                    && let Some(m) = n.strip_prefix("__Text_")
+                {
+                    return Err(err(e.span, &format!("'{m}'")));
+                }
                 match target {
                     CallTarget::Builtin(b) => {
                         let grows = matches!(b.as_str(), "String.append");

@@ -210,3 +210,186 @@ func withExtendedLifetime<T, R>(_ x: T, _ body: () throws -> R) rethrows -> R {
 func withExtendedLifetime<T, R>(_ x: T, _ body: (T) throws -> R) rethrows -> R {
     return try body(x)
 }
+// What takes the parts of a literal with `\(...)`.
+protocol StringInterpolationProtocol {
+    init(literalCapacity: Int, interpolationCount: Int)
+    mutating func appendLiteral(_ literal: String)
+}
+struct DefaultStringInterpolation: StringInterpolationProtocol, CustomStringConvertible {
+    var description = ""
+    init(literalCapacity: Int, interpolationCount: Int) {
+    }
+    mutating func appendLiteral(_ literal: String) {
+        description += literal
+    }
+    mutating func write(_ string: String) {
+        description += string
+    }
+    mutating func appendInterpolation<T>(_ value: T) {
+        description += "\(value)"
+    }
+    mutating func appendInterpolation<T>(_ value: T?, default other: @autoclosure () -> String) {
+        if let value {
+            description += "\(value)"
+        } else {
+            description += other()
+        }
+    }
+}
+extension String {
+    init(stringInterpolation: DefaultStringInterpolation) {
+        self = stringInterpolation.description
+    }
+}
+// `xs.lazy`: what `map` and `filter` give is made when it is asked for.
+struct LazySequence<Base: Sequence>: Sequence {
+    typealias Element = Base.Element
+    let __base: Base
+    init(_ base: Base) {
+        __base = base
+    }
+    func makeIterator() -> Base.Iterator { __base.makeIterator() }
+    var lazy: LazySequence<Base> { self }
+    var elements: LazySequence<Base> { self }
+    // A sequence whose iterators `make` gives.
+    func __made<U>(_ make: @escaping (Base.Iterator) -> AnyIterator<U>) -> LazySequence<AnySequence<U>> {
+        let base = __base
+        let all: () -> AnyIterator<U> = { make(base.makeIterator()) }
+        return LazySequence<AnySequence<U>>(AnySequence<U>(all))
+    }
+    func map<U>(_ transform: @escaping (Base.Element) -> U) -> LazySequence<AnySequence<U>> {
+        return __made { (i: Base.Iterator) -> AnyIterator<U> in
+            var i = i
+            return AnyIterator<U> { () -> U? in
+                guard let x = i.next() else {
+                    return nil
+                }
+                return transform(x)
+            }
+        }
+    }
+    func compactMap<U>(_ transform: @escaping (Base.Element) -> U?) -> LazySequence<AnySequence<U>> {
+        return __made { (i: Base.Iterator) -> AnyIterator<U> in
+            var i = i
+            return AnyIterator<U> { () -> U? in
+                while let x = i.next() {
+                    if let y = transform(x) {
+                        return y
+                    }
+                }
+                return nil
+            }
+        }
+    }
+    func flatMap<S: Sequence>(_ transform: @escaping (Base.Element) -> S) -> LazySequence<AnySequence<S.Element>> {
+        return __made { (i: Base.Iterator) -> AnyIterator<S.Element> in
+            var i = i
+            var inner: S.Iterator? = nil
+            return AnyIterator<S.Element> { () -> S.Element? in
+                while true {
+                    if let y = inner?.next() {
+                        return y
+                    }
+                    guard let x = i.next() else {
+                        return nil
+                    }
+                    inner = transform(x).makeIterator()
+                }
+            }
+        }
+    }
+    func filter(_ isIncluded: @escaping (Base.Element) -> Bool) -> LazySequence<AnySequence<Base.Element>> {
+        return __made { (i: Base.Iterator) -> AnyIterator<Base.Element> in
+            var i = i
+            return AnyIterator<Base.Element> { () -> Base.Element? in
+                while let x = i.next() {
+                    if isIncluded(x) {
+                        return x
+                    }
+                }
+                return nil
+            }
+        }
+    }
+    func prefix(_ maxLength: Int) -> LazySequence<AnySequence<Base.Element>> {
+        precondition(maxLength >= 0, "Can't take a prefix of negative length from a sequence")
+        return __made { (i: Base.Iterator) -> AnyIterator<Base.Element> in
+            var i = i
+            var left = maxLength
+            return AnyIterator<Base.Element> { () -> Base.Element? in
+                if left == 0 {
+                    return nil
+                }
+                left -= 1
+                return i.next()
+            }
+        }
+    }
+    func prefix(while predicate: @escaping (Base.Element) -> Bool) -> LazySequence<AnySequence<Base.Element>> {
+        return __made { (i: Base.Iterator) -> AnyIterator<Base.Element> in
+            var i = i
+            var done = false
+            return AnyIterator<Base.Element> { () -> Base.Element? in
+                if !done, let x = i.next(), predicate(x) {
+                    return x
+                }
+                done = true
+                return nil
+            }
+        }
+    }
+    func dropFirst(_ k: Int = 1) -> LazySequence<AnySequence<Base.Element>> {
+        precondition(k >= 0, "Can't drop a negative number of elements from a sequence")
+        return __made { (i: Base.Iterator) -> AnyIterator<Base.Element> in
+            var i = i
+            var left = k
+            return AnyIterator<Base.Element> { () -> Base.Element? in
+                while left > 0 {
+                    left -= 1
+                    if i.next() == nil {
+                        left = 0
+                        return nil
+                    }
+                }
+                return i.next()
+            }
+        }
+    }
+    func drop(while predicate: @escaping (Base.Element) -> Bool) -> LazySequence<AnySequence<Base.Element>> {
+        return __made { (i: Base.Iterator) -> AnyIterator<Base.Element> in
+            var i = i
+            var dropped = false
+            return AnyIterator<Base.Element> { () -> Base.Element? in
+                while let x = i.next() {
+                    if dropped || !predicate(x) {
+                        dropped = true
+                        return x
+                    }
+                }
+                return nil
+            }
+        }
+    }
+    var first: Base.Element? {
+        var i = __base.makeIterator()
+        return i.next()
+    }
+    var isEmpty: Bool { first == nil }
+    var last: Base.Element? {
+        var x: Base.Element? = nil
+        for y in __base {
+            x = y
+        }
+        return x
+    }
+    var count: Int {
+        var n = 0
+        for _ in __base {
+            n += 1
+        }
+        return n
+    }
+}
+func __tsLazy<S: Sequence>(_ base: S) -> LazySequence<S> {
+    return LazySequence<S>(base)
+}

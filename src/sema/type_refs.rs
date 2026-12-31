@@ -27,6 +27,10 @@ pub(super) fn type_ref_of(e: &Expr) -> Option<TypeRef> {
             _ => TypeRefKind::Member(Box::new(type_ref_of(base)?), m.clone()),
         },
         ExprKind::ArrayLit(elems) if elems.len() == 1 => TypeRefKind::Array(Box::new(type_ref_of(&elems[0])?)),
+        ExprKind::Tuple(parts) => {
+            let part = |(n, x): &(Option<String>, Expr)| Some((n.clone(), type_ref_of(x)?));
+            TypeRefKind::Tuple(parts.iter().map(part).collect::<Option<_>>()?)
+        }
         ExprKind::TypeExpr(t) => return Some(t.clone()),
         _ => return None,
     };

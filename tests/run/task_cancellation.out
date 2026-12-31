@@ -1,0 +1,12 @@
+true true
+cancelled
+true false
+[1, -1, -1]
+group E()
+handler
+done
+async let ended
+3
+CancellationError()
+async let ended
+stopped

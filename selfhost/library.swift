@@ -28,10 +28,15 @@ struct Library {
     var testRunner = ""
 }
 
-func parseItems(_ text: String) throws -> [Item] {
+// (`operators` if it declares `prefix` ones.)
+func parseItems(_ text: String, operators: Bool = false) throws -> [Item] {
     let chars = Array(text)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false, library: true)
-    var parser = Parser(toks: try parserTokens(try lexer.run()), pos: 0)
+    var tokens = try lexer.run()
+    if operators {
+        tokens = try resolveOperators([tokens]).0[0]
+    }
+    var parser = Parser(toks: try parserTokens(tokens), pos: 0)
     return try parser.file().items
 }
 
@@ -58,7 +63,7 @@ func parseLibrary(_ text: String) throws -> Library {
         } else if name == "testRunner" {
             library.testRunner = source + "\n"
         } else if !name.isEmpty {
-            library.parts[name] = try parseItems(source)
+            library.parts[name] = try parseItems(source, operators: name == "arithmetic")
         }
         name = String(line.split(separator: " ")[2])
         lines = []
@@ -181,6 +186,15 @@ func typeRefOf(_ e: Expr) -> TypeRef? {
             return .array(t)
         }
         return nil
+    case .tuple(let labels, let elems):
+        var parts: [TypeRef] = []
+        for x in elems {
+            guard let t = typeRefOf(x) else {
+                return nil
+            }
+            parts.append(t)
+        }
+        return .tuple(labels, parts)
     default:
         return nil
     }
@@ -283,6 +297,26 @@ func arrayLibraryMethod(_ name: String, _ labels: String, _ count: Int) -> Strin
     }
 }
 
+// Whether a type in `items` conforms to one of the library's protocols for
+// numbers in its section `arithmetic`.
+func conformsToNumbers(_ items: [Item]) -> Bool {
+    let names = ["AdditiveArithmetic", "Numeric", "SignedNumeric"]
+    return items.contains { item in
+        switch item {
+        case .typeDecl(let d):
+            return d.conforms.contains { names.contains($0) }
+        case .enumDecl(let d):
+            return d.conforms.contains { names.contains($0) }
+        case .extensionDecl(let d):
+            return d.conforms.contains { names.contains($0) }
+        case .protocolDecl(let d):
+            return d.parents.contains { names.contains($0) }
+        default:
+            return false
+        }
+    }
+}
+
 // The library's versions of the array methods whose closure may throw.
 func rethrowingArrayMethod(_ name: String, _ labels: String) -> String? {
     switch (name, labels) {
@@ -313,7 +347,38 @@ func rethrowingArrayMethod(_ name: String, _ labels: String) -> String? {
     }
 }
 
+// The methods of `AsyncSequence` (`async_sequences.swift`).
+let pipeMethods = [
+    "map", "compactMap", "flatMap", "filter", "prefix", "dropFirst", "drop", "first", "contains", "allSatisfy", "reduce",
+    "min", "max",
+]
+
 extension Checker {
+    // `x` in `{ c in c.resume(returning: x) }`.
+    func resumedWith(_ c: Closure) -> Expr? {
+        guard c.body.count == 1 else {
+            return nil
+        }
+        var body = Expr.null
+        switch c.body[0].kind {
+        case .expr(let e), .returnStmt(.some(let e)):
+            body = e
+        default:
+            return nil
+        }
+        guard case .call(.method(let recv, "resume"), let args) = body.kind, case .name(let n) = recv.kind,
+            n == (c.params.first?.name ?? "$0"), args.count == 1, args[0].label == "returning", plainExpr(args[0].value)
+        else {
+            return nil
+        }
+        return args[0].value
+    }
+
+    // Whether the program has `async_sequences.swift`.
+    var hasPipes: Bool {
+        return libraryFuncs["__tsAsyncPipe"] != nil || libraryGenerics["__tsAsyncPipe"] != nil
+    }
+
     // Whether type `n` (or what it is an instance of) is the library's.
     func isLibraryType(_ n: String) -> Bool {
         return libraryTypes[genericBase(n)] != nil
@@ -350,6 +415,7 @@ extension Checker {
     // The library's types and protocols for a program, without what the
     // program declares itself. The functions are kept until they are used.
     mutating func libraryItems(_ source: File) throws -> [Item] {
+        shownByProgram = showsValues(source.items)
         var own: [String: Bool] = [:]
         for item in source.items {
             own[itemName(item)] = true
@@ -362,7 +428,7 @@ extension Checker {
             names.append("lowering")
         }
         if foundation {
-            names += ["foundation", "format", "foundationData"]
+            names += ["foundation", "foundationText", "format", "foundationData"]
         }
         addsCoding = usesCodable(source, own)
         if addsCoding {
@@ -377,6 +443,9 @@ extension Checker {
                 names.append("buffers")
             }
         }
+        if conformsToNumbers(source.items) {
+            names.append("arithmetic")
+        }
         if source.more {
             names.append("more")
         }
@@ -388,6 +457,12 @@ extension Checker {
         }
         if !userTask {
             names.append("concurrency")
+            if source.taskLocals {
+                names.append("taskLocals")
+            }
+            if source.asyncSequences {
+                names.append("asyncSequences")
+            }
         }
         var items: [Item] = []
         for n in names {
@@ -679,9 +754,31 @@ extension Checker {
         return try genericType(name, [t])
     }
 
+    // The closure of a task. `Task<Int, any Error> { .. }` says what it gives.
+    func taskBody(_ c: Closure, _ of: [TypeRef]) -> Closure {
+        var body = c
+        body.isTask = true
+        if of.count == 2 {
+            body.ret = c.ret ?? of[0]
+            if case .name("Never") = of[1].kind {
+            } else {
+                body.throws = true
+            }
+        }
+        return body
+    }
+
+    // The type arguments of `Task<Int, Never>`.
+    func taskArguments(_ callee: Callee) -> [TypeRef]? {
+        if case .type(let t) = callee, case .generic("Task", let of) = t.kind, of.count == 2, !userTask {
+            return of
+        }
+        return nil
+    }
+
     // `Task { ... }`, `Task.detached { ... }`: a task of its own library
     // type for each kind of result.
-    mutating func startTask(_ args: [Arg]) throws -> Ty? {
+    mutating func startTask(_ args: [Arg], _ of: [TypeRef] = []) throws -> Ty? {
         var kept: [Arg] = []
         for a in args where a.label != "priority" {
             kept.append(a)
@@ -690,8 +787,7 @@ extension Checker {
         else {
             return nil
         }
-        var body = c
-        body.isTask = true
+        let body = taskBody(c, of)
         guard case .function(_, let r, let effects) = try closure(body, nil) else {
             return nil
         }
@@ -714,6 +810,105 @@ extension Checker {
         return try genericType(throwing ? "__ThrowingTask" : "Task", [r])
     }
 
+    // `.seconds(1)` in `clock.now + .seconds(1)` is a `Duration`.
+    mutating func clockOperands(_ l: Expr, _ r: Expr, _ hint: Ty?) -> (Expr, Expr)? {
+        guard case .call(.implicit(let name), let args) = r.kind else {
+            return nil
+        }
+        let duration = Expr.call(.method(Expr.name("Duration").placed(like: r), name), args).placed(like: r)
+        // `.now + .seconds(1)`
+        if case .implicitMember(let m) = l.kind, let t = hint, isClockInstant(t) {
+            let clock = same(t, .named("ContinuousClock.Instant")) ? "ContinuousClock" : "SuspendingClock"
+            let base = Expr.member(Expr.name(clock).placed(like: l), "Instant").placed(like: l)
+            return (Expr.member(base, m).placed(like: l), duration)
+        }
+        return isClockInstant(l) ? (l, duration) : nil
+    }
+
+    // `deadline + .seconds(1)` for `deadline += .seconds(1)`.
+    mutating func clockSum(_ target: Expr, _ op: String, _ value: Expr) -> Expr? {
+        if (op != "+=" && op != "-=") || !isClockInstant(target) {
+            return nil
+        }
+        return Expr(kind: .binary(op == "+=" ? "+" : "-", target, value)).placed(target.at, end: value.end)
+    }
+
+    mutating func isClockInstant(_ e: Expr) -> Bool {
+        guard plainExpr(e), let t = try? expr(e, nil) else {
+            return false
+        }
+        return isClockInstant(t)
+    }
+
+    func isClockInstant(_ t: Ty) -> Bool {
+        return same(t, .named("ContinuousClock.Instant")) || same(t, .named("SuspendingClock.Instant"))
+    }
+
+    // Whether `e` is a `SuspendingClock`.
+    mutating func isSuspending(_ e: Expr) -> Bool {
+        if case .implicitMember(let m) = e.kind {
+            return m == "suspending"
+        }
+        return plainExpr(e) && isInstance((try? expr(e, nil)) ?? .void, "SuspendingClock")
+    }
+
+    // `MainActor.run { ... }` and `MainActor.assumeIsolated { ... }`: a
+    // program with those has one thread (see `mainActorMarks`).
+    mutating func mainActorStatic(_ name: String, _ args: [Arg], _ expected: Ty?) throws -> Ty? {
+        switch name {
+        case "run":
+            return try redirect(.name("__tsMainActorRun"), args.filter { $0.label != "resultType" }, expected)
+        case "assumeIsolated":
+            return try redirect(.name("__tsMainActorAssume"), args, expected)
+        default:
+            return nil
+        }
+    }
+
+    // Whether iterating over an `n` may throw; nil if that isn't an
+    // asynchronous sequence.
+    func sequenceThrows(_ n: String) -> Bool? {
+        guard let make = structs[n]?.methods.first(where: { $0.name == "makeAsyncIterator" && $0.labels.isEmpty }),
+            case .named(let it) = make.ret,
+            let next = structs[it]?.methods.first(where: { $0.name == "next" && $0.labels.isEmpty })
+        else {
+            return nil
+        }
+        return next.throwsType != nil
+    }
+
+    // The library function that makes a pipe of a `t` before its method
+    // `name` is called with `args`, if `t` is an `AsyncSequence`: one that
+    // throws if the sequence or a closure does (`async_sequences.swift`).
+    mutating func asyncPipe(_ t: Ty, _ name: String, _ args: [Arg]) -> String? {
+        guard case .named(let n) = t, pipeMethods.contains(name), hasPipes, let failing = sequenceThrows(n)
+        else {
+            return nil
+        }
+        let isPipe = isInstance(t, "__AsyncPipe") || isInstance(t, "__AsyncThrowingPipe")
+        if isPipe ? failing : namesMethod(n, name, false) {
+            return nil
+        }
+        if failing {
+            return "__tsAsyncThrowingPipe"
+        }
+        if let last = args.last, throwsErrors(last.value) {
+            return "__tsAsyncThrowingPipe"
+        }
+        return isPipe ? nil : "__tsAsyncPipe"
+    }
+
+    // The name of the method that `name` stands for when its closure waits:
+    // Swift has these twice.
+    func waitingMethod(_ t: Ty, _ name: String, _ args: [Arg]) -> String? {
+        guard case .named(let n) = t, name == "withValue" || name == "measure", let last = args.last,
+            case .closure(let c) = last.value.kind, c.isAsync || blockAwaits(c.body), namesMethod(n, "__" + name, false)
+        else {
+            return nil
+        }
+        return "__" + name
+    }
+
     // `Task.sleep(for:)`, `Task.yield()`, ...
     mutating func taskStatic(_ name: String, _ args: [Arg], _ labels: [String]) throws -> Ty? {
         switch (name, labels.joined(separator: ",")) {
@@ -721,8 +916,11 @@ extension Checker {
             return try startTask(args)
         case ("sleep", "nanoseconds"):
             return try redirect(.name("__tsTaskSleep"), args, nil)
-        case ("sleep", "for"):
-            return try redirect(.name("__tsTaskSleepFor"), withoutLabels(args), nil)
+        case ("sleep", "for"), ("sleep", "for,clock"), ("sleep", "for,tolerance"), ("sleep", "for,tolerance,clock"):
+            return try redirect(.name("__tsTaskSleepFor"), [unlabeled(args[0].value)], nil)
+        case ("sleep", "until,clock"), ("sleep", "until,tolerance,clock"):
+            let suspending = isSuspending(args[args.count - 1].value)
+            return try redirect(.name(suspending ? "__tsTaskSuspendUntil" : "__tsTaskSleepUntil"), args, nil)
         case ("yield", "") where args.isEmpty:
             return try redirect(.name("__tsTaskYield"), [], nil)
         case ("checkCancellation", "") where args.isEmpty:
@@ -749,6 +947,9 @@ extension Checker {
         }
         if let p = c.params.first, let pt = p.type, case .generic(_, let targs) = pt.kind, !targs.isEmpty {
             t = try resolve(targs[0])
+        } else if case .void = t, let x = resumedWith(c), let given = try? expr(x, nil) {
+            // `{ c in c.resume(returning: 3) }` says it, too.
+            t = given
         }
         let throwing = name.contains("Throwing") ? "Throwing" : ""
         if case .void = t {
@@ -763,7 +964,9 @@ extension Checker {
     // `withTaskGroup(of: T.self, returning: R.self) { group in ... }`: a
     // closure that takes a `TaskGroup<T>`.
     mutating func taskGroup(_ name: String, _ args: [Arg]) throws -> Ty {
-        var child: TypeRef? = nil
+        // Such a group's tasks have no results.
+        let discarding = name.contains("Discarding")
+        var child: TypeRef? = discarding ? .name("Void") : nil
         var result: TypeRef? = nil
         var body: Closure? = nil
         for a in args {
@@ -788,7 +991,8 @@ extension Checker {
                 "'\(name)' takes the child tasks' type and a closure, as in '\(name)(of: Int.self) { group in ... }'")
         }
         // Groups of `Void` tasks have no results to keep.
-        var group = name == "withTaskGroup" ? "TaskGroup" : "ThrowingTaskGroup"
+        let throwing = name.contains("Throwing")
+        var group = throwing ? "ThrowingTaskGroup" : "TaskGroup"
         var type = TypeRef.generic(group, [element])
         if isVoidRef(element) {
             group = "Void" + group
@@ -801,6 +1005,9 @@ extension Checker {
             c.params = [Param(name: c.params[0].name, type: type, at: c.params[0].at)]
         }
         c.ret = c.ret ?? result
+        if discarding && throwing {
+            group = "DiscardingThrowingTaskGroup"
+        }
         return try redirect(.name("__tsWith" + group), [unlabeled(.closure(c))], nil)
     }
 
@@ -810,7 +1017,7 @@ extension Checker {
             return nil
         }
         var kept: [Arg] = []
-        for k in 1..<args.count where args[k].label != "bufferingPolicy" {
+        for k in 1..<args.count {
             if args[k].label == "throwing" {
                 throw CheckError(message: "typed stream failures are not supported yet", at: args[k].value.at, end: args[k].value.end)
             }
@@ -823,15 +1030,52 @@ extension Checker {
         return try redirect(.type(.generic(name, targs)), kept, expected)
     }
 
-    // `AsyncStream.makeStream(of: Int.self)`.
-    mutating func makeStream(_ args: [Arg]) throws -> Ty {
-        for a in args where a.label == "of" {
-            if let t = typeSelf(a.value) {
-                let stream = checked(try resolve(.generic("AsyncStream", [t])), a.value)
-                return try redirect(.name("__tsMakeStream"), [unlabeled(stream)], nil)
-            }
+    // `AsyncStream.makeStream(of: Int.self)`, `AsyncStream<Int>.makeStream()`
+    // and the same for `AsyncThrowingStream`; `nil` for something else.
+    mutating func makeStream(_ e: Expr) throws -> Ty? {
+        guard case .call(.method(let recv, "makeStream"), let args) = e.kind, !userTask,
+            let type = namedType(recv)
+        else {
+            return nil
         }
-        throw CheckError(message: "expected the element type, as in 'makeStream(of: Int.self)'")
+        var t = Ty.void
+        var name = ""
+        if case .name(let n) = type.kind, structs[n] == nil {
+            name = n
+        } else if let known = try? resolve(type), case .named(let n) = known {
+            name = genericBase(n)
+            t = known
+        }
+        if name != "AsyncStream" && name != "AsyncThrowingStream" {
+            return nil
+        }
+        if same(t, .void) {
+            var item: Ty? = nil
+            var failure = anyError
+            for a in args {
+                if let given = typeSelf(a.value) {
+                    if a.label == "of" {
+                        item = try resolve(given)
+                    } else if a.label == "throwing" {
+                        failure = try resolve(given)
+                    }
+                }
+            }
+            guard let one = item else {
+                throw CheckError(message: "expected the element type, as in 'makeStream(of: Int.self)'")
+            }
+            t = try genericType(name, name == "AsyncStream" ? [one] : [one, failure])
+        }
+        var limit = Expr.implicitMember("unbounded").placed(like: e)
+        for a in args where a.label == "bufferingPolicy" {
+            limit = a.value
+        }
+        guard case .named(let stream) = t else {
+            return nil
+        }
+        let source = Expr.call(.name(stream), [Arg(label: "__empty", value: limit)]).placed(like: e)
+        let make = name == "AsyncStream" ? "__tsMakeStream" : "__tsMakeThrowingStream"
+        return try redirectValue(.name(make), [unlabeled(source)], nil)
     }
 
     // `Int.random(in: a..<b)`, `Double.random(in: r)`, `Bool.random()`.
@@ -868,7 +1112,7 @@ extension Checker {
                 if let t = try startTask(args) {
                     return t
                 }
-            case "withTaskGroup", "withThrowingTaskGroup":
+            case "withTaskGroup", "withThrowingTaskGroup", "withDiscardingTaskGroup", "withThrowingDiscardingTaskGroup":
                 return try taskGroup(n, args)
             case "AsyncStream", "AsyncThrowingStream":
                 if let t = try asyncStream(n, args, expected) {
@@ -976,8 +1220,8 @@ extension Checker {
             if u == "Task" && !userTask, let t = try taskStatic(name, args, labels) {
                 return t
             }
-            if u == "AsyncStream" && !userTask && name == "makeStream" {
-                return try makeStream(args)
+            if u == "MainActor" && !userTask, let t = try mainActorStatic(name, args, expected) {
+                return t
             }
             if u == "Unicode" && name == "Scalar" {
                 return try libraryCall("Unicode.Scalar", args, labels, expected)
@@ -1009,6 +1253,13 @@ extension Checker {
         _ rt: Ty, _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?
     ) throws -> Ty? {
         let key = labels.joined(separator: ",")
+        if let new = waitingMethod(rt, name, args) {
+            return try redirectMethod(checked(rt, recv), new, args, labels, expected)
+        }
+        if let pipe = asyncPipe(rt, name, args) {
+            let made = Expr.call(.name(pipe), [unlabeled(checked(rt, recv))]).placed(like: recv)
+            return try redirectMethod(made, name, args, labels, expected)
+        }
         // An array of strings makes a string.
         let ofStrings = name == "joined" && same(rt, .array(.string))
         if let t = try substringMethod(rt, recv, name, args, labels, expected) {
@@ -1055,6 +1306,10 @@ extension Checker {
                 key = "where"
             }
             var f = stringMethod(name, key, foundation)
+            // (The built-in ones only know ASCII.)
+            if args.isEmpty && (name == "uppercased" || name == "lowercased") && recv.at != noPlace {
+                f = "__Text_" + name
+            }
             if key.isEmpty && args.count == 1 && (name == "prefix" || name == "suffix") {
                 f = name == "prefix" ? "__tsStrPrefix" : "__tsStrSuffix"
             }
@@ -1136,8 +1391,12 @@ extension Checker {
             }
             // A sequence's other methods are an array's, on its elements.
             if (sequenceMethods.contains(name) || arraySequenceMethods.contains(name)) && sequenceIterator(s) != nil {
-                for sig in structs[s]!.methods where sig.name == name {
+                if namesMethod(s, name, !args.isEmpty && isClosureArg(args[0].value)) {
                     return nil
+                }
+                if let f = endingSequenceMethod(name, args) {
+                    // It may go on forever.
+                    return try redirect(.name(f), [unlabeled(checked(rt, recv)), unlabeled(args[0].value)], expected)
                 }
                 let elems = try redirect(.name("__tsCollect"), [unlabeled(checked(rt, recv))], nil)
                 return try redirectMethod(checked(elems, Expr.call(.name("__tsCollect"), [unlabeled(recv)]).placed(recv.at, end: recv.end)), name, args, labels, expected)
@@ -1189,6 +1448,9 @@ extension Checker {
         // Its calls are not the call around it.
         callDepth += 1
         defer { callDepth -= 1 }
+        if field == "lazy", let call = lazyCall(bt, base) {
+            return try redirect(call.0, call.1, nil)
+        }
         if let f = libraryFunctionOn(bt, "get_" + field, []) {
             return try redirect(.name(f.name), [unlabeled(checked(bt, base))], nil)
         }
@@ -1233,9 +1495,9 @@ extension Checker {
                 return try spanBytes(bt, base, elem, field)
             }
             // `task.value` waits for the task.
-            if field == "value" && !userTask {
+            if (field == "value" || field == "result") && !userTask {
                 for n in ["Task", "__VoidTask", "__ThrowingTask", "__ThrowingVoidTask"] where isInstance(bt, n) {
-                    return try redirectMethod(checked(bt, base), "__value", [], [])
+                    return try redirectMethod(checked(bt, base), field == "value" ? "__value" : "__outcome", [], [])
                 }
             }
         default:

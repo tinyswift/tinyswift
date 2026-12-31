@@ -238,6 +238,69 @@ extension Checker {
         return count
     }
 
+    // `withDefaults` (or, for members of the type `owner`,
+    // `withMemberDefaults`) where functions with other labels take the call,
+    // too, once their default values are filled in: the first that takes the
+    // arguments.
+    mutating func takingDefaults(
+        _ cands: [Sig], _ args: [Arg], _ labels: [String], _ owner: String?, _ name: String, _ isStatic: Bool
+    ) throws -> ([Arg], [String]) {
+        let first = owner == nil ? withDefaults(cands, args, labels) : withMemberDefaults(cands, args, labels)
+        var ways = [first]
+        for c in owner == nil ? cands : usable(cands) where takesClosure(c, args) {
+            if !ways.contains(where: { $0.1 == c.labels }), let all = filledArgs(c, args) {
+                ways.append((all, c.labels))
+            }
+        }
+        if ways.count == 1 {
+            return first
+        }
+        let recording = access.recording
+        access.recording = false
+        defer { access.recording = recording }
+        for way in ways {
+            // (A generic one has no types here.)
+            let plain = cands.filter { $0.labels == way.1 && $0.params.count == way.1.count }
+            var generic: [GenericCandidate] = []
+            if let t = owner {
+                generic = genericOnes(t, name, isStatic, way.1)
+            } else {
+                let names = functionNames(name)
+                for g in genericFuncs where names.contains(g.name) && paramLabels(g) == way.1 {
+                    generic.append(GenericCandidate(decl: g))
+                }
+            }
+            if try takesOne(plain, generic, way.0) {
+                return way
+            }
+        }
+        return first
+    }
+
+    // Whether one of the functions, plain and generic ones with the same
+    // labels, takes `args`.
+    mutating func takesOne(_ plain: [Sig], _ generic: [GenericCandidate], _ args: [Arg]) throws -> Bool {
+        for s in plain {
+            do {
+                try checkArgs(args, s)
+                return true
+            } catch let u as Unsupported {
+                throw u
+            } catch {}
+        }
+        if generic.isEmpty {
+            return false
+        }
+        do {
+            try checkArgs(args, try genericCall(generic, args, nil))
+            return true
+        } catch let u as Unsupported {
+            throw u
+        } catch {
+            return false
+        }
+    }
+
     // Those of `sigs` whose results can be what is `expected`, if there are
     // any.
     func giving(_ sigs: [Sig], _ expected: Ty?) -> [Sig] {

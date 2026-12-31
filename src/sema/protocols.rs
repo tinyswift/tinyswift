@@ -1179,6 +1179,10 @@ impl Checker {
     /// The iterator type of sequence type `id`: what `makeIterator()`
     /// returns, or the type itself if it is its own iterator.
     pub(super) fn sequence_iterator(&self, id: StructId) -> Option<Type> {
+        // (An asynchronous sequence may be its own iterator.)
+        if self.methods.contains_key(&(id, "makeAsyncIterator".to_string(), vec![])) {
+            return None;
+        }
         if let Some(sig) = self.methods.get(&(id, "makeIterator".to_string(), vec![])) {
             let (Type::Struct(it) | Type::Class(it) | Type::Enum(it)) = sig.ret else { return None };
             return self.iterator_element(it).map(|_| sig.ret);
@@ -1306,6 +1310,10 @@ impl Checker {
                     .filter(|((s, k, _), sig)| *s == x && *k == key && fits(sig))
                     .map(|(_, s)| s)
                     .collect();
+                if found.is_empty() {
+                    let more = self.method_overloads.iter().filter(|((s, k, _), _)| *s == x && *k == key);
+                    found = more.flat_map(|(_, all)| all).filter(|s| fits(s)).collect();
+                }
                 found.sort_by(|a, b| a.symbol.cmp(&b.symbol));
                 if let Some(s) = found.first() {
                     return Some((*s).clone());

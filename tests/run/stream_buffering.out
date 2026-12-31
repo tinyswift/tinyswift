@@ -1,0 +1,18 @@
+enqueued, room for 1
+enqueued, room for 0
+dropped 1
+dropped 2
+terminated
+[3, 4]
+enqueued, room for 1
+enqueued, room for 0
+dropped 3
+dropped 4
+[1, 2]
+[1, 2, 3, 4, 9]
+[1, 2, 3]
+got 1
+got 2
+stopped: Stop()
+got 2
+stopped: Stop()

@@ -59,18 +59,25 @@ impl Checker {
     /// Gives the bounds `a` and `b` of `a..<b` one type where one is written
     /// out: that of the other, or of the range that is `expected`.
     pub(super) fn range_bounds(&mut self, args: &mut [Arg], expected: Option<Type>) {
-        if !args.iter().any(|a| is_number(&a.value)) {
+        // (`"a"..."z"` can be of characters.)
+        let text = args.iter().any(|a| is_str_lit(&a.value));
+        let literal = |e: &Expr| if text { is_str_lit(e) } else { is_number(e) };
+        if !args.iter().any(|a| literal(&a.value)) {
             return;
         }
         let wanted = ["Range", "ClosedRange"].iter().find_map(|n| {
             let Type::Struct(id) = self.expected_instance(n, expected)? else { return None };
             self.instance_args.get(&id).map(|(_, of)| of[0])
         });
-        let known = args.iter().find(|a| !is_number(&a.value) && plain_expr(&a.value));
+        let known = args.iter().find(|a| !literal(&a.value) && plain_expr(&a.value));
         let bound = wanted.or_else(|| known.and_then(|a| self.expr(&mut a.value.clone(), None).ok()));
         let double = args.iter().any(|a| is_double(&a.value)).then_some(Type::Double);
-        let Some(bound) = bound.or(double).filter(|t| t.is_numeric() && *t != Type::Int) else { return };
-        for a in args.iter_mut().filter(|a| is_number(&a.value)) {
+        let Some(bound) =
+            bound.or(double).filter(|t| if text { *t != Type::String } else { t.is_numeric() && *t != Type::Int })
+        else {
+            return;
+        };
+        for a in args.iter_mut().filter(|a| literal(&a.value)) {
             let span = a.value.span;
             let ty = self.written(bound, span);
             let value = Box::new(std::mem::replace(&mut a.value, Expr::new(ExprKind::Nil, span)));
@@ -89,7 +96,7 @@ impl Checker {
             _ => return is_implicit_member(e),
         };
         is_implicit_member(base)
-            || matches!(&base.kind, ExprKind::Name(n) if self.generic_types.contains_key(n) && self.lookup(n).is_none())
+            || matches!(&base.kind, ExprKind::Name(n) if n != "Task" && self.generic_types.contains_key(n) && self.lookup(n).is_none())
     }
 
     /// The instance of the generic type `name` that `expected` is.

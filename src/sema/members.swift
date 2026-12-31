@@ -254,6 +254,213 @@ func __tsSubSliceUpThrough<T>(_ xs: ArraySlice<T>, _ hi: Int) -> ArraySlice<T> {
 func __tsSubSliceAll<T>(_ xs: ArraySlice<T>) -> ArraySlice<T> {
     return xs
 }
+// `(a, b) < (c, d)`: by the first values that differ.
+func __Tuple_less2<A: Comparable, B: Comparable>(_ x: (A, B), _ y: (A, B), _ orEqual: Bool) -> Bool {
+    if x.0 != y.0 {
+        return x.0 < y.0
+    }
+    if x.1 != y.1 {
+        return x.1 < y.1
+    }
+    return orEqual
+}
+func __Tuple_less3<A: Comparable, B: Comparable, C: Comparable>(_ x: (A, B, C), _ y: (A, B, C), _ orEqual: Bool) -> Bool {
+    if x.0 != y.0 {
+        return x.0 < y.0
+    }
+    if x.1 != y.1 {
+        return x.1 < y.1
+    }
+    if x.2 != y.2 {
+        return x.2 < y.2
+    }
+    return orEqual
+}
+func __Tuple_less4<A: Comparable, B: Comparable, C: Comparable, D: Comparable>(_ x: (A, B, C, D), _ y: (A, B, C, D), _ orEqual: Bool) -> Bool {
+    if x.0 != y.0 {
+        return x.0 < y.0
+    }
+    if x.1 != y.1 {
+        return x.1 < y.1
+    }
+    if x.2 != y.2 {
+        return x.2 < y.2
+    }
+    if x.3 != y.3 {
+        return x.3 < y.3
+    }
+    return orEqual
+}
+func __Tuple_less5<A: Comparable, B: Comparable, C: Comparable, D: Comparable, E: Comparable>(_ x: (A, B, C, D, E), _ y: (A, B, C, D, E), _ orEqual: Bool) -> Bool {
+    if x.0 != y.0 {
+        return x.0 < y.0
+    }
+    if x.1 != y.1 {
+        return x.1 < y.1
+    }
+    if x.2 != y.2 {
+        return x.2 < y.2
+    }
+    if x.3 != y.3 {
+        return x.3 < y.3
+    }
+    if x.4 != y.4 {
+        return x.4 < y.4
+    }
+    return orEqual
+}
+func __Tuple_less6<A: Comparable, B: Comparable, C: Comparable, D: Comparable, E: Comparable, F: Comparable>(_ x: (A, B, C, D, E, F), _ y: (A, B, C, D, E, F), _ orEqual: Bool) -> Bool {
+    if x.0 != y.0 {
+        return x.0 < y.0
+    }
+    if x.1 != y.1 {
+        return x.1 < y.1
+    }
+    if x.2 != y.2 {
+        return x.2 < y.2
+    }
+    if x.3 != y.3 {
+        return x.3 < y.3
+    }
+    if x.4 != y.4 {
+        return x.4 < y.4
+    }
+    if x.5 != y.5 {
+        return x.5 < y.5
+    }
+    return orEqual
+}
+func __Tuple_greater2<A: Comparable, B: Comparable>(_ x: (A, B), _ y: (A, B), _ orEqual: Bool) -> Bool {
+    if x.0 != y.0 {
+        return x.0 > y.0
+    }
+    if x.1 != y.1 {
+        return x.1 > y.1
+    }
+    return orEqual
+}
+func __Tuple_greater3<A: Comparable, B: Comparable, C: Comparable>(_ x: (A, B, C), _ y: (A, B, C), _ orEqual: Bool) -> Bool {
+    if x.0 != y.0 {
+        return x.0 > y.0
+    }
+    if x.1 != y.1 {
+        return x.1 > y.1
+    }
+    if x.2 != y.2 {
+        return x.2 > y.2
+    }
+    return orEqual
+}
+func __Tuple_greater4<A: Comparable, B: Comparable, C: Comparable, D: Comparable>(_ x: (A, B, C, D), _ y: (A, B, C, D), _ orEqual: Bool) -> Bool {
+    if x.0 != y.0 {
+        return x.0 > y.0
+    }
+    if x.1 != y.1 {
+        return x.1 > y.1
+    }
+    if x.2 != y.2 {
+        return x.2 > y.2
+    }
+    if x.3 != y.3 {
+        return x.3 > y.3
+    }
+    return orEqual
+}
+func __Tuple_greater5<A: Comparable, B: Comparable, C: Comparable, D: Comparable, E: Comparable>(_ x: (A, B, C, D, E), _ y: (A, B, C, D, E), _ orEqual: Bool) -> Bool {
+    if x.0 != y.0 {
+        return x.0 > y.0
+    }
+    if x.1 != y.1 {
+        return x.1 > y.1
+    }
+    if x.2 != y.2 {
+        return x.2 > y.2
+    }
+    if x.3 != y.3 {
+        return x.3 > y.3
+    }
+    if x.4 != y.4 {
+        return x.4 > y.4
+    }
+    return orEqual
+}
+func __Tuple_greater6<A: Comparable, B: Comparable, C: Comparable, D: Comparable, E: Comparable, F: Comparable>(_ x: (A, B, C, D, E, F), _ y: (A, B, C, D, E, F), _ orEqual: Bool) -> Bool {
+    if x.0 != y.0 {
+        return x.0 > y.0
+    }
+    if x.1 != y.1 {
+        return x.1 > y.1
+    }
+    if x.2 != y.2 {
+        return x.2 > y.2
+    }
+    if x.3 != y.3 {
+        return x.3 > y.3
+    }
+    if x.4 != y.4 {
+        return x.4 > y.4
+    }
+    if x.5 != y.5 {
+        return x.5 > y.5
+    }
+    return orEqual
+}
+// Of sequences, which may go on forever: these stop where they know enough.
+func __Sequence_prefix<S: Sequence>(_ s: S, _ n: Int) -> ArraySlice<S.Element> {
+    precondition(n >= 0, "Can't take a prefix of negative length from a sequence")
+    var out: [S.Element] = []
+    if n > 0 {
+        for x in s {
+            out.append(x)
+            if out.count == n {
+                break
+            }
+        }
+    }
+    return ArraySlice<S.Element>(out)
+}
+func __Sequence_prefixWhile<S: Sequence>(_ s: S, _ test: (S.Element) throws -> Bool) rethrows -> [S.Element] {
+    var out: [S.Element] = []
+    for x in s {
+        if try !test(x) {
+            break
+        }
+        out.append(x)
+    }
+    return out
+}
+func __Sequence_firstWhere<S: Sequence>(_ s: S, _ test: (S.Element) throws -> Bool) rethrows -> S.Element? {
+    for x in s {
+        if try test(x) {
+            return x
+        }
+    }
+    return nil
+}
+func __Sequence_containsWhere<S: Sequence>(_ s: S, _ test: (S.Element) throws -> Bool) rethrows -> Bool {
+    for x in s {
+        if try test(x) {
+            return true
+        }
+    }
+    return false
+}
+func __Sequence_allSatisfy<S: Sequence>(_ s: S, _ test: (S.Element) throws -> Bool) rethrows -> Bool {
+    for x in s {
+        if try !test(x) {
+            return false
+        }
+    }
+    return true
+}
+func __Sequence_contains<S: Sequence>(_ s: S, _ x: S.Element) -> Bool where S.Element: Equatable {
+    for y in s {
+        if y == x {
+            return true
+        }
+    }
+    return false
+}
 func __Array_prefix<T>(_ xs: [T], _ n: Int) -> ArraySlice<T> {
     return ArraySlice<T>(xs).prefix(n)
 }

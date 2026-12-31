@@ -22,8 +22,8 @@ func parseOne(_ text: String, _ mode: String) -> String {
         return "error"
     }
     do {
-        let (files, operators) = try resolveOperators([try parserTokens(tokens)])
-        var parser = Parser(toks: files[0], pos: inside ? 1 : 0)
+        let (files, operators) = try resolveOperators([try resolveConditions(tokens, Conditions())])
+        var parser = Parser(toks: dropAccessModifiers(files[0]), pos: inside ? 1 : 0)
         parser.operators = operators
         if mode == "--stmts" {
             guard case .function(let f) = try parser.file().items[0] else {

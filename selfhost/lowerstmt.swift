@@ -45,6 +45,8 @@ extension Lower {
                     try assignment(targets[k], "=", held(part))
                 }
                 drop(v)
+            } else if let sum = c.clockSum(target, o, value) {
+                try assignment(target, "=", sum)
             } else {
                 try assignment(target, o, value)
             }

@@ -1523,6 +1523,10 @@ pub struct Program {
     pub more: bool,
     pub more_collections: bool,
     pub buffers: bool,
+    /// Whether it needs `async_sequences.swift`.
+    pub async_sequences: bool,
+    /// Whether it needs `task_locals.swift`.
+    pub task_locals: bool,
     /// How long the library's sources in it are, which follow each other.
     pub library_len: usize,
     /// The types declared (or extended) `@unchecked Sendable`.

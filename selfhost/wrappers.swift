@@ -198,10 +198,57 @@ func labelsOf(_ list: [Token]) -> [(String, Bool)] {
     }
 }
 
+let taskLocal =
+    "@propertyWrapper final class TaskLocal<Value> { init(wrappedValue: Value) {}; var wrappedValue: Value { x }; var projectedValue: TaskLocal<Value> { self } }"
+
+// Whether `tokens` have variables marked with the library's `@TaskLocal`.
+func usesTaskLocals(_ tokens: [Token]) -> Bool {
+    var uses = false
+    for i in 0..<tokens.count {
+        let n = identText(tokens[i])
+        uses = uses || n == "@TaskLocal"
+        if n == "TaskLocal" && i > 0 && ["struct", "enum", "class"].contains(word(tokens[i - 1])) {
+            return false
+        }
+    }
+    return uses
+}
+
+// The type of the value `value` where it is plain to see: a literal, or a
+// call of the type's initializer.
+func plainType(_ value: [Token]) -> [Token] {
+    guard let first = value.first else {
+        return []
+    }
+    var name = ""
+    switch first.tok {
+    case .int:
+        name = "Int"
+    case .float:
+        name = "Double"
+    case .str:
+        name = "String"
+    case .punct("true"), .punct("false"):
+        name = "Bool"
+    case .ident(let n):
+        if let c = n.first, c.isUppercase, isPunctIn(value, 1, "("), closingBracket(value, 1) == value.count - 1 {
+            return [first]
+        }
+    default:
+        break
+    }
+    return name.isEmpty || value.count != 1 ? [] : [nameToken(name, first.at, first.end, space: true)]
+}
+
 // Takes the marks `@propertyWrapper` out of `files` and says what the types
 // that have them are like, by name.
 func findWrappers(_ files: inout [[Token]]) throws -> [String: Wrapper] {
     var found: [String: Wrapper] = [:]
+    if files.contains(where: { usesTaskLocals($0) }) {
+        // (The library's, in `src/sema/task_locals.swift`.)
+        var library = [quotedTokens(taskLocal, noPlace, noPlace)]
+        found = try findWrappers(&library)
+    }
     var marks: [(Int, Int, Int)] = []
     for tokens in files {
         for k in 1..<max(1, tokens.count) {
@@ -485,7 +532,7 @@ extension Wrapper {
                 bound[generics[k]] = all[k]
             }
         } else {
-            bound = bind(v.type)
+            bound = bind(v.type.isEmpty ? plainType(v.initial ?? []) : v.type)
         }
         // (Other types may be the same by another name.)
         if generics.isEmpty, v.type.allSatisfy({ !identText($0).isEmpty || isPunctToken($0, "?") }),

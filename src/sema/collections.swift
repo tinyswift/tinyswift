@@ -465,10 +465,10 @@ extension Substring: StringProtocol, RangeReplaceableCollection {
         return description.unicodeScalars
     }
     func uppercased() -> String {
-        return description.uppercased()
+        return __Text_uppercased(description)
     }
     func lowercased() -> String {
-        return description.lowercased()
+        return __Text_lowercased(description)
     }
     func hasPrefix(_ prefix: String) -> Bool {
         return description.hasPrefix(prefix)

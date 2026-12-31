@@ -336,8 +336,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   write their own cost what they did before.
 * ✅ `RawRepresentable`, `OptionSet` and the `ExpressibleBy...Literal`
   protocols, written in Swift for both compilers (`src/sema/literals.swift`).
-  Types with a raw value are compared and hashed by it. Not yet: custom
-  `StringInterpolation` types.
+  Types with a raw value are compared and hashed by it. Interpolations of
+  the program's own (`appendInterpolation(_:width:)`), and types of its own
+  that a string with interpolations makes (`src/sema/interpolation.rs`).
 * ✅ `@main`, `#line`, `#function`, `#file`, `#fileID`, `#filePath` and
   `#column` (as a default argument, the caller's), `()` as a value of type
   `Void`, and Swift's rules for what a `rethrows` function may throw.
@@ -347,6 +348,31 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `StringProtocol` (`src/sema/substring.swift`); `_read` and `_modify`.
 * ✅ Generic functions inside functions, unless they use variables of the
   function around them; `@dynamicCallable`; `try if` and `await switch`.
+* ✅ `AdditiveArithmetic`, `Numeric` and `SignedNumeric`; operators that a
+  superclass has; tuples compared with `<`.
+* ✅ `lazy` sequences, and `prefix`, `first`, `contains` and others that stop
+  early, for sequences without an end (`src/sema/more.swift`).
+* ✅ `uppercased()` and `lowercased()` for all of Unicode, from tables that
+  `scripts/gen_cases.py` makes (`src/sema/cases.swift`).
+* ✅ `LocalizedError`, `range(of:options:)`, `compare` and `CharacterSet` of
+  Foundation; `task.result`.
+* ✅ `reduce(into: [:]) { ... }`: what the closure does says which type the
+  empty literal has (`src/sema/accumulators.rs`).
+* ✅ Cancelling tasks: `cancel()` and `cancelAll()` reach child tasks, a
+  sleeping task wakes with a `CancellationError`, `withTaskCancellationHandler`
+  runs its handler, a stream that a cancelled task waits for ends, and an
+  `async let` that nobody waited for is cancelled. The runtime tells which
+  task runs (`ts_co_current`) and parks one for a time (`ts_co_park_for`).
+  Not yet: ending a wait for a file descriptor.
+* ✅ `map`, `filter`, `prefix`, `reduce` and the others of `AsyncSequence`,
+  for every sequence that conforms and in extensions of the protocol
+  (`src/sema/async_sequences.swift`); `some AsyncSequence<Int, Never>`;
+  streams with `bufferingPolicy:`, `init(unfolding:)` and what `yield` says.
+* ✅ `@TaskLocal` values, which child tasks get and detached ones don't
+  (`src/sema/task_locals.swift`).
+* ✅ `@globalActor` types and `MainActor.run`: all of them are the main actor
+  here, so their code never overlaps. `Clock` types with `sleep(until:)` and
+  `measure`, `TaskPriority` (which has no effect), discarding task groups.
 * ✅ Casts of any value: `x as? Int`, `case let n as Int` for an `x: T`.
 * ✅ Getters that are `async`, `throws` or `mutating`, `nonmutating set`,
   computed local variables, `async` initializers, several trailing closures.

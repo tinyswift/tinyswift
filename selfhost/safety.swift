@@ -216,6 +216,10 @@ extension Checker {
             }
             return nil
         }
+        // `s.uppercased()`, which the library does.
+        if case .method(_, let m) = callee, let f = lastCall?.sig?.name, f == "__Text_" + m {
+            return "'\(m)'"
+        }
         if lastCall?.sig != nil {
             // The program's own function, which is checked itself.
             return nil
@@ -232,6 +236,10 @@ extension Checker {
         case .name(let n):
             for s in scopes where s[n] != nil {
                 return nil
+            }
+            // `s.uppercased()`, which the library does.
+            if n.hasPrefix("__Text_") {
+                return "'\(n.dropFirst(7))'"
             }
             return isHeap(t) && n != "Character" ? typeMade(t) : nil
         case .type:

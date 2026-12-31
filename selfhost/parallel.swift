@@ -89,7 +89,7 @@ extension Lower {
     // threads may use constants that are `Sendable`. (Random numbers come
     // from elsewhere there.)
     func usesGlobal(_ name: String, _ mutable: Bool, _ t: Ty) {
-        if mutable ? !name.hasPrefix("__Random.") : !c.isSendable(t, []) {
+        if mutable ? !name.hasPrefix("__Random.") && name != "__TopLocals.__values" : !c.isSendable(t, []) {
             f.needsMain = true
         }
     }
@@ -130,7 +130,7 @@ extension Lower {
     // where the task starts.
     func holdsTask(_ n: String) -> Bool {
         let names = [
-            "__Coroutine", "__TaskBox", "__OutcomeBox", "__AsyncLet", "__VoidAsyncLet", "__ThrowingAsyncLet",
+            "__Coroutine", "__Children", "__CancelHandler", "__TaskBox", "__OutcomeBox", "__AsyncLet", "__VoidAsyncLet", "__ThrowingAsyncLet",
             "__ThrowingVoidAsyncLet", "__Child", "__VoidChild", "__ThrowingChild", "__ThrowingVoidChild",
         ]
         return names.contains(c.genericBase(n))

@@ -378,7 +378,7 @@ func __jsonSnakeCase(_ s: String) -> String {
             if i > 0 && cs[i - 1] != "_" && (!cs[i - 1].isUppercase || after) {
                 out += "_"
             }
-            out += c.lowercased()
+            out += __Text_lowercased(String(c))
         } else {
             out.append(c)
         }
@@ -408,7 +408,7 @@ func __jsonCamelCase(_ s: String) -> String {
         } else if parts == 0 {
             out.append(cs[i])
         } else {
-            out += start ? cs[i].uppercased() : cs[i].lowercased()
+            out += start ? __Text_uppercased(String(cs[i])) : __Text_lowercased(String(cs[i]))
             start = false
         }
     }

@@ -104,11 +104,14 @@ impl Checker {
     /// Whether an associated type of `id` is the opaque result of a member
     /// whose type is not known yet.
     pub(super) fn awaits_opaque(&mut self, id: StructId, protos: &[String]) -> Result<bool> {
-        let names: Vec<String> = protos
+        let mut names: Vec<String> = protos
             .iter()
             .filter_map(|p| self.protocols.get(p))
             .flat_map(|p| p.assoc.iter().map(|a| a.name.clone()))
             .collect();
+        if protos.iter().any(|p| p == "Sequence") {
+            names.push("Iterator".into());
+        }
         for name in names {
             if self.assoc_binding(id, &name)? == Some(Type::Unknown) {
                 return Ok(true);

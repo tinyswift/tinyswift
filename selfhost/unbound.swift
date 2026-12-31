@@ -90,6 +90,9 @@ extension Checker {
                 value = Expr(kind: .call(.method(base, m), args), at: e.at, nameAt: e.nameAt, end: e.end)
             case .array(let all) where n == "Set" && !all.isEmpty:
                 value = Expr.call(.name(n), [unlabeled(e)]).placed(like: e)
+            case .array(let all) where !all.isEmpty && isGeneric(n):
+                let given = [Arg(label: "arrayLiteral", value: all[0])] + all[1...].map { unlabeled($0) }
+                value = Expr.call(.name(n), given).placed(like: e)
             default:
                 break
             }

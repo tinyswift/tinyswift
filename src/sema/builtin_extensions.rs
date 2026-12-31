@@ -582,7 +582,7 @@ impl Checker {
         // `Array(xs)` is a built-in initializer.
         if let ("Array", [a]) = (name, args)
             && a.label.is_none()
-            && (self.is_sequence(&a.value, None)
+            && (self.is_sequence(&a.value, None, false)
                 || self.expr(&mut a.value.clone(), None).is_ok_and(|t| t == Type::String || t.array_elem().is_some()))
         {
             return Ok(None);

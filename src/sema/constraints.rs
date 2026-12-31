@@ -166,7 +166,7 @@ impl Checker {
 
     /// Whether the number type `t` conforms to the number protocol `p`.
     pub(super) fn number_conforms(&self, t: Type, p: &str) -> bool {
-        if !NUMBER_PROTOCOLS.contains(&p) || self.is_protocol_name(p) {
+        if !NUMBER_PROTOCOLS.contains(&p) || self.is_protocol_name(p) && !self.is_library_protocol(p) {
             return false;
         }
         let signed = t.int_info().map(|(_, signed)| signed);

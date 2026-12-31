@@ -212,6 +212,8 @@ impl Checker {
                     return Ok(Some(self.nominal_type(id)));
                 }
                 found = made;
+                let mut all = decls.methods.iter().filter(|m| m.name == "makeIterator" && m.params.is_empty());
+                opaque = all.find(|m| opaque::is_opaque(m)).cloned();
             }
         }
         for p in &protos {
@@ -277,6 +279,9 @@ impl Checker {
             && made_iterator
             && let Some(t) = self.assoc_binding(id, "Iterator")?
         {
+            if t == Type::Unknown {
+                return Ok(Some(t));
+            }
             if self.member_owner(t).is_none() {
                 return Ok(None);
             }
