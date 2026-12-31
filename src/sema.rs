@@ -8287,8 +8287,10 @@ impl Checker {
                     return self.expr(e, expected);
                 }
                 let from_any = vt.existential_protos().is_some_and(|ps| ps.is_empty());
+                // (Of what an optional in an `Any` holds: see `as_any`.)
+                let of_part = matches!(&value.kind, ExprKind::Paren(_));
                 if matches!(vt, Type::Existential(_))
-                    && self.param("__X").is_none()
+                    && (self.param("__X").is_none() || of_part)
                     && (t.existential_protos().is_some()
                         || from_any && kind != CastKind::AsForced && t.optional_inner().is_none())
                 {

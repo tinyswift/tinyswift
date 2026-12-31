@@ -783,6 +783,13 @@ func __c{n}({own}) {effects}{result}{{
             *e = Expr::new(ExprKind::OptionalEval(Box::new(call)), span);
             return self.expr(e, Some(some));
         }
+        // (Which is itself an `Any` in an `Any?`.)
+        if matches!(t, Type::Existential(_)) {
+            let ty = self.written(any, span);
+            let value = Box::new(Expr::new(ExprKind::Paren(Box::new(checked(value, t))), span));
+            *e = Expr::new(ExprKind::Cast { value, kind: CastKind::AsOptional, ty, target: any }, span);
+            return self.expr(e, Some(some));
+        }
         if same_shape(t, any) {
             // Another tuple with these elements, or a function that may throw.
             let mut same = checked(value.clone(), t);

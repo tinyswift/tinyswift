@@ -1,6 +1,9 @@
 // swift-flags: -enable-bare-slash-regex
 // Patterns that `~=` decides: own operators, regexes, ranges in variables.
 struct Even {}
+// (Swift leaves it to programs whether all of the text has to match.)
+func ~= (r: Regex<Substring>, s: String) -> Bool { s.wholeMatch(of: r) != nil }
+func ~= (r: Regex<Substring>, s: Substring) -> Bool { s.wholeMatch(of: r) != nil }
 func ~= (p: Even, n: Int) -> Bool { n % 2 == 0 }
 func describe(_ n: Int) -> String {
     switch n {

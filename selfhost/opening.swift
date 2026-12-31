@@ -708,6 +708,11 @@ extension Checker {
             let call = Expr.call(.name(asAnyName), [held, unlabeled(.int(n))])
             return try replaced(Expr(kind: .optional(call)), some)
         }
+        // (Which is itself an `Any` in an `Any?`.)
+        if case .existential = t {
+            let cast = Expr(kind: .cast(.paren(value), "as?", written(any))).placed(like: value)
+            return try replaced(cast, some)
+        }
         if sameShape(t, any) {
             // Another tuple with these elements, or a function that may throw.
             var other = value
@@ -731,4 +736,11 @@ extension Checker {
         }
         return try replaced(Expr(kind: .cast(Expr(kind: .null), "as", .name("__R"))), some)
     }
+}
+
+func isParen(_ e: Expr) -> Bool {
+    if case .paren = e.kind {
+        return true
+    }
+    return false
 }

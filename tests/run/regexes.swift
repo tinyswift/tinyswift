@@ -2,6 +2,7 @@
 // Regular expressions: literals, what they match, and everything that takes one.
 func all(_ r: Regex<Substring>, _ s: String) -> [String] { s.matches(of: r).map { String($0.output) } }
 func takes<T>(_ r: Regex<T>, _ s: String) -> Bool { s.wholeMatch(of: r) != nil }
+func ~= (r: Regex<Substring>, s: String) -> Bool { s.wholeMatch(of: r) != nil }
 struct P { static let id = /[A-Z]{2}\d+/ }
 
 func literals() throws {

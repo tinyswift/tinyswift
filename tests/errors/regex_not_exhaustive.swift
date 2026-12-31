@@ -3,3 +3,4 @@ let n = 3
 switch "a" {
 case #/b/#: print(n)
 }
+func ~= (r: Regex<Substring>, s: String) -> Bool { s.wholeMatch(of: r) != nil }

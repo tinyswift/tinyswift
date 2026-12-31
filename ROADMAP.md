@@ -386,8 +386,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   changes the value (`mutating get`).
 * ✅ `T` from a value and an optional is the optional; `Any?` and `[Any]` as
   `Any`; `@retroactive`.
-* ✅ Patterns that `~=` decides: own operators, regular expressions, ranges
-  in variables, and ranges of `Unicode.Scalar`.
+* ✅ Patterns that `~=` decides: own operators, ranges in variables, and ranges of `Unicode.Scalar`.
 * ✅ `Hasher`, `hash(into:)` and `hashValue`: types can write their own, and
   use enums with payloads, optionals, arrays, dictionaries and classes as
   keys. The compiler clones the hash function per type, so keys that do not

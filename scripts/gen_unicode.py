@@ -108,11 +108,12 @@ def props(cp):
         b |= 1
     if u.numeric(c, None) is not None:
         b |= 2
-    # The property, or what changing the case says. (Titlecase letters, as
-    # U+01C5, are neither.)
-    if c.isupper() or c == c.upper() != c.lower():
+    # The property, or a cased letter that changing the case leaves alone: "ª"
+    # is both. (Titlecase letters, as U+01C5, are neither.)
+    cased = c.isupper() or c.islower() or c != c.upper() or c != c.lower()
+    if c.isupper() or cased and c == c.upper():
         b |= 4
-    if c.islower() or c == c.lower() != c.upper():
+    if c.islower() or cased and c == c.lower():
         b |= 8
     if cat[0] == 'P':
         b |= 16

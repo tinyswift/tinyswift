@@ -97,12 +97,6 @@ struct Regex<Output>: RegexComponent {
     func prefixMatch(in text: Substring) throws -> Regex<Output>.Match? {
         return __match(text, 1)
     }
-    static func ~= (regex: Regex<Output>, text: String) -> Bool {
-        return regex.__match(Substring(text), 2) != nil
-    }
-    static func ~= (regex: Regex<Output>, text: Substring) -> Bool {
-        return regex.__match(text, 2) != nil
-    }
 }
 extension Regex where Output == AnyRegexOutput {
     init(_ pattern: String) throws {

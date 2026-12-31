@@ -10209,7 +10209,8 @@ struct Checker {
             }
             if case .existential(let ps) = vt {
                 var between = false
-                if typeParams["__X"] == nil {
+                // (Of what an optional in an `Any` holds: see `asAny`.)
+                if typeParams["__X"] == nil || isParen(value) {
                     if case .existential = t {
                         between = true
                     } else {
