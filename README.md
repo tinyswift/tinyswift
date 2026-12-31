@@ -720,7 +720,7 @@ try FileManager.default.removeItem(atPath: "greeting.txt")
 
 Under WASI, paths are relative to the first preopened directory
 (`wasmtime run --dir . prog.wasm`); WASI 0.2 components cannot use files
-yet. Programs that `tinyswift mcp` runs for an AI agent cannot touch files.
+yet, nor `TimeZone`, which reads the system's. Programs that `tinyswift mcp` runs for an AI agent cannot touch files.
 
 ### Time
 

@@ -1,3 +1,4 @@
+// component-error: files in WASI 0.2 components
 // Foundation's calendar, time zones and formatters of dates.
 import Foundation
 
