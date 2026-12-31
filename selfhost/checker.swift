@@ -5638,11 +5638,7 @@ struct Checker {
             }
             more = try fillWitnesses()
         }
-        // A struct may not contain itself, except through an array.
-        var state: [String: Int] = [:]
-        for s in structOrder where !structs[s]!.isClass && !isNoncopyableStruct(.named(s)) {
-            try visit(s, &state)
-        }
+        try checkContainment()
         var own: [Item] = []
         for item in file.items where !isLibraryType(itemName(item)) {
             own.append(item)
@@ -7313,6 +7309,14 @@ struct Checker {
             return first
         }
         return withDefaults(cands, args, labels)
+    }
+
+    // A struct may not contain itself, except through an array.
+    func checkContainment() throws {
+        var state: [String: Int] = [:]
+        for s in structOrder where !structs[s]!.isClass && !isNoncopyableStruct(.named(s)) {
+            try visit(s, &state)
+        }
     }
 
     func visit(_ s: String, _ state: inout [String: Int]) throws {
