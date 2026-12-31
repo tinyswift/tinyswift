@@ -239,6 +239,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   initializer arguments (`Pair(first: 1, second: "one")`). Instances print
   like Swift (`Stack<Array<Int>>(...)`, `main.Node<Swift.Int>`), and
   `Array<T>`/`Optional<T>`/`Dictionary<K, V>` spellings work.
+* ✅ Generic types inside generic types (`Tree<Int>.Pair<String>`), which use
+  the parameters of both, and generic type aliases as members of types,
+  protocols and extensions (`typealias Pairs<T> = [(Item, T)]`).
 * ✅ Generic methods (`func map<U>(_ f: (Element) -> U) -> Stack<U>`,
   `static func make<T>(...)`) of structs, enums and generic types,
   instantiated per call like generic functions, also when called without
@@ -383,6 +386,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   methods and computed properties), inferred from the body's return
   statements, which must agree on one underlying type; `some P` parameters
   as shorthand for generic parameters (`func draw(_ s: some Shape)`).
+  Also for variables and stored properties, and as what an associated type
+  is (`var body: some View` where `View` asks for a `Body`).
   Callers currently see the underlying type rather than an opaque one.
   In generic functions, generic types and protocol extensions, each instance
   has its own; members of generic types are looked at when they are used,
@@ -397,8 +402,17 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `AnyObject` and `any P & AnyObject` values, `weak` ones, and passing an
   `any P` to a generic parameter (implicit opening). `any Store<Int>` says
   what associated types are, so members that mention them can be used, and
-  an `any Collection<Int>` has the methods of a sequence. Not yet:
-  `type(of:)` on an `any P`, tuples and functions as `Any`.
+  an `any Collection<Int>` has the methods of a sequence. Tuples and
+  functions can be an `Any` and be cast back; a cast that would change an
+  element's type is an error for now. Not yet: `type(of:)` on an `any P`.
+* ✅ `AnySequence`, `AnyIterator`, `sequence(first:next:)`,
+  `sequence(state:next:)`, `repeatElement`, `Identifiable` and
+  `ObjectIdentifier`; `removeAll(where:)`, `replaceSubrange` and
+  `removeSubrange` of a `String`; `Dictionary` as a `Collection`, with
+  indices that hold the pairs (`startIndex` copies them, later ones share).
+* ✅ Types of protocols as values (`any P.Type`, `type(of:)` of an `Any`),
+  with static members, initializers, casts and `==`
+  (`src/sema/metatypes.rs`); `ObjectIdentifier` of a type.
 * ✅ Chains that start with a member of the type they give
   (`let c: Color = .red.darker()`), local `lazy var`, closures called on the
   spot that take their result type from the context, `dynamic`,
@@ -723,7 +737,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 
 * ✅ Error handling: `throws`, typed throws (`throws(E)`), `throw`,
   `try`/`try?`/`try!`, and `do`/`catch` with patterns, `as`, `is`, `where`
-  and non-exhaustive catches that rethrow. Errors are `any Error`
+  and non-exhaustive catches that rethrow. `do throws(E)`, or calls that all
+  throw an `E`, give `error` that type. Errors are `any Error`
   existentials passed back through an error slot checked after each call,
   in every backend; the type checker enforces `try` marking, handling and
   typed-throws conversions, and throwing initializers of structs and

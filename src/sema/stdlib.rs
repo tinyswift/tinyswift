@@ -1211,6 +1211,9 @@ struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
     var first: Element? {
         return __storage.keys.first
     }
+    func randomElement() -> Element? {
+        return Array(self).randomElement()
+    }
     func contains(_ member: Element) -> Bool {
         return __storage[member] != nil
     }

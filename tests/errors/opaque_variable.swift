@@ -1,11 +1,11 @@
-// expect-error: 11:8: 'some' types are only supported for function parameters and results
+// expect-error: 11:17: return type 'B' does not conform to protocol 'P'
 protocol P {
     func f() -> Int
 }
 struct A: P {
     func f() -> Int { 1 }
 }
-struct B: P {
+struct B {
     func f() -> Int { 2 }
 }
-let x: some P = A()
+let x: some P = B()

@@ -109,3 +109,104 @@ struct MemoryLayout<T> {
 func __tsLayoutSize() -> Int { 0 }
 func __tsLayoutStride() -> Int { 1 }
 func __tsLayoutAlignment() -> Int { 1 }
+// Which object a reference is to.
+struct ObjectIdentifier: Hashable, Comparable, CustomDebugStringConvertible {
+    let __bits: Int
+    init<T: AnyObject>(_ x: T) {
+        __bits = __tsObjectBits(x)
+    }
+    init(_ x: Any.Type) {
+        __bits = x.__id
+    }
+    static func < (a: ObjectIdentifier, b: ObjectIdentifier) -> Bool { a.__bits < b.__bits }
+    var debugDescription: String { "ObjectIdentifier(0x\(String(__bits, radix: 16)))" }
+}
+// What has an identity of its own: an object, if it does not say another.
+protocol Identifiable<ID> {
+    associatedtype ID: Hashable
+    var id: ID { get }
+}
+extension Identifiable where Self: AnyObject {
+    var id: ObjectIdentifier { ObjectIdentifier(self) }
+}
+// An iterator, or a sequence, of any type.
+struct AnyIterator<Element>: IteratorProtocol, Sequence {
+    let __next: () -> Element?
+    init(_ body: @escaping () -> Element?) {
+        __next = body
+    }
+    init<I: IteratorProtocol>(_ base: I) where I.Element == Element {
+        var base = base
+        __next = { base.next() }
+    }
+    func next() -> Element? { __next() }
+    func makeIterator() -> AnyIterator<Element> { self }
+}
+struct AnySequence<Element>: Sequence {
+    let __make: () -> AnyIterator<Element>
+    init<S: Sequence>(_ base: S) where S.Element == Element {
+        __make = { AnyIterator(base.makeIterator()) }
+    }
+    init<I: IteratorProtocol>(_ makeUnderlyingIterator: @escaping () -> I) where I.Element == Element {
+        __make = { AnyIterator(makeUnderlyingIterator()) }
+    }
+    func makeIterator() -> AnyIterator<Element> { __make() }
+}
+struct IteratorSequence<Base: IteratorProtocol>: IteratorProtocol, Sequence {
+    typealias Element = Base.Element
+    var __base: Base
+    init(_ base: Base) {
+        __base = base
+    }
+    mutating func next() -> Base.Element? { __base.next() }
+    func makeIterator() -> IteratorSequence<Base> { self }
+}
+// `sequence(first: 1) { $0 * 2 }`
+struct UnfoldSequence<Element, State>: Sequence, IteratorProtocol {
+    var __state: State
+    let __step: (inout State) -> Element?
+    var __done = false
+    init(__state: State, __step: @escaping (inout State) -> Element?) {
+        self.__state = __state
+        self.__step = __step
+    }
+    mutating func next() -> Element? {
+        if __done {
+            return nil
+        }
+        if let x = __step(&__state) {
+            return x
+        }
+        __done = true
+        return nil
+    }
+    func makeIterator() -> UnfoldSequence<Element, State> { self }
+}
+typealias UnfoldFirstSequence<T> = UnfoldSequence<T, (T?, Bool)>
+func sequence<T>(first: T, next: @escaping (T) -> T?) -> UnfoldSequence<T, (T?, Bool)> {
+    let step: (inout (T?, Bool)) -> T? = { state in
+        if state.1 {
+            state.1 = false
+            return state.0
+        }
+        guard let last = state.0 else {
+            return nil
+        }
+        state.0 = next(last)
+        return state.0
+    }
+    let start: (T?, Bool) = (first, true)
+    return UnfoldSequence(__state: start, __step: step)
+}
+func sequence<T, State>(state: State, next: @escaping (inout State) -> T?) -> UnfoldSequence<T, State> {
+    return UnfoldSequence(__state: state, __step: next)
+}
+func numericCast<T: BinaryInteger, U: BinaryInteger>(_ x: T) -> U {
+    return U(x)
+}
+func withExtendedLifetime<T, R>(_ x: T, _ body: () throws -> R) rethrows -> R {
+    return try body()
+}
+func withExtendedLifetime<T, R>(_ x: T, _ body: (T) throws -> R) rethrows -> R {
+    return try body(x)
+}

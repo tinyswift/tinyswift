@@ -7,8 +7,22 @@ use super::*;
 use crate::lexer::{Tok, Token};
 
 const ANY_HASHABLE: &str = "AnyHashable";
-const NAMES: [&str; 3] = [ANY_HASHABLE, "TextOutputStream", "MemoryLayout"];
-const COLLECTION_TYPES: [&str; 2] = ["KeyValuePairs", "ContiguousArray"];
+const NAMES: [&str; 13] = [
+    ANY_HASHABLE,
+    "TextOutputStream",
+    "MemoryLayout",
+    "Identifiable",
+    "ObjectIdentifier",
+    "AnyIterator",
+    "AnySequence",
+    "IteratorSequence",
+    "UnfoldSequence",
+    "UnfoldFirstSequence",
+    "sequence",
+    "numericCast",
+    "withExtendedLifetime",
+];
+const COLLECTION_TYPES: [&str; 4] = ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement"];
 
 /// What gives or names a buffer pointer (`buffers.swift`).
 const BUFFER_NAMES: [&str; 10] = [

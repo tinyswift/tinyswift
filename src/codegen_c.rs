@@ -626,7 +626,11 @@ pub fn generate(checked: &Checked, module: &str) -> String {
 /// The witness table of concrete type `t` for the existential `tid`.
 fn witness_table_name(tid: TyId, t: Type) -> String {
     // Several built-in types are the same in C.
-    let name = if t.is_numeric() || t == Type::Character { format!("swift_{t}") } else { c_type(t) };
+    let name = match t {
+        Type::Func(id) => format!("fn_{}", id.0),
+        _ if t.is_numeric() || t == Type::Character => format!("swift_{t}"),
+        _ => c_type(t),
+    };
     format!("ts_wt_{}_{name}", tid.0)
 }
 
@@ -1925,7 +1929,7 @@ impl<'a> Gen<'a> {
                 self.line(&format!("ts_error = {x};"));
                 self.raise();
             }
-            StmtKind::DoCatch { body, catches, error_var } => self.do_catch(body, catches, error_var),
+            StmtKind::DoCatch { body, catches, error_var, .. } => self.do_catch(body, catches, error_var),
             StmtKind::Labeled { label, body } => {
                 let n = self.fresh();
                 let (brk, cont) = (format!("{n}_break"), format!("{n}_continue"));
@@ -4390,6 +4394,7 @@ impl<'a> Gen<'a> {
                 "0".into()
             }
             // Memory-mapped hardware registers (`import _Volatile`).
+            "__tsObjectBits" => format!("((int64_t)(intptr_t)({}))", vals[0]),
             "__tsVolatileLoad" => {
                 format!("(*(volatile {} *)(uintptr_t)({}))", c_type(e.ty), vals[0])
             }

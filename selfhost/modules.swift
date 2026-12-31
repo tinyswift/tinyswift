@@ -1442,6 +1442,7 @@ final class Resolver {
             let body = try block(b)
             var out: [CatchClause] = []
             for c in catches {
+                let thrown = try maybeType(c.thrown)
                 scopes.append([:])
                 defer { scopes.removeLast() }
                 declare("error")
@@ -1451,7 +1452,8 @@ final class Resolver {
                     matched = try pattern(p)
                 }
                 let test = try maybeExpr(c.guardExpr)
-                out.append(CatchClause(type: type, pattern: matched, guardExpr: test, body: try stmts(c.body), at: c.at))
+                out.append(CatchClause(type: type, pattern: matched, guardExpr: test, body: try stmts(c.body), at: c.at,
+                    thrown: thrown))
             }
             return .doCatch(body, out)
         case .localFunc(let f):

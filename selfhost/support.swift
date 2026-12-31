@@ -180,6 +180,11 @@ func __strToCharacter(_ s: String) -> Character {
     return __irCast(s)
 }
 
+// Where an object is.
+func __tsObjectBits<T>(_ x: T) -> Int {
+    return __irCast(x)
+}
+
 // The library's `UnsafeMutableRawPointer(bitPattern:)` checks for 0.
 func __tsRawFromBits(_ x: Int) -> UnsafeMutableRawPointer {
     return __irCast(x)

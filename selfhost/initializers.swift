@@ -544,7 +544,8 @@ struct InitWalk {
             for c in catches {
                 changed.append(
                     CatchClause(
-                        type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: put(c.body, flags), at: c.at))
+                        type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: put(c.body, flags), at: c.at,
+                        thrown: c.thrown))
             }
             kind = .doCatch(put(body, flags), changed)
         case .labeled(let l, let body):

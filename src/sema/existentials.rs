@@ -162,6 +162,14 @@ impl Checker {
             TypeRefKind::Optional(inner, _) => (&**inner, t.optional_inner().unwrap_or(t)),
             _ => (tr, t),
         };
+        // The `T.Type` of what an `any P.Type` holds.
+        if let Some(n) = metatypes::metatype_param(tr)
+            && names.contains(n)
+            && !bound.contains_key(n)
+            && let Some(any) = self.held_by_metatype(t)
+        {
+            bound.insert(n.clone(), any);
+        }
         let TypeRefKind::Existential(_, same) = &tr.kind else { return Ok(()) };
         for r in same {
             let AssocReq::Same(a, _, want) = r else { continue };
@@ -299,6 +307,12 @@ impl Checker {
     /// Whether a value of type `have` can be wrapped as `want` (`any P`).
     pub(super) fn erasable(&mut self, have: Type, want: Type) -> bool {
         let Some(mut ps) = want.existential_protos() else { return false };
+        // `any P<Int>.Type`
+        if let (Some(t), Some(of)) = (self.metatype_of(have), self.any_of_metatype(want))
+            && !self.bounds(of).is_empty()
+        {
+            return self.erasable(t, of);
+        }
         if !self.constrained.is_empty() && have != want {
             let bound: Vec<String> = ps.iter().filter(|p| self.constrained.contains_key(*p)).cloned().collect();
             for p in ps.iter_mut() {
@@ -319,12 +333,16 @@ impl Checker {
             }
             _ if ps.is_empty() => match have {
                 Type::Struct(id) | Type::Enum(id) | Type::Class(id) => !self.struct_info(id).noncopyable,
-                Type::String | Type::Character | Type::Bool => true,
+                Type::String | Type::Character | Type::Bool | Type::Tuple(_) | Type::Func(_) => true,
                 _ => {
                     let parts = [have.optional_inner(), have.array_elem()];
                     have.is_numeric()
                         || have.dict_types().is_some()
-                        || parts.into_iter().flatten().any(|t| self.member_owner(t).is_some() || t.is_collection())
+                        || parts.into_iter().flatten().any(|t| {
+                            self.member_owner(t).is_some()
+                                || t.is_collection()
+                                || matches!(t, Type::Tuple(_) | Type::Func(_))
+                        })
                 }
             },
             Type::Struct(_) | Type::Enum(_) | Type::Class(_) => ps.iter().all(|p| self.conforms_to(have, p)),
@@ -414,7 +432,7 @@ impl Checker {
                 .filter(|o| {
                     let collections = o.is_collection() && t.is_collection();
                     let alike = collections && o.array_elem().is_some() == t.array_elem().is_some();
-                    *o != *t && (alike || o.optional_inner().is_some())
+                    *o != *t && (alike || same_shape(*o, *t) || o.optional_inner().is_some())
                 })
                 .map(|o| o.to_string())
                 .collect();
@@ -520,4 +538,20 @@ impl Checker {
         }
         d.with_note("only protocol requirements can be used on an 'any' value")
     }
+}
+
+/// Whether Swift may cast a tuple or function of type `from` to the type
+/// `to`, which is another.
+pub(super) fn same_shape(from: Type, to: Type) -> bool {
+    if let (Some((ps, r)), Some((qs, q))) = (from.func_parts(), to.func_parts()) {
+        return ps == qs && r == q;
+    }
+    let (Some(a), Some(b)) = (from.tuple_elems(), to.tuple_elems()) else { return false };
+    let open = |t: Type| matches!(t, Type::Existential(_) | Type::Optional(_));
+    let casts = |x: Type, y: Type| {
+        let alike = x.is_collection() && y.is_collection() || matches!((x, y), (Type::Class(_), Type::Class(_)));
+        x == y || alike || open(x) || open(y)
+    };
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|((l, x), (m, y))| (l == m || l.is_none() || m.is_none()) && casts(*x, *y))
 }

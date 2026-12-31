@@ -63,3 +63,22 @@ struct ContiguousArray<Element>: RandomAccessCollection, MutableCollection, Rang
 }
 extension ContiguousArray: Equatable where Element: Equatable {}
 extension ContiguousArray: Hashable where Element: Hashable {}
+struct Repeated<Element>: RandomAccessCollection {
+    typealias Index = Int
+    let count: Int
+    let repeatedValue: Element
+    init(__value: Element, __count: Int) {
+        precondition(__count >= 0, "Repetition count should be non-negative")
+        repeatedValue = __value
+        count = __count
+    }
+    var startIndex: Int { 0 }
+    var endIndex: Int { count }
+    subscript(position: Int) -> Element {
+        precondition(position >= 0 && position < count, "Index out of range")
+        return repeatedValue
+    }
+}
+func repeatElement<T>(_ element: T, count n: Int) -> Repeated<T> {
+    return Repeated(__value: element, __count: n)
+}

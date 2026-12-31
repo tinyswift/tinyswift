@@ -416,7 +416,8 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
     // The names that the program declares.
     let declares = |t: &Tok| match t {
         Tok::Struct | Tok::Enum | Tok::Func | Tok::Let | Tok::Var => true,
-        Tok::Ident(n) => ["class", "actor", "protocol", "typealias", "associatedtype"].contains(&n.as_str()),
+        // (Not `associatedtype Error: Swift.Error`.)
+        Tok::Ident(n) => ["class", "actor", "protocol", "typealias"].contains(&n.as_str()),
         _ => false,
     };
     let declared: HashSet<&str> = tokens.windows(2).filter(|w| declares(&w[0].tok)).map(|w| word_of(&w[1])).collect();
@@ -846,50 +847,128 @@ fn primary_types(tokens: &[Token]) -> HashMap<String, Vec<String>> {
 /// A `typealias`. Some stand for their text wherever they are used: generic
 /// ones (`typealias Pair<T> = (T, T)`) and those for several protocols
 /// (`typealias Both = P & Q`).
+#[derive(Clone)]
 struct TypeMacro {
     several: bool,
     params: Vec<String>,
     /// What follows the `=`.
     body: Vec<Token>,
+    /// It stands for a generic type in a generic type: `Outer.Inner<A, B>`,
+    /// with the parameters of both, for `Inner<B>` inside `Outer<A>`.
+    nested: bool,
+    /// The type that it is a member of, with the names of that type's
+    /// parameters and of the types in it.
+    owner: Option<(String, Vec<String>, Vec<String>)>,
+}
+
+/// The types around a token, while `type_macros` looks for aliases.
+#[derive(Default)]
+struct TypeScopes {
+    /// The type that each open brace is of, or nothing.
+    open: Vec<String>,
+    /// The type whose brace comes next.
+    next: String,
+    params: HashMap<String, Vec<String>>,
+    members: HashMap<String, Vec<String>>,
+    /// Generic types in generic types.
+    nested: Vec<(String, String, Vec<String>)>,
+    /// The protocols and superclasses of types.
+    parents: Vec<(String, Vec<String>)>,
+}
+
+impl TypeScopes {
+    fn see(&mut self, tokens: &[Token], i: usize) {
+        let word = match &tokens[i].tok {
+            Tok::LBrace => return self.open.push(std::mem::take(&mut self.next)),
+            Tok::RBrace => return drop(self.open.pop()),
+            Tok::Struct => "struct",
+            Tok::Enum => "enum",
+            Tok::Ident(w) => w.as_str(),
+            _ => return,
+        };
+        let types = ["struct", "enum", "class", "actor", "protocol", "extension"];
+        let Some(Tok::Ident(name)) = tokens.get(i + 1).map(|t| &t.tok) else { return };
+        let around = self.open.last().cloned().unwrap_or_default();
+        let member = types.contains(&word) || matches!(word, "typealias" | "associatedtype");
+        if member && !around.is_empty() && word != "extension" {
+            self.members.entry(around.clone()).or_default().push(name.clone());
+        }
+        if !types.contains(&word) {
+            return;
+        }
+        let mut full = if around.is_empty() { name.clone() } else { format!("{around}.{name}") };
+        let mut at = i + 2;
+        if word == "extension" {
+            full = name.clone();
+            while let [Token { tok: Tok::Dot, .. }, Token { tok: Tok::Ident(n), .. }, ..] = &tokens[at..] {
+                full = format!("{full}.{n}");
+                at += 2;
+            }
+        } else {
+            let own = generic_names(tokens, &mut at);
+            let mut all = self.params.get(&around).cloned().unwrap_or_default();
+            if !own.is_empty() && !all.is_empty() {
+                self.nested.push((full.clone(), around, own.clone()));
+            }
+            all.extend(own);
+            self.params.insert(full.clone(), all);
+        }
+        if tokens.get(at).is_some_and(|t| t.tok == Tok::Colon) {
+            let list = tokens[at..].iter().map(|t| &t.tok).take_while(|t| !matches!(t, Tok::LBrace | Tok::Where));
+            let names = list.filter_map(|t| match t {
+                Tok::Ident(n) => Some(n.clone()),
+                _ => None,
+            });
+            self.parents.push((full.clone(), names.collect()));
+        }
+        self.next = full;
+    }
+}
+
+/// The names in the list `<T: P, U>` that starts at `at`, if one does.
+fn generic_names(tokens: &[Token], at: &mut usize) -> Vec<String> {
+    let is = |i: usize, tok: &Tok| tokens.get(i).is_some_and(|t| t.tok == *tok);
+    let mut names = Vec::new();
+    let mut depth = 0;
+    while let Some(t) = tokens.get(*at).filter(|t| depth > 0 || t.tok == Tok::Lt) {
+        match &t.tok {
+            Tok::Lt => depth += 1,
+            Tok::Gt => depth -= 1,
+            Tok::Ident(p) if depth == 1 && (is(*at - 1, &Tok::Lt) || is(*at - 1, &Tok::Comma)) => names.push(p.clone()),
+            _ => {}
+        }
+        *at += 1;
+        if depth == 0 {
+            break;
+        }
+    }
+    names
 }
 
 /// Names, and where they are.
 type Names = Vec<(String, Span)>;
 
-/// The aliases that are declared at the top level.
+/// The aliases that are declared at the top level, and the generic ones in
+/// types, which `Outer.Name` names.
 fn type_macros(tokens: &[Token], primaries: &HashMap<String, Vec<String>>) -> HashMap<String, TypeMacro> {
     let is = |i: usize, tok: &Tok| tokens.get(i).is_some_and(|t| t.tok == *tok);
     let mut out = HashMap::new();
-    let mut braces = 0usize;
+    let mut scopes = TypeScopes::default();
     for i in 0..tokens.len() {
-        match &tokens[i].tok {
-            Tok::LBrace => braces += 1,
-            Tok::RBrace => braces = braces.saturating_sub(1),
-            _ => {}
-        }
+        scopes.see(tokens, i);
         let (Tok::Ident(w), Some(Tok::Ident(name))) = (&tokens[i].tok, tokens.get(i + 1).map(|t| &t.tok)) else {
             continue;
         };
-        if w != "typealias" || braces > 0 && !name.contains(crate::modules::MARK) {
+        if w != "typealias" {
             continue;
         }
-        let mut params = Vec::new();
         let mut at = i + 2;
-        if is(at, &Tok::Lt) {
-            let mut depth = 0;
-            while let Some(t) = tokens.get(at) {
-                match &t.tok {
-                    Tok::Lt => depth += 1,
-                    Tok::Gt => depth -= 1,
-                    Tok::Ident(p) if depth == 1 && (is(at - 1, &Tok::Lt) || is(at - 1, &Tok::Comma)) => {
-                        params.push(p.clone());
-                    }
-                    _ => {}
-                }
-                at += 1;
-                if depth == 0 {
-                    break;
-                }
+        let params = generic_names(tokens, &mut at);
+        let mut owner = None;
+        if !scopes.open.is_empty() && !name.contains(crate::modules::MARK) {
+            match scopes.open.last() {
+                Some(o) if !o.is_empty() && !params.is_empty() => owner = Some((o.clone(), Vec::new(), Vec::new())),
+                _ => continue,
             }
         }
         if !is(at, &Tok::Assign) {
@@ -920,7 +999,37 @@ fn type_macros(tokens: &[Token], primaries: &HashMap<String, Vec<String>>) -> Ha
         let mut end = tokens.last().unwrap().clone();
         end.tok = Tok::Eof;
         body.push(end);
-        out.insert(name.clone(), TypeMacro { several, params, body });
+        let name = owner.as_ref().map_or(name.clone(), |(o, ..)| format!("{o}.{name}"));
+        out.insert(name, TypeMacro { several: several && owner.is_none(), params, body, nested: false, owner });
+    }
+    for (name, owner, params) in std::mem::take(&mut scopes.nested) {
+        let owner = Some((owner, Vec::new(), Vec::new()));
+        out.insert(name, TypeMacro { several: false, params, body: Vec::new(), nested: true, owner });
+    }
+    for (o, params, members) in out.values_mut().filter_map(|m| m.owner.as_mut()) {
+        *params = scopes.params.remove(o).unwrap_or_default();
+        *members = scopes.members.get(o).cloned().unwrap_or_default();
+        scopes.params.insert(o.clone(), params.clone());
+    }
+    // Types have those of what they inherit from.
+    while out.values().any(|m| m.owner.is_some()) {
+        let mut more = Vec::new();
+        for (child, parents) in &scopes.parents {
+            for (name, m) in out.iter().filter(|(_, m)| m.owner.is_some()) {
+                let Some((o, alias)) = name.rsplit_once('.').filter(|(o, _)| parents.iter().any(|p| p == o)) else {
+                    continue;
+                };
+                let name = format!("{child}.{alias}");
+                if o != child && !out.contains_key(&name) {
+                    let owner = m.owner.as_ref().map(|(.., members)| (child.clone(), Vec::new(), members.clone()));
+                    more.push((name, TypeMacro { owner, ..m.clone() }));
+                }
+            }
+        }
+        if more.is_empty() {
+            break;
+        }
+        out.extend(more);
     }
     out
 }
@@ -1149,6 +1258,19 @@ impl Parser {
         ty.map(|t| alone.then_some(t))
     }
 
+    /// `let shape: some Shape = value` has the type of its value, which
+    /// `value as some Shape` checks.
+    fn opaque_value(ty: Option<TypeRef>, value: Option<Expr>) -> (Option<TypeRef>, Option<Expr>) {
+        match (ty, value) {
+            (Some(ty @ TypeRef { kind: TypeRefKind::Opaque(..), .. }), Some(value)) => {
+                let span = value.span;
+                let (value, kind) = (Box::new(value), CastKind::As);
+                (None, Some(Expr::new(ExprKind::Cast { value, kind, ty, target: Type::Unknown }, span)))
+            }
+            other => other,
+        }
+    }
+
     /// At `var name: T {`, a computed variable: goes to its `{`.
     fn computed_global(&mut self) -> Result<Option<(String, Span, TypeRef)>> {
         let (Tok::Var, Tok::Ident(name), Tok::Colon) = (self.peek(), self.peek_at(1), self.peek_at(2)) else {
@@ -1177,16 +1299,41 @@ impl Parser {
     /// The member types after `t`, as in `Stack<Int>.Node`. (In an
     /// expression, what follows can also be an enum case.)
     fn member_types(&mut self, mut t: TypeRef) -> Result<TypeRef> {
-        while !self.in_expr
+        while (!self.in_expr || self.at_generic_member(&t))
             && *self.peek() == Tok::Dot
             && !self.tok().space_before
             && matches!(self.peek_at(1), Tok::Ident(n) if n.starts_with(|c: char| c.is_uppercase()) && n != "Type")
         {
             self.bump();
             let (m, span) = self.ident("member type name")?;
+            // `Outer<Int>.Name<String>`
+            if let Some((outer, _)) = crate::sema::generic_name(&t)
+                && *self.peek() == Tok::Lt
+                && !self.tok().space_before
+            {
+                let name = format!("{outer}.{m}");
+                self.bump();
+                let mut args = vec![self.type_ref()?];
+                while self.eat(&Tok::Comma) {
+                    args.push(self.type_ref()?);
+                }
+                let span = t.span.to(self.close_angle()?);
+                let Some(made) = self.expanded_member(Some(&t), &name, &args, span)? else {
+                    return Err(Diagnostic::error(span, "generic types nested in generic types are not supported yet"));
+                };
+                t = made;
+                continue;
+            }
             t = TypeRef { span: t.span.to(span), kind: TypeRefKind::Member(Box::new(t), m) };
         }
         Ok(t)
+    }
+
+    /// Whether `.Name<` follows the type `t`, of which that is a generic
+    /// member.
+    fn at_generic_member(&self, t: &TypeRef) -> bool {
+        let (Tok::Ident(n), Tok::Lt) = (self.peek_at(1), self.peek_at(2)) else { return false };
+        crate::sema::generic_name(t).is_some_and(|(o, _)| self.type_macros.contains_key(&format!("{o}.{n}")))
     }
 
     /// Whether a `final class` starts here.
@@ -1842,6 +1989,13 @@ impl Parser {
                 TypeRef { kind: TypeRefKind::Array(Box::new(elem)), span: start.to(end) }
             }
         } else if matches!(self.peek(), Tok::Ident(n) if n == "any")
+            && *self.peek_at(1) == Tok::LParen
+            && !self.toks[self.pos + 1].newline_before
+        {
+            // `any (P & Q).Type`
+            self.bump();
+            return self.type_ref();
+        } else if matches!(self.peek(), Tok::Ident(n) if n == "any")
             && matches!(self.peek_at(1), Tok::Ident(_))
             && !self.toks[self.pos + 1].newline_before
         {
@@ -1901,9 +2055,7 @@ impl Parser {
                     args.push(self.type_ref()?);
                 }
                 let end = self.close_angle()?;
-                let macros = self.type_macros.clone();
-                if let Some(m) = macros.get(&name).filter(|m| !m.params.is_empty()) {
-                    let t = self.expanded(&name, m, args, span.to(end))?;
+                if let Some(t) = self.expanded_member(None, &name, &args, span.to(end))? {
                     return self.postfix_type(t);
                 }
                 self.member_types(TypeRef { kind: TypeRefKind::Generic(name, args), span: span.to(end) })?
@@ -1928,6 +2080,9 @@ impl Parser {
                         args.push(self.type_ref()?);
                     }
                     let end = self.close_angle()?;
+                    if let Some(t) = self.expanded_member(None, &name, &args, span.to(end))? {
+                        return self.postfix_type(t);
+                    }
                     let t = TypeRef { kind: TypeRefKind::Generic(name, args), span: span.to(end) };
                     let t = self.member_types(t)?;
                     return self.postfix_type(t);
@@ -1957,6 +2112,69 @@ impl Parser {
         };
         t = self.postfix_type(t)?;
         Ok(t)
+    }
+
+    /// `name<args>`, if that is a generic type alias, perhaps of a type around
+    /// this place or of `base`, a type with arguments.
+    fn expanded_member(
+        &mut self,
+        base: Option<&TypeRef>,
+        name: &str,
+        args: &[TypeRef],
+        span: Span,
+    ) -> Result<Option<TypeRef>> {
+        let macros = self.type_macros.clone();
+        let find = |n: &str| macros.get(n).filter(|m| !m.params.is_empty());
+        let mut found = find(name).map(|m| (name.to_string(), m));
+        let mut around = self.alias_owner.as_ref().map(|o| o.0.as_str());
+        let own = name.strip_prefix("Self.").unwrap_or(name);
+        while let Some(o) = around.filter(|_| found.is_none()) {
+            let full = format!("{o}.{own}");
+            found = find(&full).map(|m| (full, m));
+            around = o.rsplit_once('.').map(|(o, _)| o);
+        }
+        let Some((full, m)) = found else { return Ok(None) };
+        if m.nested {
+            let (_, params, _) = m.owner.as_ref().unwrap();
+            // (Written in full already.)
+            if name == full && base.is_none() && args.len() == params.len() + m.params.len() {
+                return Ok(None);
+            }
+            if args.len() != m.params.len() {
+                self.expanded(own, m, args.to_vec(), span)?;
+            }
+            let given = base.and_then(crate::sema::generic_name).map(|(_, args)| args.to_vec());
+            let outer = |n: &String| TypeRef { kind: TypeRefKind::Name(n.clone()), span };
+            let mut all = given.unwrap_or_else(|| params.iter().map(outer).collect());
+            all.extend_from_slice(args);
+            return Ok(Some(TypeRef { kind: TypeRefKind::Generic(full, all), span }));
+        }
+        let mut t = self.expanded(&full, m, args.to_vec(), span)?;
+        if let Some((owner, params, members)) = &m.owner
+            && own.contains('.')
+        {
+            // What the names in that type mean here.
+            let mut map: Vec<(String, TypeRef)> = Vec::new();
+            for n in members {
+                let kind = match base {
+                    Some(b) => TypeRefKind::Member(Box::new(b.clone()), n.clone()),
+                    None => TypeRefKind::Name(format!("{owner}.{n}")),
+                };
+                map.push((n.clone(), TypeRef { kind, span }));
+            }
+            if let Some((_, given)) = base.and_then(crate::sema::generic_name) {
+                map.extend(params.iter().cloned().zip(given.iter().cloned()));
+            }
+            // (Not in the arguments.)
+            let hidden: Vec<TypeRef> =
+                (0..args.len()).map(|i| TypeRef { kind: TypeRefKind::Name(format!("$argument{i}")), span }).collect();
+            t = self.expanded(&full, m, hidden.clone(), span)?;
+            t = crate::sema::replaced(&t, &map);
+            let back = |(i, a): (usize, &TypeRef)| (format!("$argument{i}"), a.clone());
+            t = crate::sema::replaced(&t, &args.iter().enumerate().map(back).collect::<Vec<_>>());
+            t.span = span;
+        }
+        Ok(Some(t))
     }
 
     /// What the type alias `name` stands for, with these arguments.
@@ -2108,7 +2326,9 @@ impl Parser {
                 Tok::Let | Tok::Var => {
                     let mutable = self.bump().tok == Tok::Var;
                     // `if let (a, b) = x` is `if case let (a, b)? = x`.
-                    if *self.peek() == Tok::LParen {
+                    // (`if let _ = x` only asks whether there is a value.)
+                    let wildcard = *self.peek() == Tok::Underscore && *self.peek_at(1) == Tok::Assign;
+                    if *self.peek() == Tok::LParen || wildcard {
                         let sub = self.pattern(Some(mutable))?;
                         let span = sub.span;
                         self.expect(&Tok::Assign, "after tuple pattern")?;
@@ -2390,8 +2610,13 @@ impl Parser {
             if matches!(self.peek(), Tok::Ident(n) if n == "typealias") {
                 let start = self.bump().span;
                 let (name, name_span) = self.ident("type alias name")?;
+                let mut generics = self.generic_params()?;
                 self.expect(&Tok::Assign, "in type alias")?;
                 let ty = self.type_ref()?;
+                self.where_clause(&mut generics, false)?;
+                if !generics.is_empty() {
+                    continue;
+                }
                 let span = start.to(self.prev_span());
                 if let Some((owner, _)) = &self.alias_owner {
                     let name = format!("{owner}.{name}");
@@ -2627,6 +2852,8 @@ impl Parser {
                                 "'static var' declaration requires an initializer expression",
                             ));
                         };
+                        let (ty, init) = Self::opaque_value(ty, Some(init));
+                        let init = init.unwrap();
                         body.statics.push(StaticDecl {
                             mutable,
                             name: fname,
@@ -2639,6 +2866,7 @@ impl Parser {
                     } else if is_enum {
                         return Err(Diagnostic::error(start, "enums must not contain stored properties"));
                     } else {
+                        let (ty, default) = Self::opaque_value(ty, default);
                         body.fields.push(FieldDecl {
                             mutable,
                             ownership,
@@ -3987,14 +4215,18 @@ impl Parser {
             if matches!(self.peek(), Tok::Ident(n) if n == "typealias") {
                 let start = self.bump().span;
                 let (alias, name_span) = self.ident("type alias name")?;
+                let mut generics = self.generic_params()?;
                 if *self.peek() != Tok::Assign {
                     let message = "type alias is missing an assigned type; use 'associatedtype' to define an associated type requirement";
                     return Err(Diagnostic::error(name_span, message));
                 }
                 self.bump();
                 let ty = self.type_ref()?;
+                self.where_clause(&mut generics, false)?;
                 let span = start.to(self.prev_span());
-                self.nested_aliases.push(Item::TypeAlias { name: format!("{name}.{alias}"), name_span, ty, span });
+                if generics.is_empty() {
+                    self.nested_aliases.push(Item::TypeAlias { name: format!("{name}.{alias}"), name_span, ty, span });
+                }
                 self.end_of_stmt()?;
                 continue;
             }
@@ -4764,22 +4996,18 @@ impl Parser {
             } else {
                 let p = self.pattern(None)?;
                 if let PatternKind::Cast(sub, t, _) = p.kind {
-                    let guard = if self.eat(&Tok::Where) { Some(self.expr()?) } else { None };
+                    let guard = if self.eat(&Tok::Where) { Some(self.trailing(false, Self::expr)?) } else { None };
                     let body = self.block()?;
                     let span = start.to(self.prev_span());
                     return Ok(CatchClause { ty: Some(t), pattern: Some(*sub), guard, body, span, cast: None });
                 }
-                let PatternKind::EnumCase { type_name: Some(t), .. } = &p.kind else {
-                    return Err(Diagnostic::error(
-                        p.span,
-                        "this 'catch' pattern is not supported yet; use 'catch Type.case' or 'catch let e as Type'",
-                    ));
-                };
-                ty = Some(TypeRef { kind: TypeRefKind::Name(t.clone()), span: p.span });
+                if let PatternKind::EnumCase { type_name: Some(t), .. } = &p.kind {
+                    ty = Some(TypeRef { kind: TypeRefKind::Name(t.clone()), span: p.span });
+                }
                 pattern = Some(p);
             }
         }
-        let guard = if self.eat(&Tok::Where) { Some(self.expr()?) } else { None };
+        let guard = if self.eat(&Tok::Where) { Some(self.trailing(false, Self::expr)?) } else { None };
         let body = self.block()?;
         Ok(CatchClause { ty, pattern, guard, body, span: start.to(self.prev_span()), cast: None })
     }
@@ -5064,6 +5292,7 @@ impl Parser {
                         return Ok(s);
                     }
                     let init = if assigned { Some(self.expr()?) } else { None };
+                    let (ty, init) = Self::opaque_value(ty, init);
                     if ty.is_none() && init.is_none() {
                         return Err(Diagnostic::error(name_span, "type annotation missing in pattern"));
                     }
@@ -5353,17 +5582,29 @@ impl Parser {
                 (self.loop_depth, self.switch_depth, self.labels, self.in_defer) = saved;
                 return Ok(Stmt { kind: StmtKind::Defer(b?), span: start.to(self.prev_span()) });
             }
-            Tok::Ident(ref n) if n == "do" && *self.peek_at(1) == Tok::LBrace => {
+            Tok::Ident(ref n)
+                if n == "do"
+                    && (*self.peek_at(1) == Tok::LBrace
+                        || matches!(self.peek_at(1), Tok::Ident(n) if n == "throws")) =>
+            {
                 self.bump();
+                let at = self.span();
+                let throws = self.throws_clause()?.map(|t| t.unwrap_or_else(|| named_type("Error", at)));
                 let b = self.block()?;
                 let mut catches = Vec::new();
                 while matches!(self.peek(), Tok::Ident(n) if n == "catch") {
                     catches.push(self.catch_clause()?);
                 }
                 if catches.is_empty() {
+                    if throws.is_some() {
+                        return Err(Diagnostic::error(
+                            at,
+                            "a 'do' statement with a 'throws' clause must have at least one 'catch'",
+                        ));
+                    }
                     return Ok(Stmt { kind: StmtKind::Block(b), span: start.to(self.prev_span()) });
                 }
-                let kind = StmtKind::DoCatch { body: b, catches, error_var: String::new() };
+                let kind = StmtKind::DoCatch { throws, body: b, catches, error_var: String::new() };
                 return Ok(Stmt { kind, span: start.to(self.prev_span()) });
             }
             Tok::Ident(ref n) if n == "throw" => {
@@ -6026,6 +6267,7 @@ impl Parser {
                                 | ExprKind::Member(..)
                                 | ExprKind::Name(_)
                                 | ExprKind::ImplicitMember(..)
+                                | ExprKind::Subscript(..)
                         ) =>
                 {
                     let start = self.bump().span;
@@ -6064,6 +6306,17 @@ impl Parser {
                             },
                             span,
                         ),
+                        // `grid[2] { ... }`: the last argument of it.
+                        ExprKind::Subscript(base, index) => {
+                            let place = index.span;
+                            let mut all = match index.kind {
+                                ExprKind::Tuple(elems) => elems,
+                                _ => vec![(None, *index)],
+                            };
+                            all.push((None, arg.value));
+                            let index = Box::new(Expr::new(ExprKind::Tuple(all), place));
+                            Expr::new(ExprKind::Subscript(base, index), span)
+                        }
                         _ => unreachable!(),
                     };
                     // More of them, with labels: `f { ... } onCancel: { ... }`.
@@ -6660,6 +6913,18 @@ impl Parser {
                     }
                     self.pos = save;
                 }
+                // `(any P).self`
+                if name == "any" && matches!(self.peek(), Tok::Ident(_)) && !self.tok().newline_before {
+                    let save = self.pos;
+                    self.pos -= 1;
+                    if let Ok(ty) = self.type_ref()
+                        && *self.peek() == Tok::RParen
+                    {
+                        let span = ty.span;
+                        return Ok(Expr::new(ExprKind::TypeExpr(ty), span));
+                    }
+                    self.pos = save;
+                }
                 let name = self.with_labels(name);
                 // `typealias Id = Int`, `Id(5)` and `Id.max`.
                 let (name, alias) = if matches!(self.peek(), Tok::Dot | Tok::LParen | Tok::LBracket) {
@@ -7144,7 +7409,9 @@ pub fn failable_factory(
         requires: requires.to_vec(),
         params: params.to_vec(),
         ret: Some(ret),
-        body: Block { stmts: vec![stmt(StmtKind::DoCatch { body, catches: vec![catch], error_var: String::new() })] },
+        body: Block {
+            stmts: vec![stmt(StmtKind::DoCatch { throws: None, body, catches: vec![catch], error_var: String::new() })],
+        },
         span: span.to(end),
     })
 }

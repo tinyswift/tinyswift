@@ -139,17 +139,21 @@ extension Checker {
                 }
                 return
             }
-            var next = Checker(library: library)
-            next.keepBodies = keepBodies
-            if let s = safety {
-                next.safety = SafetyRules(noAlloc: s.noAlloc, strict: s.strict)
-            }
-            next.recorder = recorder
-            next.choice = choice
-            recorder?.types = []
-            recorder?.isOn = true
-            self = next
+            startAgain()
         }
+    }
+
+    mutating func startAgain() {
+        var next = Checker(library: library)
+        next.keepBodies = keepBodies
+        if let s = safety {
+            next.safety = SafetyRules(noAlloc: s.noAlloc, strict: s.strict)
+        }
+        next.recorder = recorder
+        next.choice = choice
+        recorder?.types = []
+        recorder?.isOn = true
+        self = next
     }
 
     // The copies that are needed, from the generic types in `items`.

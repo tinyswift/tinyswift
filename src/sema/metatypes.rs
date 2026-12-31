@@ -3,14 +3,35 @@
 //!
 //! `T.Type` is the library's empty struct `__Metatype<T>`: generic code is
 //! compiled once for each type, so the type's name says it all, and
-//! `t.make()` for a `t: T.Type` is `T.make()`. What needs to know a type
-//! while the program runs is an error: the type of a class instance whose
-//! class has subclasses, and `P.Type` for a protocol `P`.
+//! `t.make()` for a `t: T.Type` is `T.make()`.
+//!
+//! `P.Type` for a protocol `P` is `any` of a protocol named `P.Type`, to
+//! which `__Metatype<T>` conforms if `T` conforms to `P`. Its members are
+//! called as others that the witness table lacks (`opening.rs`). The type of
+//! an object of a class with subclasses is an error unless it becomes one.
 
+use super::opening::{Doing, checked};
 use super::*;
+
+/// See `type_held`.
+const TYPE_OF: &str = "__typeOf";
 
 /// The library's struct for the values of the type `T.Type`.
 pub(crate) const METATYPE: &str = "__Metatype";
+
+/// The library's protocol whose `any` is `Any.Type`.
+const ANY_METATYPE: &str = "__AnyMetatype";
+
+/// `T` for the type `T.Type`.
+pub(super) fn metatype_param(t: &TypeRef) -> Option<&String> {
+    match &t.kind {
+        TypeRefKind::Generic(name, of) if name == METATYPE => match &of[0].kind {
+            TypeRefKind::Name(n) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 impl Checker {
     /// `X` if `t` is `X.Type`.
@@ -20,6 +41,158 @@ impl Checker {
             Some((name, args)) if name == METATYPE => args.first().copied(),
             _ => None,
         }
+    }
+
+    /// The type of the values of `P.Type`, for the protocols of the `any P`
+    /// type `any`: `any` of the protocol named `P.Type`, to which the
+    /// `T.Type` of each `T: P` conforms.
+    pub(super) fn any_metatype(&mut self, any: Type, span: Span) -> Result<Type> {
+        self.has_metatypes = true;
+        let mut names = Vec::new();
+        for p in any.existential_protos().unwrap() {
+            names.push((self.metatype_protocol(&p, span), span));
+        }
+        if names.is_empty() {
+            names.push((ANY_METATYPE.into(), span));
+        }
+        self.existential_type(&names)
+    }
+
+    fn metatype_protocol(&mut self, p: &str, span: Span) -> String {
+        let name = format!("{p}.Type");
+        if self.protocols.contains_key(&name) {
+            return name;
+        }
+        let mut parents = vec![(ANY_METATYPE.to_string(), span)];
+        for (q, _) in self.protocols.get(p).map(|d| d.parents.clone()).unwrap_or_default() {
+            parents.push((self.metatype_protocol(&q, span), span));
+        }
+        let decl = ProtocolDecl {
+            name: name.clone(),
+            name_span: span,
+            parents,
+            funcs: Vec::new(),
+            props: Vec::new(),
+            assoc: Vec::new(),
+            primary: Vec::new(),
+            wheres: Vec::new(),
+        };
+        self.protocols.insert(name.clone(), decl);
+        name
+    }
+
+    /// The `any P` whose types the values of `any` are, if that is an
+    /// `any P.Type`.
+    pub(super) fn any_of_metatype(&self, any: Type) -> Option<Type> {
+        let of: Option<Vec<String>> =
+            any.existential_protos()?.iter().map(|p| p.strip_suffix(".Type").map(str::to_string)).collect();
+        of.filter(|of| !of.is_empty()).map(Type::existential)
+    }
+
+    /// The `any P` whose types the values of `t` are.
+    pub(super) fn held_by_metatype(&self, t: Type) -> Option<Type> {
+        match t.existential_protos()? {
+            ps if ps == [ANY_METATYPE] => Some(Type::existential(vec![])),
+            _ => self.any_of_metatype(t),
+        }
+    }
+
+    /// Whether `e` is an `any P.Type`.
+    pub(super) fn names_held_type(&mut self, e: &Expr) -> bool {
+        self.has_metatypes && self.expr(&mut e.clone(), None).is_ok_and(|t| self.held_by_metatype(t).is_some())
+    }
+
+    /// Whether `a == b` compares types that only the running program knows.
+    pub(super) fn compares_types(&self, a: Type, b: Type) -> bool {
+        let known = |t: Type| self.metatype_of(t.optional_inner().unwrap_or(t)).is_some();
+        let held = |t: Type| {
+            let ps = t.optional_inner().unwrap_or(t).existential_protos().unwrap_or_default();
+            self.protocol_closure(ps).iter().any(|p| p == ANY_METATYPE)
+        };
+        let optional = a.optional_inner().is_some() || b.optional_inner().is_some();
+        (known(a) || held(a)) && (known(b) || held(b)) && (optional || held(a) || held(b))
+    }
+
+    /// `__typeOf(c)` in the function that `type(of:)` of an `any P` calls:
+    /// the type of `c`, which may be an object of a subclass.
+    fn type_held(&mut self, value: Expr, span: Span) -> Result<Expr> {
+        let mut value = value;
+        let t = self.expr(&mut value, None)?;
+        let mut subclasses = Vec::new();
+        if let Type::Class(id) = t {
+            let all = (0..self.structs.len() as u32).map(StructId);
+            let depth = |mut s: StructId| {
+                let mut n = 0;
+                while let Some(up) = self.struct_info(s).superclass {
+                    (s, n) = (up, n + 1);
+                }
+                n
+            };
+            let mut found: Vec<_> =
+                all.filter(|s| *s != id && self.is_subclass(*s, id)).map(|s| (depth(s), s)).collect();
+            found.sort_by_key(|(n, s)| (*n, s.0));
+            subclasses = found.into_iter().map(|(_, s)| self.nominal_type(s)).collect();
+        }
+        let ret = self.param("__R").expect("a result");
+        let mut made = self.type_as(t, ret, span)?;
+        for s in subclasses {
+            // (The last test is for those with the most superclasses.)
+            let target = TypeRef { kind: TypeRefKind::Name("__X".into()), span };
+            let test = ExprKind::Cast {
+                value: Box::new(checked(value.clone(), t)),
+                kind: CastKind::Is,
+                ty: target,
+                target: s,
+            };
+            let test = self.within_names(&HashMap::from([("__X".to_string(), s)]), |c| {
+                let mut test = Expr::new(test, span);
+                c.expr(&mut test, None).map(|t| checked(test, t))
+            })?;
+            let this = self.type_as(s, ret, span)?;
+            made = Expr::new(ExprKind::Ternary(Box::new(test), Box::new(this), Box::new(made)), span);
+        }
+        Ok(made)
+    }
+
+    /// `value is C.Type`, for the class whose type is `t` and its subclasses:
+    /// each has a `C.Type` of its own here.
+    pub(super) fn class_type_cast(
+        &mut self,
+        value: &Expr,
+        vt: Type,
+        t: Type,
+        kind: CastKind,
+        span: Span,
+    ) -> Result<Option<Expr>> {
+        let Some(class @ Type::Class(id)) = self.metatype_of(t) else { return Ok(None) };
+        let all = (0..self.structs.len() as u32).map(StructId);
+        let classes: Vec<_> = all.filter(|s| *s != id && self.is_subclass(*s, id)).collect();
+        if classes.is_empty() || vt.existential_protos().is_none() {
+            return Ok(None);
+        }
+        if kind != CastKind::Is {
+            let message = format!("casting to '{t}' is not supported yet, as '{class}' has subclasses");
+            return Err(Diagnostic::error(span, message));
+        }
+        let value = checked(value.clone(), vt);
+        let mut made = Expr::new(ExprKind::Bool(false), span);
+        for id in [id].into_iter().chain(classes) {
+            let meta = self.generic_type(METATYPE, vec![self.nominal_type(id)], span)?;
+            let other = Expr::new(library_members::library_call(meta.to_string(), vec![], span), span);
+            let args = [value.clone(), other].map(|value| Arg { label: None, value }).into();
+            let same = Expr::new(library_members::library_call("__tsSameType".into(), args, span), span);
+            made = Expr::new(ExprKind::Binary(BinOp::Or, Box::new(made), Box::new(same)), span);
+        }
+        Ok(Some(made))
+    }
+
+    /// `T.self` as an `any P.Type`, checked.
+    fn type_as(&mut self, t: Type, any: Type, span: Span) -> Result<Expr> {
+        let meta = self.generic_type(METATYPE, vec![t], span)?;
+        let mut e = Expr::new(library_members::library_call(meta.to_string(), vec![], span), span);
+        self.expr(&mut e, Some(any))?;
+        self.convert(&mut e, any)?;
+        Ok(checked(e, any))
     }
 
     /// Whether `e`, which is no variable, may be the name of a type.
@@ -130,8 +303,20 @@ impl Checker {
                 let mut value = args.pop().unwrap().value;
                 let t = self.expr(&mut value, None)?;
                 if t.existential_protos().is_some() {
-                    let message = format!("the type of '{t}' as a value is not supported yet");
-                    return Err(Diagnostic::error(span, message));
+                    let doing = Doing {
+                        params: vec![(t, false)],
+                        me: 0,
+                        ret: self.any_metatype(t, span)?,
+                        throws: None,
+                        is_async: false,
+                        body: format!("{TYPE_OF}(__c)"),
+                        callee: String::new(),
+                        owner: None,
+                    };
+                    let sig = self.opened(TYPE_OF.into(), doing, span)?;
+                    let ret = sig.ret;
+                    *e = checked(self.opened_call(&sig, value, vec![], span)?, ret);
+                    return Ok(());
                 }
                 self.check_exact("type(of:)", t, span)?;
                 let meta = self.generic_type(METATYPE, vec![t], span)?;
@@ -140,9 +325,22 @@ impl Checker {
                 let args = vec![Arg { label: Some("of".into()), value }];
                 e.kind = library_members::library_call(meta.to_string(), args, span);
             }
+            ExprKind::Call { callee: Callee::Name(n, _), args, .. } if n == TYPE_OF => {
+                let value = args.pop().unwrap().value;
+                *e = self.type_held(value, span)?;
+            }
             ExprKind::Call { callee: Callee::Name(n, _), .. } if n == "__tsTypeName" => {
                 if let Some(t) = self.param("T") {
                     e.kind = ExprKind::Str(vec![InterpPart::Lit(self.printed_name(t))]);
+                }
+            }
+            ExprKind::Call { callee: Callee::Name(n, _), .. } if n == "__tsTypeId" => {
+                if let Some(t) = self.param("T") {
+                    let id = self.type_ids.iter().position(|x| *x == t).unwrap_or(self.type_ids.len());
+                    if id == self.type_ids.len() {
+                        self.type_ids.push(t);
+                    }
+                    e.kind = ExprKind::Int(id as i128 + 1);
                 }
             }
             ExprKind::Member(base, ..)
@@ -207,7 +405,15 @@ impl Checker {
             }
             Type::Struct(id) | Type::Enum(id) | Type::Class(id) => match self.instance_args.get(&id) {
                 Some((n, args)) if n == METATYPE => format!("{}.Type", name(args[0])),
-                Some((n, args)) => format!("{}<{}>", crate::codegen_c::unqualified(n), list(args)),
+                Some((n, args)) => {
+                    // (Not those of the types around it.)
+                    let around = n.rsplit_once('.').map_or(0, |(o, _)| self.parameter_count(o));
+                    let short = crate::codegen_c::unqualified(n);
+                    match &args[around.min(args.len())..] {
+                        [] => short.into_owned(),
+                        own => format!("{short}<{}>", list(own)),
+                    }
+                }
                 None => crate::codegen_c::unqualified(&self.struct_info(id).name).into_owned(),
             },
             _ => t.to_string(),

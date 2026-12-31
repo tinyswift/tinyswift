@@ -316,11 +316,11 @@ extension Checker {
     }
 
     // The property `name` that the protocols of `any` require.
-    func requiredProperty(_ any: [String], _ name: String) -> PropReq? {
+    func requiredProperty(_ any: [String], _ name: String, ofType: Bool = false) -> PropReq? {
         var first: PropReq? = nil
         let bounds = writtenBounds(any)
         for p in protocolClosure(any) {
-            for given in protocols[p]?.props ?? [] where given.name == name && !given.isStatic {
+            for given in protocols[p]?.props ?? [] where given.name == name && given.isStatic == ofType {
                 var r = given
                 r.type = replacedNames(r.type, bounds)
                 if r.settable {
@@ -345,18 +345,23 @@ extension Checker {
     // function to call with `p` and the arguments. Nil if there is no such
     // member.
     mutating func openedMember(
-        _ any: [String], _ name: String, _ given: [String]?, _ args: [Arg] = [], _ expected: Ty? = nil
+        _ held: [String], _ name: String, _ given: [String]?, _ args: [Arg] = [], _ expected: Ty? = nil
     ) throws -> Sig? {
-        let me = Ty.existential(any)
+        let me = Ty.existential(held)
+        // The members of the types that an `any P.Type` holds are static.
+        let of = anyOfMetatype(held)
+        let ofType = of != nil
+        let any = of ?? held
+        let getter = ofType ? "staticGetter" : "getter"
         let place = access.place
         let errorAt = place.nameAt
         guard let labels = given else {
             var type: TypeRef
-            if name == "hashValue" && protocolClosure(any).contains("Hashable") {
+            if name == "hashValue" && !ofType && protocolClosure(any).contains("Hashable") {
                 type = .name("Int")
-            } else if let p = requiredProperty(any, name) {
+            } else if let p = requiredProperty(any, name, ofType: ofType) {
                 type = p.type
-            } else if let f = protocolMembers(any, name).first(where: { $0.kind == "getter" }), f.requires.isEmpty {
+            } else if let f = protocolMembers(any, name).first(where: { $0.kind == getter }), f.requires.isEmpty {
                 type = f.ret!
             } else {
                 return nil
@@ -368,12 +373,16 @@ extension Checker {
             return try opened("get \(name)", doing, errorAt, place.nameEnd)
         }
         let isSubscript = name == "subscript"
-        let kind = isSubscript ? "getter" : "normal"
+        var kind = isSubscript ? getter : ofType ? "static" : "normal"
+        if ofType && name == "init" {
+            kind = "init"
+        }
         let all = protocolMembers(any, name).filter {
             $0.kind == kind && $0.requires.isEmpty && paramLabels($0) == labels
         }
         if all.isEmpty {
-            return nil
+            // `init?`
+            return kind == "init" ? try openedMember(held, failableName, given, args, expected) : nil
         }
         let f = all.count == 1 ? all[0] : try meantMember(all, any, args, expected)
         // A generic one is another function for each types it is called with.
@@ -384,7 +393,7 @@ extension Checker {
             }
             instance = try instantiate(standAlone(f), args, expected)
         }
-        var doing = Doing(params: [me], inouts: [f.isMutating && !holdsObjects(me)], ret: .void, body: "")
+        var doing = Doing(params: [me], inouts: [f.isMutating && !ofType && !holdsObjects(me)], ret: .void, body: "")
         for k in 0..<f.params.count {
             let p = f.params[k]
             if isOfSelf(p.type, any) || p.variadic {
@@ -393,7 +402,9 @@ extension Checker {
             doing.params.append(try instance?.params[k] ?? resolveValue(p.type))
             doing.inouts.append(p.isInout)
         }
-        if let s = instance {
+        if kind == "init" {
+            doing.ret = .existential(any)
+        } else if let s = instance {
             doing.ret = s.ret
         } else if let r = f.ret {
             guard let t = covariant(r, any) else {
@@ -532,9 +543,10 @@ extension Checker {
             }
             return false
         }
+        let ofType = g.params.contains { metatypeParam($0.type) == open }
         var at = -1
         for k in 0..<g.params.count where mentionsName(g.params[k].type, open) {
-            if at >= 0 || !isOpen(g.params[k].type) {
+            if at >= 0 || !(ofType ? metatypeParam(g.params[k].type) == open : isOpen(g.params[k].type)) {
                 return nil
             }
             at = k
@@ -605,7 +617,7 @@ extension Checker {
         var args: [String] = []
         for k in 0..<g.params.count {
             let p = g.params[k]
-            doing.params.append(try resolveValue(p.type))
+            doing.params.append(try ofType && k == at ? anyMetatype(.existential(any)) : resolveValue(p.type))
             doing.inouts.append(p.isInout)
             let label = p.label.map { $0.isEmpty ? "" : $0 + ": " } ?? ""
             args.append("\(label)\(p.isInout ? "&" : "")\(k == at ? "__c" : "__a\(first + k)")")
@@ -687,7 +699,22 @@ extension Checker {
             let call = Expr.call(.name(asAnyName), [held, unlabeled(.int(n))])
             return try replaced(Expr(kind: .optional(call)), some)
         }
-        if isCollection(t) && isCollection(any) && isArray(t) == isArray(any) {
+        if sameShape(t, any) {
+            // Another tuple with these elements, or a function that may throw.
+            var other = value
+            if case .tuple(_, let haves) = t, case .tuple(let labels, let wants) = any, sameTypes(haves, wants) {
+                var parts: [Expr] = []
+                for k in 0..<haves.count {
+                    parts.append(Expr(kind: .field(value, k)).placed(like: value))
+                }
+                other = Expr(kind: .tuple(labels, parts)).placed(like: value)
+            }
+            let have = try expr(other, any)
+            if same(have, any) || convertible(have, any) {
+                return try replaced(other, some)
+            }
+        }
+        if (isCollection(t) && isCollection(any) && isArray(t) == isArray(any)) || sameShape(t, any) {
             throw CheckError(
                 message:
                 "casting to '\(display(any))' is not supported yet when the value may be of type '\(display(t))'",

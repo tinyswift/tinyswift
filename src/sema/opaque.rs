@@ -87,6 +87,36 @@ impl Checker {
         Ok(t)
     }
 
+    /// The type behind the opaque result of the member `m` of `id`, for an
+    /// associated type; not known yet before all types are.
+    pub(super) fn member_result(&mut self, m: &FuncDecl, id: StructId) -> Result<Type> {
+        let owner = Some((id, m.mutating));
+        let sig = self.signature(m, owner)?;
+        if sig.ret != Type::Unknown || !self.ready || self.filling {
+            return Ok(sig.ret);
+        }
+        let work = Work { f: m.clone(), owner, params: self.type_params.clone(), waiting: false };
+        let Ok(t) = self.infer_result(&work)? else { return Ok(Type::Unknown) };
+        self.set_result(&sig.symbol, t);
+        Ok(t)
+    }
+
+    /// Whether an associated type of `id` is the opaque result of a member
+    /// whose type is not known yet.
+    pub(super) fn awaits_opaque(&mut self, id: StructId, protos: &[String]) -> Result<bool> {
+        let names: Vec<String> = protos
+            .iter()
+            .filter_map(|p| self.protocols.get(p))
+            .flat_map(|p| p.assoc.iter().map(|a| a.name.clone()))
+            .collect();
+        for name in names {
+            if self.assoc_binding(id, &name)? == Some(Type::Unknown) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// What the type parameters around the member `m` stand for: `params`,
     /// without the names that only its type's own members know.
     pub(super) fn member_params(&self, m: &FuncDecl, params: &HashMap<String, Type>) -> HashMap<String, Type> {
@@ -176,10 +206,12 @@ impl Checker {
         self.filling = filling;
         let span = f.ret.as_ref().map(|r| r.span).unwrap_or(f.name_span);
         let r = match (r, found) {
-            (Ok(()), Some((t, tspan))) if t != Type::Unknown => self.check_opaque(f, t, tspan).map(|()| {
-                self.opaque.insert(key, t);
-                Ok(t)
-            }),
+            (Ok(()), Some((t, tspan))) if t != Type::Unknown => {
+                self.check_opaque(&f.name, f.ret.as_ref().unwrap(), t, tspan).map(|()| {
+                    self.opaque.insert(key, t);
+                    Ok(t)
+                })
+            }
             (Ok(()), None) => Err(Diagnostic::error(
                 span,
                 "function declares an opaque return type, but has no return statements in its body from which to infer an underlying type",
@@ -202,9 +234,10 @@ impl Checker {
         self.func_body(f, owner)
     }
 
-    /// Checks that `t`, what `f` returns, is what its `some P` says.
-    fn check_opaque(&mut self, f: &FuncDecl, t: Type, span: Span) -> Result<()> {
-        let Some(TypeRef { kind: TypeRefKind::Opaque(protos, same), .. }) = &f.ret else { unreachable!() };
+    /// Checks that `t`, what `name` returns or is, is what its `some P`,
+    /// `ret`, says.
+    pub(super) fn check_opaque(&mut self, name: &str, ret: &TypeRef, t: Type, span: Span) -> Result<()> {
+        let TypeRefKind::Opaque(protos, same) = &ret.kind else { unreachable!() };
         for (p, _) in protos {
             if !self.conforms_to(t, p) {
                 return Err(Diagnostic::error(span, format!("return type '{t}' does not conform to protocol '{p}'"))
@@ -215,7 +248,6 @@ impl Checker {
             if let AssocReq::Inherits(_, at, class) = r {
                 let class = self.superclass_constraint("some", class)?;
                 if !self.ancestors(t).any(|c| c == class) {
-                    let name = &f.name;
                     let message = format!("return type of '{name}' requires that '{t}' inherit from '{class}'");
                     return Err(Diagnostic::error(*at, message));
                 }
@@ -223,7 +255,6 @@ impl Checker {
             let AssocReq::Same(m, at, tr) = r else { continue };
             let (have, want) = (self.member_type(t, m, *at)?, self.resolve_type(tr)?);
             if have != want {
-                let name = &f.name;
                 let message = format!("return type of '{name}' requires the types '{have}' and '{want}' be equivalent");
                 return Err(Diagnostic::error(*at, message));
             }

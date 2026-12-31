@@ -66,6 +66,10 @@ pub(super) fn extendable(name: &str) -> Option<Type> {
     }
 }
 
+/// What a tuple or a function in an `Any` is an instance of, with its type
+/// as the argument.
+pub(super) const OTHER: &str = "__Value";
+
 /// The generic parameters of the built-in type called `name`, if it is
 /// generic and can be extended.
 fn parameters(name: &str) -> &'static [&'static str] {
@@ -73,12 +77,13 @@ fn parameters(name: &str) -> &'static [&'static str] {
         "Array" => &["Element"],
         "Optional" => &["Wrapped"],
         "Dictionary" => &["Key", "Value"],
+        OTHER => &["Value"],
         _ => &[],
     }
 }
 
 pub(super) fn is_extendable(name: &str) -> bool {
-    extendable(name).is_some() || !parameters(name).is_empty()
+    name != OTHER && (extendable(name).is_some() || !parameters(name).is_empty())
 }
 
 /// Rejects what extensions of generic built-in types cannot contain.
@@ -98,6 +103,8 @@ pub(super) fn generic_parts(t: Type) -> Option<(&'static str, Vec<Type>)> {
         Some(("Array", vec![e]))
     } else if let Some(w) = t.optional_inner() {
         Some(("Optional", vec![w]))
+    } else if matches!(t, Type::Tuple(_) | Type::Func(_)) {
+        Some((OTHER, vec![t]))
     } else {
         t.dict_types().map(|(k, v)| ("Dictionary", vec![k, v]))
     }
@@ -108,6 +115,7 @@ pub(super) fn with_arguments(name: &str, types: &[Type]) -> Type {
     match name {
         "Array" => Type::array(types[0]),
         "Optional" => Type::optional(types[0]),
+        OTHER => types[0],
         _ => Type::dict(types[0], types[1]),
     }
 }
@@ -176,6 +184,7 @@ fn has_method(t: Type, name: &str, foundation: bool) -> bool {
 /// Whether the built-in type called `name` conforms to `p` by itself.
 pub(super) fn conforms_already(name: &str, p: &str) -> bool {
     match p {
+        _ if name == OTHER => false,
         "Equatable" | "Hashable" | "Sendable" => true,
         "CustomStringConvertible" => name != "Optional",
         "Comparable" => name != "Bool" && parameters(name).is_empty(),
@@ -203,7 +212,7 @@ pub(super) fn own_condition(name: &str, p: &str, span: Span) -> Vec<Requirement>
 }
 
 /// The built-in types whose values can become an `Any`.
-pub(super) const IN_ANY: [&str; 18] = [
+pub(super) const IN_ANY: [&str; 19] = [
     "Int",
     "Int8",
     "Int16",
@@ -222,6 +231,7 @@ pub(super) const IN_ANY: [&str; 18] = [
     "Array",
     "Dictionary",
     "Optional",
+    OTHER,
 ];
 
 /// What the members in the first extension of a built-in type, `ext`, are
@@ -388,20 +398,21 @@ impl Checker {
 
     /// The signature of an extension's member with this key, if there is
     /// one that code at `at` can mean. The library only knows the built-in
-    /// members.
+    /// members and those that itself adds (to a dictionary).
     fn extension_member(&self, key: &MethodKey, at: Span) -> Option<&FuncSig> {
         let info = self.struct_info(key.0);
         let name = info.type_args.as_ref().map_or(&info.name, |(n, _)| n);
         let coding = key.1 == "encode";
-        if stdlib::is_library(at) && !coding || self.forwarded.contains(&(name.clone(), key.1.clone(), key.2.clone())) {
+        if self.forwarded.contains(&(name.clone(), key.1.clone(), key.2.clone())) {
             return None;
         }
-        self.methods.get(key)
+        let known = |sig: &&FuncSig| !stdlib::is_library(at) || coding || stdlib::is_library(sig.decl);
+        self.methods.get(key).filter(known)
     }
 
     /// The getter of the property `field` that an extension adds to `t`.
     pub(super) fn extension_getter(&mut self, t: Type, field: &str, at: Span) -> Result<Option<FuncSig>> {
-        if stdlib::is_library(at) {
+        if stdlib::is_library(at) && t.dict_types().is_none() {
             return Ok(None);
         }
         self.instantiate_extended(t)?;
@@ -437,7 +448,8 @@ impl Checker {
             |c: &Checker, id| c.methods.keys().any(|k| named(id, k)) || c.generic_methods.keys().any(|k| named(id, k));
         let declares = |i: &Item| matches!(i, Item::Struct(s) if s.methods.iter().any(|m| m.name == *name));
         let mut types = self.extended_builtins.iter().filter_map(|n| self.struct_ids.get(n));
-        if library_means_builtin(args, *name_span) && name != "write"
+        let of_index = matches!(name.as_str(), "index" | "distance") && stdlib::is_library(*name_span);
+        if library_means_builtin(args, *name_span) && name != "write" && !of_index
             || !(types.any(|&id| named(self, id)) || self.extended_generics.values().any(declares))
             || self.type_name_expr(recv).is_some()
             || matches!(&recv.kind, ExprKind::Name(n) if n == "super")
@@ -463,6 +475,9 @@ impl Checker {
         self.fill_member_defaults(id, &real, &mut trial, &mut labels);
         let key = (id, real, labels);
         let sig = self.extension_member(&key, *name_span).cloned();
+        if of_index && sig.is_none() {
+            return Ok(None);
+        }
         if self.is_builtin_method(id, name) {
             let fits = match sig {
                 Some(sig) => {
@@ -486,10 +501,15 @@ impl Checker {
     /// Checks `s[i]` with a subscript that an extension of `s`'s built-in
     /// type declares, if one accepts the index. `s` is checked already.
     pub(super) fn extension_subscript(&mut self, e: &mut Expr) -> Result<Option<Type>> {
-        let ExprKind::Subscript(base, _) = &e.kind else { return Ok(None) };
+        let ExprKind::Subscript(base, index) = &e.kind else { return Ok(None) };
         let t = base.ty;
         if stdlib::is_library(e.span) {
-            return Ok(None);
+            // Only `d[i]` for an index of a dictionary, or a range of them.
+            let index = t.dict_types().and_then(|_| self.expr(&mut (**index).clone(), None).ok());
+            let Some(Type::Struct(id)) = index else { return Ok(None) };
+            if !self.struct_info(id).name.contains("__DictionaryIndex<") {
+                return Ok(None);
+            }
         }
         self.instantiate_extended(t)?;
         let Some(id) = self.extended(t) else { return Ok(None) };

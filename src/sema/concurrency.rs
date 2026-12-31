@@ -38,7 +38,7 @@ pub(super) const TASK_OF: &str = "$task of ";
 /// `Never` (for `Task<T, Never>`), task groups and the async sequence
 /// protocols. Library code may call async functions without `await`.
 pub(super) const PRELUDE: &str = "\
-enum Never {}
+enum Never: Error, Hashable {}
 // Each task runs on its own stack (see `crate::coro`), started at once
 // and running until it finishes or waits; waiting lets the other tasks
 // run. A coroutine object keeps itself alive until its body returns.

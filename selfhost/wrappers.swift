@@ -853,7 +853,8 @@ func startWith(_ stmts: [Stmt], _ name: String, _ value: Expr, _ hidden: Bool, _
             for c in catches {
                 var one = before
                 let body = startWith(c.body, name, value, hidden, &one)
-                all.append(CatchClause(type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: body, at: c.at))
+                all.append(CatchClause(type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: body, at: c.at,
+                    thrown: c.thrown))
                 done = done || one
             }
             kind = .doCatch(first, all)
