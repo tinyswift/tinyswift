@@ -41,7 +41,8 @@ pub(crate) const COLLECTIONS: [&str; 6] = [
 const RAW: &str = "RawRepresentable";
 
 /// Library types that tasks may share.
-const SHARED_HANDLES: [&str; 16] = [
+const SHARED_HANDLES: [&str; 17] = [
+    "Atomic",
     "__AsyncLet",
     "__VoidAsyncLet",
     "__ThrowingAsyncLet",

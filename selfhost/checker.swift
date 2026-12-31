@@ -21,7 +21,8 @@ indirect enum Ty {
     case null
     case optional(Ty)
     case array(Ty)
-    // Parameters, result and effects ("", "async", "throws" or both).
+    // Parameters, result and effects ("", "async", "throws" or both; the
+    // last can be "throws(E)", see `errorIn`).
     case function([Ty], Ty, String)
     // A type still to be inferred.
     case unknown
@@ -868,6 +869,20 @@ func isData(_ t: TypeRef) -> Bool {
     }
 }
 
+// Whether `e` is, or works with, what a method gives for some arguments.
+func callsMethod(_ e: Expr) -> Bool {
+    switch e.kind {
+    case .paren(let i), .unary(_, let i):
+        return callsMethod(i)
+    case .binary(_, let l, let r):
+        return callsMethod(l) || callsMethod(r)
+    case .call(.method, let args):
+        return !args.isEmpty
+    default:
+        return false
+    }
+}
+
 // How the parameters of `f` get their arguments (empty: all as written).
 func paramPassing(_ f: FuncDecl) -> [Passing] {
     var out: [Passing] = []
@@ -887,11 +902,101 @@ func takesThrowingFunction(_ f: FuncDecl) -> Bool {
         if case .optional(let inner) = t.kind {
             t = inner
         }
-        if case .function(_, _, let effects) = t.kind, effects.hasSuffix("throws") {
+        if case .function(_, _, let effects) = t.kind, throwsIn(effects) {
             return true
         }
     }
     return false
+}
+
+// Whether a function type with these effects throws.
+func throwsIn(_ effects: String) -> Bool {
+    return effects.contains("throws")
+}
+
+// The `E` of the effects "throws(E)", which is always the name of a type.
+func errorIn(_ effects: String) -> Ty? {
+    guard let open = effects.firstIndex(of: "(") else {
+        return nil
+    }
+    return .named(String(effects[effects.index(after: open)...].dropLast()))
+}
+
+// The effects of a function that throws errors of type `error`, if it throws.
+func effectsOf(_ isAsync: Bool, _ throwing: Bool, _ error: Ty?) -> String {
+    var effects = isAsync ? "async" : ""
+    if throwing {
+        effects += isAsync ? " throws" : "throws"
+        if let e = error, case .named(let n) = e {
+            effects += "(\(n))"
+        }
+    }
+    return effects
+}
+
+// Whether `f`, or a function that it takes, throws a `name`.
+func throwsParam(_ f: FuncDecl, _ name: String) -> Bool {
+    if let e = f.throwsType, case .name(let n) = e.kind, n == name {
+        return true
+    }
+    return f.params.contains { p in
+        var t = p.type
+        if case .optional(let inner) = t.kind {
+            t = inner
+        }
+        if case .function(_, let r, _) = t.kind, let e = splitThrows(r).1, case .name(let n) = e.kind {
+            return n == name
+        }
+        return false
+    }
+}
+
+// Whether `e` is a range with literals as its bounds.
+func isLiteralRange(_ e: Expr) -> Bool {
+    switch e.kind {
+    case .paren(let inner):
+        return isLiteralRange(inner)
+    case .call(.name(let r), let args):
+        return (r == "__tsRange" || r == "__tsClosedRange") && args.allSatisfy { isLiteral($0.value) }
+    default:
+        return false
+    }
+}
+
+// Whether `e` is a closure that gives a value like `.zero`, whose type only
+// the result of the call that takes the closure can say.
+func givesImplicitMember(_ e: Expr) -> Bool {
+    guard case .closure(let c) = e.kind, c.ret == nil else {
+        return false
+    }
+    if c.body.count == 1, case .expr(let x) = c.body[0].kind, isOpenMember(x) {
+        return true
+    }
+    return hasStmt(c.body) {
+        if case .returnStmt(let given) = $0.kind, let x = given {
+            return isOpenMember(x)
+        }
+        return false
+    }
+}
+
+func isOpenMember(_ e: Expr) -> Bool {
+    switch e.kind {
+    case .array(let all):
+        return all.count > 0 && isOpenMember(all[0])
+    case .paren(let x):
+        return isOpenMember(x)
+    case .ternary(_, let a, let b):
+        return isOpenMember(a) && isOpenMember(b)
+    case .call(.name, let args), .call(.method, let args):
+        // `row.map { .some($0) }`
+        if let last = args.last, givesImplicitMember(last.value) {
+            return true
+        }
+        return isImplicitMember(e)
+    default:
+        return isImplicitMember(e)
+    }
 }
 
 // Whether `e` is an empty literal, or a tuple with one.
@@ -2442,6 +2547,9 @@ struct Checker {
                         return .int
                     }
                     if let protos = placeholders[base] {
+                        if member == "Magnitude" && protocolClosure(protos).contains(where: { hasMagnitude($0) }) {
+                            return .sized("UInt")
+                        }
                         // A generic parameter checked with a stand-in type:
                         // the member must be an associated type of one of
                         // its protocols.
@@ -2550,7 +2658,14 @@ struct Checker {
             for p in ps {
                 pts.append(try resolveValue(p))
             }
-            return .function(pts, asResult(try resolve(r)), effects)
+            let (result, thrown) = splitThrows(r)
+            let error = try thrown.map { try errorNamed($0) }
+            // (`throws(Never)` is a function that does not throw.)
+            var throwing = throwsIn(effects)
+            if let e = error, case .named("Never") = e {
+                throwing = false
+            }
+            return .function(pts, asResult(try resolve(result)), effectsOf(effects.hasPrefix("async"), throwing, error))
         case .member(let outer, let m):
             let base = try resolve(outer)
             return hasUnknown(base) ? base : try memberType(base, m, t.at, t.end)
@@ -2855,7 +2970,10 @@ struct Checker {
         }
         // A function that does not throw can be used where one may.
         if case .function(let ps, let r, let has) = have, case .function(let qs, let q, let may) = want {
-            return sameTypes(ps, qs) && same(r, q) && (may.hasSuffix("throws") || !has.hasSuffix("throws"))
+            if throwsIn(has), let e = errorIn(may), errorIn(has).map({ same($0, e) }) != true {
+                return false
+            }
+            return sameTypes(ps, qs) && same(r, q) && (throwsIn(may) || !throwsIn(has))
                 && has.hasPrefix("async") == may.hasPrefix("async")
         }
         guard let inner = optionalInner(want) else {
@@ -2911,11 +3029,15 @@ struct Checker {
         if case .function(let hp, let hr, let he) = have, case .function(let wp, let wr, let we) = want,
             sameTypes(hp, wp), same(hr, wr)
         {
-            if he.hasSuffix("throws") && !we.hasSuffix("throws") {
+            if throwsIn(he) && !throwsIn(we) {
                 throw CheckError(
                     message:
                     "invalid conversion from throwing function of type '\(display(have))' to non-throwing function type '\(display(want))'"
                 )
+            }
+            if throwsIn(he), let e = errorIn(we), errorIn(he).map({ same($0, e) }) != true {
+                let given = errorIn(he).map { display($0) } ?? "any Error"
+                throw CheckError(message: "invalid conversion of thrown error type '\(given)' to '\(display(e))'")
             }
             if he.hasPrefix("async") && !we.hasPrefix("async") {
                 throw CheckError(
@@ -3066,6 +3188,36 @@ struct Checker {
             return isNumeric(t) ? t : nil
         }
         return numericByName(n)
+    }
+
+    // Whether the library protocol `p` asks for a `Magnitude`.
+    func hasMagnitude(_ p: String) -> Bool {
+        return [
+            "Numeric", "SignedNumeric", "BinaryInteger", "FixedWidthInteger", "SignedInteger", "UnsignedInteger",
+            "FloatingPoint", "BinaryFloatingPoint",
+        ].contains(p)
+    }
+
+    // The type that `e`, written `T.Magnitude`, names.
+    func magnitudeNamed(_ e: Expr) -> Ty? {
+        guard case .member(let base, "Magnitude") = e.kind else {
+            return nil
+        }
+        return magnitudeOf(base)
+    }
+
+    // The type `base.Magnitude` of a number type.
+    func magnitudeOf(_ base: Expr) -> Ty? {
+        guard case .name(let n) = base.kind, !isVariable(n), let t = numberNamed(n) else {
+            return nil
+        }
+        return magnitudeType(t)
+    }
+
+    // The `Magnitude` of the number type `t`.
+    func magnitudeType(_ t: Ty) -> Ty {
+        let name = display(t)
+        return name.hasPrefix("Int") ? numericByName("U" + name) ?? t : t
     }
 
     // The type of `Int.max`, `Double.pi` and the like.
@@ -4104,6 +4256,9 @@ struct Checker {
                 return .named("__StringIndex")
             }
         }
+        if member == "Magnitude" && isNumeric(base) {
+            return magnitudeType(base)
+        }
         if member == "Iterator", let e = builtinElement(base) {
             return try genericType("__SliceIterator", [e])
         }
@@ -4649,11 +4804,7 @@ struct Checker {
                 } else if case .name("Never") = tr.kind {
                     throwsType = nil
                 } else {
-                    let et = try resolveValue(tr)
-                    if !isErrorType(et) && placeholders.isEmpty {
-                        throw CheckError(
-                            message: "thrown type '\(display(et))' does not conform to the 'Error' protocol", at: tr.at, end: tr.end)
-                    }
+                    let et = try errorNamed(tr)
                     // `throws(Failure)` in a `Result<Int, Never>`.
                     if case .named("Never") = et {
                         throwsType = nil
@@ -9320,10 +9471,7 @@ struct Checker {
                         message:
                         "functions with 'consuming' parameters of noncopyable types cannot be used as values yet ('\(n)')")
                 }
-                var effects = sig.throwsType == nil ? "" : "throws"
-                if sig.isAsync {
-                    effects = effects.isEmpty ? "async" : "async throws"
-                }
+                let effects = effectsOf(sig.isAsync, sig.throwsType != nil, sig.throwsType)
                 if access.recording {
                     choice.note(sig.name, access.at, sig.decl)
                 }
@@ -9538,6 +9686,10 @@ struct Checker {
             lastSubscript = nil
             return elem
         case .member(let base, let field):
+            // `T.Magnitude.max`
+            if let t = magnitudeNamed(base) {
+                return try replaced(Expr.member(.name(display(t)), field), expected)
+            }
             switch base.kind {
             case .name(let n):
                 // `Int.max`, `Double.pi`, ...
@@ -10092,6 +10244,9 @@ struct Checker {
             lt = try expr(l, rt)
         } else if same(rt, .int) && isFloat(lt) && isLiteral(r) {
             rt = try expr(r, lt)
+        } else if same(rt, .int) && isLiteral(r) && isDate(lt) {
+            // `date + 60`
+            rt = try expr(r, .double)
         }
         // `opt == nil`, `opt == value`: the other side becomes optional.
         if !same(lt, rt) && (op == "==" || op == "!=") {
@@ -10360,7 +10515,7 @@ struct Checker {
                 try convert(t, want, args[k].value, "in call to '\(sig.shown)'")
             }
             if case .null = args[k].value.kind {
-            } else if case .function(_, _, let effects) = optionalInner(t) ?? t, effects.hasSuffix("throws") {
+            } else if case .function(_, _, let effects) = optionalInner(t) ?? t, throwsIn(effects) {
                 throwingArg = true
             }
             if sig.externC, case .function = want, case .closure = args[k].value.kind {
@@ -10484,10 +10639,31 @@ struct Checker {
         guard let tr = catches.first?.thrown else {
             return nil
         }
-        if case .name("Error") = tr.kind, typeParams["Error"] == nil {
-            return anyError
+        return try errorNamed(tr)
+    }
+
+    // The type that `throws(E)` names.
+    mutating func errorNamed(_ tr: TypeRef) throws -> Ty {
+        if case .name(let n) = tr.kind {
+            if n == "Error" && typeParams["Error"] == nil {
+                return anyError
+            }
+            // A generic parameter checked with a stand-in type.
+            if let ps = placeholders[splitFirstDot(n).0] {
+                if n.contains(".") || protocolClosure(ps).contains("Error") {
+                    return anyError
+                }
+                throw CheckError(
+                    message: "thrown type '\(n)' does not conform to the 'Error' protocol", at: tr.at, end: tr.end)
+            }
         }
         let t = try resolveValue(tr)
+        if case .unknown = t {
+            return t
+        }
+        if case .named("Never") = t {
+            return t
+        }
         if !isErrorType(t) {
             throw CheckError(
                 message: "thrown type '\(display(t))' does not conform to the 'Error' protocol", at: tr.at, end: tr.end)
@@ -10690,6 +10866,12 @@ struct Checker {
             op = name
             // The closure decides the result type.
             want = .function([elem], .unknown, "")
+            // `xs.map { .some($0) }`: the result says of what type.
+            if let e = withoutOptionals(expected), let told = arrayElem(e), !hasUnknown(told),
+                givesImplicitMember(args[0].value)
+            {
+                want = .function([elem], name == "map" ? told : .optional(told), "")
+            }
         case ("filter", ""), ("allSatisfy", ""):
             op = name
         case ("forEach", ""):
@@ -10860,11 +11042,7 @@ struct Checker {
             closurePlaces.removeLast()
         }
         try captureForCall(sig)
-        var effects = sig.isAsync ? ["async"] : []
-        if sig.throwsType != nil {
-            effects.append("throws")
-        }
-        return .function(sig.valueParams, sig.ret, effects.joined(separator: " "))
+        return .function(sig.valueParams, sig.ret, effectsOf(sig.isAsync, sig.throwsType != nil, sig.throwsType))
     }
 
     // Whether `e` is a closure, or a local function used as one.
@@ -11033,10 +11211,13 @@ struct Checker {
             plainWant = inner
         }
         var wantAsync = false
+        // `throws(E)`, as it says or as its contextual type does.
+        var wantError: Ty? = nil
         if let w = plainWant, case .function(let ps, let r, let effects) = w {
             wantParams = ps
             wantRet = r
             wantAsync = effects.hasPrefix("async")
+            wantError = errorIn(effects)
         }
         let whole = wantParams
         let parts = unpacked(c, wantParams)
@@ -11107,8 +11288,14 @@ struct Checker {
         nilReturns = false
         // A closure throws if it says so or its body has a `try` or `throw`
         // that no `do`/`catch` handles.
-        let throwing = c.throws || blockThrows(c.body)
-        throwCtx = [ThrowCtx(kind: "func", ty: throwing ? anyError : nil)]
+        var throwing = c.throws || blockThrows(c.body)
+        if let e = c.error {
+            wantError = try errorNamed(e)
+        }
+        if let e = wantError, case .named("Never") = e {
+            throwing = false
+        }
+        throwCtx = [ThrowCtx(kind: "func", ty: throwing ? wantError ?? anyError : nil)]
         let savedRethrowing = rethrowing
         rethrowing = false
         defer { rethrowing = savedRethrowing }
@@ -11207,11 +11394,7 @@ struct Checker {
         if !takenNonescaping {
             try spanCapture(c)
         }
-        var effects = isAsync ? "async" : ""
-        if throwing {
-            effects += isAsync ? " throws" : "throws"
-        }
-        return .function(parts == nil ? ptys : whole!, retTy!, effects)
+        return .function(parts == nil ? ptys : whole!, retTy!, effectsOf(isAsync, throwing, wantError))
     }
 
     // The types of `k` and `v` in `{ k, v in ... }` (or `$0` and `$1`), given
@@ -11282,8 +11465,8 @@ struct Checker {
         if effects.hasPrefix("async") {
             try asyncOp("call")
         }
-        if effects.hasSuffix("throws") {
-            try tryMarked(anyError)
+        if throwsIn(effects) {
+            try tryMarked(errorIn(effects) ?? anyError)
         }
         return r
     }
@@ -11425,6 +11608,9 @@ struct Checker {
 
     // `T(...)` makes a value of the type that `T` stands for.
     func constructed(_ callee: Callee, _ args: [Arg]) -> Callee {
+        if case .method(let base, "Magnitude") = callee, let t = magnitudeOf(base) {
+            return .name(display(t))
+        }
         guard case .name(let n) = callee, n != "Self", let t = param(n), !isVariable(n) else {
             return callee
         }
@@ -11667,7 +11853,7 @@ struct Checker {
             (args, labels) = try takingDefaults(cands, args, labels, s, name, false)
         }
         // An unqualified static method inside a static context.
-        if let s = staticCtx, !takesGeneric(structs[s]!.staticMethods, name, true, s, args, labels) {
+        if let s = staticCtx, !takesGeneric(structs[s]!.staticMethods, name, true, s, args, labels, expected) {
             for first in structs[s]!.staticMethods where first.name == name && first.labels == labels {
                 let sig = try overload(structs[s]!.staticMethods, first, args, "", expected)
                 try checkArgs(args, sig)
@@ -11675,7 +11861,7 @@ struct Checker {
             }
         }
         // Implicit `self.method(...)` inside a method.
-        if let s = selfType, !takesGeneric(structs[s]!.methods, name, false, s, args, labels) {
+        if let s = selfType, !takesGeneric(structs[s]!.methods, name, false, s, args, labels, expected) {
             for first in structs[s]!.methods where first.name == name && first.labels == labels {
                 let sig = try overload(structs[s]!.methods, first, args, "", expected)
                 if sig.isMutating && !selfMutating {
@@ -11856,7 +12042,8 @@ struct Checker {
                 throw CheckError(
                     message: "'\(name)' has no initializer 'init(truncatingIfNeeded:)'", at: args[0].value.at, end: args[0].value.end)
             }
-            let t = try expr(args[0].value, truncating ? nil : target)
+            // (`Double(xs.reduce(0, +))` says nothing about the sum.)
+            let t = try expr(args[0].value, truncating || callsMethod(args[0].value) ? nil : target)
             if truncating && !isInteger(t) {
                 throw CheckError(
                     message: "'\(name)(truncatingIfNeeded:)' requires an integer, found '\(display(t))'",
@@ -12171,17 +12358,36 @@ struct Checker {
                 }
                 // An empty literal says nothing: the result might, or a
                 // closure's parameters.
-                if hint == nil && saysNothing(probe) {
+                // (The bounds of `1...6` can be of any type of number.)
+                let range = isLiteralRange(probe)
+                if hint == nil && (range || saysNothing(probe)) {
                     if let r = g.ret, let want = expected {
                         var told = bound
                         if (try? unify(r, want, names, &told)) != nil {
                             hint = partialType(p, told, names)
                         }
                     }
-                    if hint == nil {
+                    if range {
+                        var bounds: Ty? = nil
+                        if let h = hint, case .named(let n) = h {
+                            bounds = typeMembers[n]?.params["Bound"]
+                        }
+                        if bounds.map({ isNumeric($0) }) != true {
+                            hint = nil
+                        }
+                    } else if hint == nil {
                         resolveSelf = savedSelf
                         empty = empty ?? probe
                         continue
+                    }
+                }
+                // `mapped(xs) { .some($0) }`: the result says it.
+                if closures, let h = hint, hasUnknown(h), givesImplicitMember(probe), let r = g.ret,
+                    let want = withoutOptionals(expected)
+                {
+                    var told = bound
+                    if (try? unify(r, want, names, &told)) != nil {
+                        hint = closureHint(p, told, names)
                     }
                 }
                 // `\.name` for a `KeyPath<T, V>`: `T` may be known.
@@ -12250,6 +12456,10 @@ struct Checker {
                 try unify(r, want, names, &bound)
             }
         }
+        // `run { 1 }` for a `() throws(E) -> T`: nothing throws.
+        for p in g.generics where bound[p.name] == nil && throwsParam(g, p.name) {
+            bound[p.name] = .named("Never")
+        }
         for p in g.generics {
             // The type that an `any P.Type` holds.
             if hasMetatypes, let t = bound[p.name], case .existential(let ps) = t,
@@ -12279,7 +12489,9 @@ struct Checker {
                 what = g.kind == "static" ? "static method" : g.kind == "init" ? "initializer" : "instance method"
             }
             let shown = g.kind == "init" ? "init(\(labelsText(paramLabels(g))))" : g.name
-            for c in p.constraints where !conforms(t, c) {
+            // (`any Error` is an `Error` itself.)
+            let isError = same(t, anyError) && throwsParam(g, p.name)
+            for c in p.constraints where !(isError && c == "Error") && !conforms(t, c) {
                 // The function gets what an `any P` holds, but not of
                 // `x as any P`.
                 var kept = false
@@ -12396,10 +12608,15 @@ struct Checker {
                     try unify(es[k], ts[k], names, &bound)
                 }
             }
-        case .function(let ps, let r, _):
-            if case .function(let tps, let tr2, _) = t, tps.count == ps.count {
+        case .function(let ps, let written, _):
+            if case .function(let tps, let tr2, let effects) = t, tps.count == ps.count {
                 for k in 0..<ps.count {
                     try unify(ps[k], tps[k], names, &bound)
+                }
+                let (r, thrown) = splitThrows(written)
+                // (One that does not throw says nothing: any `E` will do.)
+                if throwsIn(effects), let e = thrown {
+                    try unify(e, errorIn(effects) ?? anyError, names, &bound)
                 }
                 try unify(r, tr2, names, &bound)
             }
@@ -12713,7 +12930,7 @@ struct Checker {
         if !info.inits.isEmpty || !generics.isEmpty {
             (args, labels) = try takingDefaults(info.inits + generics, args, labels, name, "init", false)
         }
-        if !generics.isEmpty && takesGeneric(info.inits, "init", false, name, args, labels),
+        if !generics.isEmpty && takesGeneric(info.inits, "init", false, name, args, labels, nil),
             let sig = try genericMethodCall(name, "init", false, args, labels, nil)
         {
             if dynamic {
@@ -12806,7 +13023,7 @@ struct Checker {
         }
         cands += genericCandidates(t, name, true)
         let (args, labels) = try takingDefaults(cands, args, labels, t, name, true)
-        let isGeneric = takesGeneric(structs[t]!.staticMethods, name, true, t, args, labels)
+        let isGeneric = takesGeneric(structs[t]!.staticMethods, name, true, t, args, labels, expected)
         for first in structs[t]!.staticMethods where first.name == name && first.labels == labels && !isGeneric {
             let sig = try overload(structs[t]!.staticMethods, first, args, "", expected)
             try checkArgs(args, sig)
@@ -12871,7 +13088,7 @@ struct Checker {
         let base = isInit ? "init" : name
         cands += genericCandidates(p, base, false)
         let (args, labels) = try takingDefaults(cands, args, labels, p, base, false)
-        if takesGeneric(candidates, base, false, p, args, labels),
+        if takesGeneric(candidates, base, false, p, args, labels, nil),
             let sig = try genericMethodCall(p, base, false, args, labels, nil)
         {
             if own == nil {
@@ -12911,6 +13128,9 @@ struct Checker {
     }
 
     mutating func methodCall(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty? = nil) throws -> Ty {
+        if let range = literalBounds(recv, name, args, labels) {
+            return try redirectMethod(range, name, args, labels, expected)
+        }
         if let t = try extensionCall(recv, name, args, labels, expected) {
             return t
         }
@@ -13096,7 +13316,7 @@ struct Checker {
         for first in info.methods where first.name == name {
             named = true
             if first.labels == labels {
-                if takesGeneric(info.methods, name, false, s, args, labels) {
+                if takesGeneric(info.methods, name, false, s, args, labels, expected) {
                     break
                 }
                 let sig = try overload(info.methods, first, args, "", expected)

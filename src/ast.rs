@@ -23,8 +23,8 @@ pub enum Composite {
     Array(Type),
     Dict(Type, Type),
     /// A function type: parameter types, result type, whether it
-    /// `throws` and whether it is `async`.
-    Func(Vec<Type>, Type, bool, bool),
+    /// `throws`, whether it is `async`, and the `E` of `throws(E)`.
+    Func(Vec<Type>, Type, bool, bool, Option<Type>),
     /// `any P & Q`: the protocols, sorted.
     Existential(Vec<String>),
     /// `UnsafeMutablePointer<T>` (mutable) or `UnsafePointer<T>`.
@@ -169,14 +169,38 @@ impl Type {
 
     /// A function type that may be `throws` and `async`.
     pub fn func_effects(params: Vec<Type>, ret: Type, throws: bool, is_async: bool) -> Type {
-        Type::Func(intern(Composite::Func(params, ret.as_result(), throws, is_async)))
+        Type::Func(intern(Composite::Func(params, ret.as_result(), throws, is_async, None)))
+    }
+
+    /// `any Error`
+    pub fn any_error() -> Type {
+        Type::Existential(intern(Composite::Existential(vec!["Error".into()])))
+    }
+
+    /// This function type with errors of type `error` only. (All errors look
+    /// alike at run time: an `any Error`.)
+    pub fn with_error(self, error: Option<Type>) -> Type {
+        let Some((params, ret)) = self.func_parts() else { return self };
+        let error = error.filter(|t| self.func_throws() && *t != Type::any_error());
+        Type::Func(intern(Composite::Func(params, ret, self.func_throws(), self.func_is_async(), error)))
+    }
+
+    /// The `E` of a `throws(E)` function type.
+    pub fn func_error(self) -> Option<Type> {
+        match self {
+            Type::Func(id) => COMPOSITES.with(|all| match &all.borrow()[id.0 as usize] {
+                Composite::Func(.., error) => *error,
+                _ => None,
+            }),
+            _ => None,
+        }
     }
 
     /// Whether this is an `async` function type.
     pub fn func_is_async(self) -> bool {
         match self {
             Type::Func(id) => {
-                COMPOSITES.with(|all| matches!(&all.borrow()[id.0 as usize], Composite::Func(_, _, _, true)))
+                COMPOSITES.with(|all| matches!(&all.borrow()[id.0 as usize], Composite::Func(_, _, _, true, _)))
             }
             _ => false,
         }
@@ -186,7 +210,7 @@ impl Type {
     pub fn func_throws(self) -> bool {
         match self {
             Type::Func(id) => {
-                COMPOSITES.with(|all| matches!(&all.borrow()[id.0 as usize], Composite::Func(_, _, true, _)))
+                COMPOSITES.with(|all| matches!(&all.borrow()[id.0 as usize], Composite::Func(_, _, true, ..)))
             }
             _ => false,
         }
@@ -211,7 +235,9 @@ impl Type {
             return es.iter().any(|(_, e)| e.mentions(t));
         }
         if let Some((ps, r)) = self.func_parts() {
-            return ps.into_iter().any(|p| p.mentions(t)) || r.mentions(t);
+            return ps.into_iter().any(|p| p.mentions(t))
+                || r.mentions(t)
+                || self.func_error().is_some_and(|e| e.mentions(t));
         }
         false
     }
@@ -433,7 +459,11 @@ impl fmt::Display for Type {
                 let ps: Vec<String> = ps.iter().map(|p| p.to_string()).collect();
                 let r = if r == Type::Void { "()".to_string() } else { r.to_string() };
                 let is_async = if self.func_is_async() { " async" } else { "" };
-                let throws = if self.func_throws() { " throws" } else { "" };
+                let throws = match self.func_error() {
+                    Some(e) => format!(" throws({e})"),
+                    None if self.func_throws() => " throws".into(),
+                    None => String::new(),
+                };
                 return write!(f, "({}){is_async}{throws} -> {r}", ps.join(", "));
             }
             Type::Dict(_) => {
@@ -480,8 +510,8 @@ pub enum TypeRefKind {
     Array(Box<TypeRef>),
     Dict(Box<TypeRef>, Box<TypeRef>),
     /// `(A, B) -> R`, `(A, B) throws -> R` (the first flag) or
-    /// `(A, B) async -> R` (the second).
-    Func(Vec<TypeRef>, Box<TypeRef>, bool, bool),
+    /// `(A, B) async -> R` (the second); the last is the `E` of `throws(E)`.
+    Func(Vec<TypeRef>, Box<TypeRef>, bool, bool, Option<Box<TypeRef>>),
     /// `Stack<Int>`: a generic type with its arguments.
     Generic(String, Vec<TypeRef>),
     /// `Stack<Int>.Node`: a member type (`T.Item` is a name).
@@ -745,6 +775,8 @@ pub struct Closure {
     pub ret: Option<TypeRef>,
     /// Written `throws`, or (after type checking) a body that throws.
     pub throws: bool,
+    /// The `E` of `{ () throws(E) in ... }`.
+    pub error: Option<TypeRef>,
     /// Written `async`, or (after type checking) an async closure.
     pub is_async: bool,
     /// Written after the call's parentheses: `f(x) { ... }`. Such a
@@ -785,6 +817,7 @@ impl Closure {
             captures: Vec::new(),
             param_types: Vec::new(),
             ret_type: Type::Unknown,
+            error: None,
         }
     }
 }

@@ -274,7 +274,9 @@ func __c{n}({own}) {effects}{result}{{
                 TypeRefKind::Optional(i, _) | TypeRefKind::Array(i) | TypeRefKind::Member(i, _) => has(i, names),
                 TypeRefKind::Dict(k, v) => has(k, names) || has(v, names),
                 TypeRefKind::Tuple(es) => es.iter().any(|(_, t)| has(t, names)),
-                TypeRefKind::Func(ps, r, ..) => ps.iter().any(|p| has(p, names)) || has(r, names),
+                TypeRefKind::Func(ps, r, .., e) => {
+                    ps.iter().any(|p| has(p, names)) || has(r, names) || e.as_ref().is_some_and(|e| has(e, names))
+                }
                 TypeRefKind::Generic(_, args) => args.iter().any(|a| has(a, names)),
                 // (Another type for each `Self`.)
                 TypeRefKind::Opaque(..) => true,

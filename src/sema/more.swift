@@ -393,3 +393,133 @@ struct LazySequence<Base: Sequence>: Sequence {
 func __tsLazy<S: Sequence>(_ base: S) -> LazySequence<S> {
     return LazySequence<S>(base)
 }
+// Random numbers from a generator, the same ones as Swift makes from it.
+protocol RandomNumberGenerator {
+    mutating func next() -> UInt64
+}
+extension RandomNumberGenerator {
+    mutating func next<T: FixedWidthInteger & UnsignedInteger>() -> T {
+        let x: UInt64 = next()
+        return T(truncatingIfNeeded: x)
+    }
+    mutating func next<T: FixedWidthInteger & UnsignedInteger>(upperBound: T) -> T {
+        precondition(upperBound != 0, "upperBound cannot be zero.")
+        let x: UInt64 = next()
+        var m = T(truncatingIfNeeded: x).multipliedFullWidth(by: upperBound)
+        if m.low < upperBound {
+            let t = (0 &- upperBound) % upperBound
+            while m.low < t {
+                let again: UInt64 = next()
+                m = T(truncatingIfNeeded: again).multipliedFullWidth(by: upperBound)
+            }
+        }
+        return m.high
+    }
+}
+struct SystemRandomNumberGenerator: RandomNumberGenerator {
+    mutating func next() -> UInt64 {
+        return __tsRandomNext()
+    }
+}
+func __tsRandomIn<T: FixedWidthInteger, G: RandomNumberGenerator>(_ range: Range<T>, using g: inout G) -> T {
+    precondition(range.lowerBound < range.upperBound, "Can't get random value with an empty range")
+    let span = T.Magnitude(truncatingIfNeeded: range.upperBound &- range.lowerBound)
+    return range.lowerBound &+ T(truncatingIfNeeded: g.next(upperBound: span))
+}
+func __tsRandomIn<T: FixedWidthInteger, G: RandomNumberGenerator>(_ range: ClosedRange<T>, using g: inout G) -> T {
+    let low = range.lowerBound
+    let span = T.Magnitude(truncatingIfNeeded: range.upperBound &- low)
+    if span &+ 1 == 0 {
+        let x: UInt64 = g.next()
+        return T(truncatingIfNeeded: x)
+    }
+    return low &+ T(truncatingIfNeeded: g.next(upperBound: span + 1))
+}
+func __tsRandomDoubleIn<G: RandomNumberGenerator>(_ range: Range<Double>, using g: inout G) -> Double {
+    let (low, high) = (range.lowerBound, range.upperBound)
+    precondition(low < high, "Can't get random value with an empty range")
+    precondition((high - low).isFinite, "There is no uniform distribution on an infinite range")
+    while true {
+        let x: UInt64 = g.next()
+        let r = (high - low) * (Double(x & (1 << 53 - 1)) * (Double.ulpOfOne / 2)) + low
+        if r != high {
+            return r
+        }
+    }
+}
+func __tsRandomDoubleIn<G: RandomNumberGenerator>(_ range: ClosedRange<Double>, using g: inout G) -> Double {
+    let (low, high) = (range.lowerBound, range.upperBound)
+    precondition((high - low).isFinite, "There is no uniform distribution on an infinite range")
+    let most: UInt64 = 1 << 53
+    let x = g.next(upperBound: most + 1)
+    return x == most ? high : (high - low) * (Double(x) * (Double.ulpOfOne / 2)) + low
+}
+func __tsRandomFloatIn<G: RandomNumberGenerator>(_ range: Range<Float>, using g: inout G) -> Float {
+    let (low, high) = (range.lowerBound, range.upperBound)
+    precondition(low < high, "Can't get random value with an empty range")
+    precondition((high - low).isFinite, "There is no uniform distribution on an infinite range")
+    while true {
+        let x: UInt64 = g.next()
+        let r = (high - low) * (Float(x & (1 << 24 - 1)) * (Float.ulpOfOne / 2)) + low
+        if r != high {
+            return r
+        }
+    }
+}
+func __tsRandomFloatIn<G: RandomNumberGenerator>(_ range: ClosedRange<Float>, using g: inout G) -> Float {
+    let (low, high) = (range.lowerBound, range.upperBound)
+    precondition((high - low).isFinite, "There is no uniform distribution on an infinite range")
+    let most: UInt32 = 1 << 24
+    let x = g.next(upperBound: most + 1)
+    return x == most ? high : (high - low) * (Float(x) * (Float.ulpOfOne / 2)) + low
+}
+func __tsRandomBool<G: RandomNumberGenerator>(using g: inout G) -> Bool {
+    let x: UInt64 = g.next()
+    return (x >> 17) & 1 == 0
+}
+func __Array_shuffle<T, G: RandomNumberGenerator>(_ xs: inout [T], using g: inout G) {
+    var left = xs.count
+    var i = 0
+    while left > 1 {
+        xs.swapAt(i, i + __tsRandomIn(0..<left, using: &g))
+        left -= 1
+        i += 1
+    }
+}
+func __Array_shuffled<T, G: RandomNumberGenerator>(_ xs: [T], using g: inout G) -> [T] {
+    var all = xs
+    __Array_shuffle(&all, using: &g)
+    return all
+}
+func __Array_randomElement<T, G: RandomNumberGenerator>(_ xs: [T], using g: inout G) -> T? {
+    return xs.isEmpty ? nil : xs[__tsRandomIn(0..<xs.count, using: &g)]
+}
+func __Dictionary_randomElement<K, V, G: RandomNumberGenerator>(
+    _ d: [K: V], using g: inout G
+) -> (key: K, value: V)? {
+    return __Array_randomElement(Array(d), using: &g)
+}
+func __String_randomElement<G: RandomNumberGenerator>(_ s: String, using g: inout G) -> Character? {
+    return __Array_randomElement(Array(s), using: &g)
+}
+extension Set {
+    func randomElement<G: RandomNumberGenerator>(using g: inout G) -> Element? {
+        return __Array_randomElement(Array(self), using: &g)
+    }
+}
+extension Range where Bound == Int {
+    func randomElement<G: RandomNumberGenerator>(using g: inout G) -> Int? {
+        return isEmpty ? nil : __tsRandomIn(self, using: &g)
+    }
+    func shuffled<G: RandomNumberGenerator>(using g: inout G) -> [Int] {
+        return __Array_shuffled(Array(self), using: &g)
+    }
+}
+extension ClosedRange where Bound == Int {
+    func randomElement<G: RandomNumberGenerator>(using g: inout G) -> Int? {
+        return __tsRandomIn(self, using: &g)
+    }
+    func shuffled<G: RandomNumberGenerator>(using g: inout G) -> [Int] {
+        return __Array_shuffled(Array(self), using: &g)
+    }
+}

@@ -95,12 +95,17 @@ impl Checker {
             Some((b, _)) if *b == s => best.push((s, sig)),
             _ => *best = vec![(s, sig)],
         };
+        // (`"a" + part` is a `String`, which the library's operators of
+        // `Substring` and of collections are not to change.)
+        let text = operands[0].ty.filter(|t| *t == Type::String);
         for sig in found {
             let mut given = arguments(args, operands, &sig.inouts, &sig.passing);
             match self.check_args(&mut given, &sig) {
                 Ok(()) => {
-                    let fits = expected.is_none_or(|t| self.convertible(sig.ret, t));
-                    if fits || expected.is_none() {
+                    if expected
+                        .or(text.filter(|_| super::stdlib::is_library(sig.decl)))
+                        .is_none_or(|t| self.convertible(sig.ret, t))
+                    {
                         add((score(&sig), true), sig, &mut best);
                     } else {
                         errors.push((sig, None));
@@ -115,13 +120,19 @@ impl Checker {
             for sig in self.generic_operators(&name, &key, operands, args, expected, at) {
                 let mut given = arguments(args, operands, &sig.inouts, &sig.passing);
                 match self.check_args(&mut given, &sig) {
+                    // (One of the library's leaves room for Swift's own.)
+                    Ok(())
+                        if super::stdlib::is_library(sig.decl)
+                            && expected.or(text).is_some_and(|t| !self.convertible(sig.ret, t)) => {}
                     Ok(()) => add((score(&sig), false), sig, &mut best),
                     Err(d) => errors.push((sig, Some(d))),
                 }
             }
         }
-        if best.is_empty() && errors.len() == 1 && errors[0].1.is_none() {
+        if best.is_empty() && errors.len() == 1 && errors[0].1.is_none() && !super::stdlib::is_library(errors[0].0.decl)
+        {
             // The only one gives another type, which is for the caller to say.
+            // (One of the library's leaves room for Swift's own.)
             best.push(((0, true), errors.pop().unwrap().0));
         }
         if best.len() > 1 {

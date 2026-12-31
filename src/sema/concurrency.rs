@@ -2035,6 +2035,7 @@ impl Checker {
             captures: Vec::new(),
             param_types: Vec::new(),
             ret_type: Type::Void,
+            error: None,
         };
         let mut operation = Expr::new(ExprKind::Closure(Box::new(closure)), span);
         let mut checked = self.expr(&mut operation.clone(), None);
@@ -2113,6 +2114,41 @@ impl Checker {
 
     pub(super) fn is_clock_instant(&mut self, e: &Expr) -> bool {
         plain_expr(e) && self.expr(&mut e.clone(), None).is_ok_and(|t| self.is_instant(t))
+    }
+
+    /// Whether `t` is Foundation's `Date`.
+    pub(super) fn is_date(&self, t: Type) -> bool {
+        let Type::Struct(id) = t else { return false };
+        self.struct_info(id).name == "Date" && self.type_places.get("Date").is_some_and(|p| stdlib::is_library(*p))
+    }
+
+    /// Whether `e` is a time that `+=` moves with the library's `+`.
+    pub(super) fn is_moment(&mut self, e: &Expr) -> bool {
+        plain_expr(e) && self.expr(&mut e.clone(), None).is_ok_and(|t| self.is_instant(t) || self.is_date(t))
+    }
+
+    /// `(1...9).contains(x)` for an `x` of another type than `Int`: the
+    /// bounds are of that type.
+    pub(super) fn literal_bounds(&mut self, recv: &mut Expr, name: &str, whole: &[Arg]) {
+        let [Arg { label: None, value }] = whole else { return };
+        if name != "contains" || !is_literal_range(recv) || !plain_expr(value) {
+            return;
+        }
+        let Ok(t) = self.expr(&mut value.clone(), None) else { return };
+        if !t.is_numeric() || t == Type::Int {
+            return;
+        }
+        if let ExprKind::Paren(inner) = &mut recv.kind {
+            return self.literal_bounds(inner, name, whole);
+        }
+        let ExprKind::Call { args, .. } = &mut recv.kind else { return };
+        for a in args {
+            let span = a.value.span;
+            let bound = std::mem::replace(&mut a.value, Expr::new(ExprKind::Nil, span));
+            let ty = TypeRef { kind: TypeRefKind::Name(t.to_string()), span };
+            let kind = ExprKind::Cast { value: Box::new(bound), kind: CastKind::As, ty, target: Type::Unknown };
+            a.value = Expr::new(kind, span);
+        }
     }
 
     /// `.seconds(1)` in `clock.now + .seconds(1)` is a `Duration`.

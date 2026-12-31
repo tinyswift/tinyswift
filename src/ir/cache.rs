@@ -255,8 +255,9 @@ impl Labels {
                     l.write(&mut w, *k);
                     l.write(&mut w, *v);
                 }
-                Composite::Func(params, ret, throws, is_async) => {
-                    w.u64(4 | (*throws as u64) << 3 | (*is_async as u64) << 4);
+                Composite::Func(params, ret, throws, is_async, error) => {
+                    w.u64(4 | (*throws as u64) << 3 | (*is_async as u64) << 4 | (error.is_some() as u64) << 5);
+                    error.iter().for_each(|t| l.write(&mut w, *t));
                     l.write(&mut w, *ret);
                     params.iter().for_each(|t| l.write(&mut w, *t));
                 }

@@ -267,9 +267,13 @@ fn type_sexpr(t: &TypeRef) -> String {
         }
         TypeRefKind::Array(x) => format!("(array {})", type_sexpr(x)),
         TypeRefKind::Dict(k, v) => format!("(dict {} {})", type_sexpr(k), type_sexpr(v)),
-        TypeRefKind::Func(ps, r, throws, is_async) => {
+        TypeRefKind::Func(ps, r, throws, is_async, error) => {
             let is_async = if *is_async { " async" } else { "" };
-            format!("(func{is_async}{}{} -> {})", if *throws { " throws" } else { "" }, list(ps), type_sexpr(r))
+            let result = match error {
+                Some(e) => format!("(generic throws {} {})", type_sexpr(e), type_sexpr(r)),
+                None => type_sexpr(r),
+            };
+            format!("(func{is_async}{}{} -> {result})", if *throws { " throws" } else { "" }, list(ps))
         }
         TypeRefKind::Generic(n, args) => format!("(generic {n}{})", list(args)),
         TypeRefKind::Member(t, m) => format!("(member {} {m})", type_sexpr(t)),

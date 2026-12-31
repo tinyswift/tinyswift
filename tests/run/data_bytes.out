@@ -1,0 +1,26 @@
+4 bytes 4 1 250 1 250
+[1, 20, 3, 250, 7, 8, 9, 10]
+2 5 3 [3, 250, 7] true
+[1, 20] 0
+true 1 byte 0 bytes
+SGVsbG8sIFdvcmxkIQ==
+ 
+Zg== f
+Zm8= fo
+Zm9v foo
+Zm9vYg== foob
+Zm9vYmE= fooba
+Zm9vYmFy foobar
+true true
+not text
+Hello, World!
+Hello
+1129 true 5
+6 10
+48 65 6c 6c
+308 [1, 3, 7, 8, 9, 10, 20, 250]
+2 1
+[20, 3, 7, 8, 9, 10]
+[1, 99, 1, 1, 7, 8, 9, 10] [1, 99, 1, 1, 7, 8, 9, 10, 4]
+true 13 2
+Encountered Data is not valid Base64.

@@ -39,8 +39,10 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let (more, more_collections, buffers) = crate::sema::more::uses(&tokens);
     let task_locals = wrappers::uses_task_locals(&tokens);
     let async_sequences = tokens.iter().any(|t| crate::sema::ASYNC_SEQUENCES.contains(&word_of(t)));
-    let collections =
-        more_collections || buffers || tokens.iter().any(|t| crate::sema::COLLECTIONS.contains(&word_of(t)));
+    let collections = more_collections
+        || buffers
+        || crate::sema::more::uses_data(&tokens)
+        || tokens.iter().any(|t| crate::sema::COLLECTIONS.contains(&word_of(t)));
     let (mut access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
@@ -1190,6 +1192,9 @@ struct Parser {
     saw_replaced_self: bool,
 }
 
+/// The parameters, the result, `throws(E)` and `async` before a closure's `in`.
+type ClosureHeader = (Vec<(String, Option<TypeRef>, Span)>, Option<TypeRef>, Option<Option<TypeRef>>, bool);
+
 impl Parser {
     /// Runs `f` with trailing closures allowed or not.
     fn trailing<T>(&mut self, allowed: bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -1940,7 +1945,7 @@ impl Parser {
                 TypeRefKind::Func(params, ..) if autoclosure && !params.is_empty() => {
                     "argument type of '@autoclosure' parameter must be '()'"
                 }
-                TypeRefKind::Func(_, _, _, false) if concurrent => {
+                TypeRefKind::Func(_, _, _, false, _) if concurrent => {
                     "cannot use '@concurrent' on non-async function type"
                 }
                 TypeRefKind::Func(..) => return Ok(t),
@@ -2005,10 +2010,10 @@ impl Parser {
             if is_async {
                 self.bump();
             }
-            let throws = matches!(self.peek(), Tok::Ident(n) if n == "throws") && *self.peek_at(1) == Tok::Arrow;
-            if throws {
-                self.bump();
-            }
+            let word = matches!(self.peek(), Tok::Ident(n) if n == "throws");
+            let typed = word && *self.peek_at(1) == Tok::LParen && !self.toks[self.pos + 1].space_before;
+            let throws = typed || word && *self.peek_at(1) == Tok::Arrow;
+            let error = if throws { self.throws_clause()?.flatten() } else { None };
             if self.eat(&Tok::Arrow) {
                 // `(A, B) -> R`
                 if let Some(at) = labeled {
@@ -2019,7 +2024,10 @@ impl Parser {
                 let ret = self.type_ref()?;
                 let span = start.to(ret.span);
                 let params = elems.into_iter().map(|(_, t)| t).collect();
-                return Ok(TypeRef { kind: TypeRefKind::Func(params, Box::new(ret), throws, is_async), span });
+                return Ok(TypeRef {
+                    kind: TypeRefKind::Func(params, Box::new(ret), throws, is_async, error.map(Box::new)),
+                    span,
+                });
             }
             if let Some(at) = unnamed {
                 return Err(Diagnostic::error(at, "tuple element cannot have two labels"));
@@ -6092,6 +6100,7 @@ impl Parser {
             captures: Vec::new(),
             param_types: Vec::new(),
             ret_type: Type::Unknown,
+            error: None,
         };
         Some(Expr::new(ExprKind::Closure(Box::new(c)), span))
     }
@@ -6603,14 +6612,15 @@ impl Parser {
         }
         let save = self.pos;
         let header =
-            if listed && self.eat(&Tok::In) { Some((Vec::new(), None, false, false)) } else { self.closure_header() };
+            if listed && self.eat(&Tok::In) { Some((Vec::new(), None, None, false)) } else { self.closure_header() };
         let (params, ret, throws, is_async, implicit_params) = match header {
             Some((params, ret, throws, is_async)) => (params, ret, throws, is_async, false),
             None => {
                 self.pos = save;
-                (Vec::new(), None, false, false, true)
+                (Vec::new(), None, None, false, true)
             }
         };
+        let (throws, error) = (throws.is_some(), throws.flatten());
         let saved = (self.loop_depth, self.switch_depth, std::mem::take(&mut self.labels), self.in_defer);
         (self.loop_depth, self.switch_depth, self.in_defer) = (0, 0, false);
         let outer_params = std::mem::take(&mut self.used_params);
@@ -6633,6 +6643,7 @@ impl Parser {
             captures: Vec::new(),
             param_types: Vec::new(),
             ret_type: Type::Unknown,
+            error,
         };
         Ok(Expr::new(ExprKind::Closure(Box::new(c)), start.to(self.prev_span())))
     }
@@ -6733,8 +6744,7 @@ impl Parser {
     }
 
     /// `(a: Int, b) -> R in` or `a, b in`; `None` if there is no header.
-    #[allow(clippy::type_complexity)]
-    fn closure_header(&mut self) -> Option<(Vec<(String, Option<TypeRef>, Span)>, Option<TypeRef>, bool, bool)> {
+    fn closure_header(&mut self) -> Option<ClosureHeader> {
         let mut params = Vec::new();
         let name = |p: &mut Self| -> Option<(String, Span)> {
             match p.peek().clone() {
@@ -6770,11 +6780,12 @@ impl Parser {
         if is_async {
             self.bump();
         }
-        let throws =
-            matches!(self.peek(), Tok::Ident(n) if n == "throws") && matches!(self.peek_at(1), Tok::Arrow | Tok::In);
-        if throws {
-            self.bump();
-        }
+        let word = matches!(self.peek(), Tok::Ident(n) if n == "throws");
+        let throws = if word && matches!(self.peek_at(1), Tok::Arrow | Tok::In | Tok::LParen) {
+            self.throws_clause().ok()?
+        } else {
+            None
+        };
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref().ok()?) } else { None };
         self.eat(&Tok::In).then_some((params, ret, throws, is_async))
     }

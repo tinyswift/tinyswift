@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Generates src/sema/cases.swift: upper and lower case beyond ASCII.
+"""Generates src/sema/cases.swift: upper and lower case beyond ASCII, and
+which characters are symbols.
 
 Run: python3 scripts/gen_cases.py > src/sema/cases.swift
 
@@ -7,7 +8,8 @@ A table is a string of records, whose numbers are written with digits from
 "0" on, 40 of them. A record of `ranges` is the first scalar (4 digits), how
 many there are (2), the distance between them (1), and what to add to each
 (4, plus a million). One of `more` is a scalar (4) and the up to three that
-stand for it (4 each).
+stand for it (4 each). A record of symbols is the first of a range (4) and
+how many there are (2).
 """
 import unicodedata as u
 
@@ -110,4 +112,46 @@ func __Text_cased(_ s: String, _ ranges: [UInt8], _ more: [UInt8]) -> String {
         out += String(Character(Unicode.Scalar(UInt32(to))!))
     }
     return out
+}""")
+
+
+def members(categories):
+    ranges = []
+    for cp in range(0x110000):
+        if u.category(chr(cp)) not in categories:
+            continue
+        if ranges and cp == sum(ranges[-1]) and ranges[-1][1] < 1599:
+            ranges[-1] = (ranges[-1][0], ranges[-1][1] + 1)
+        else:
+            ranges.append((cp, 1))
+    return "".join(digits(f, 4) + digits(n, 2) for f, n in ranges)
+
+
+for name, categories in [("isSymbol", ["Sm", "Sc", "Sk", "So"]), ("isCurrencySymbol", ["Sc"])]:
+    print("func __Character_get_%s(_ c: Character) -> Bool {" % name)
+    print('    return __tsCharacterIsIn(c, "%s")' % members(categories))
+    print("}")
+print("""func __tsCharacterIsIn(_ c: Character, _ ranges: String) -> Bool {
+    var value = 0
+    for u in c.unicodeScalars {
+        value = Int(u.value)
+        break
+    }
+    var first = 0
+    var n = 0
+    for b in ranges.utf8 {
+        first = first * 40 + Int(b) - 48
+        n += 1
+        if n == 6 {
+            if value < first / 1600 {
+                return false
+            }
+            if value < first / 1600 + first % 1600 {
+                return true
+            }
+            first = 0
+            n = 0
+        }
+    }
+    return false
 }""")

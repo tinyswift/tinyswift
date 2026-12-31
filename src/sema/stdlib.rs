@@ -298,26 +298,24 @@ func __tsIsMultiple(_ x: Int, of other: Int) -> Bool {
     }
     return x % other == 0
 }
-func __tsRadixString(_ value: Int, radix: Int = 10, uppercase: Bool = false) -> String {
+func __tsRadixString<T: BinaryInteger>(_ value: T, radix: Int = 10, uppercase: Bool = false) -> String {
     precondition(radix >= 2 && radix <= 36, "Radix must be between 2 and 36")
     let digits = Array(uppercase ? "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" : "0123456789abcdefghijklmnopqrstuvwxyz")
     if value == 0 {
         return "0"
     }
     var out: [Character] = []
-    var v = value
+    var v = UInt64(value.magnitude)
+    let by = UInt64(radix)
     while v != 0 {
-        let d = v % radix
-        out.append(digits[d < 0 ? -d : d])
-        v = v / radix
+        out.append(digits[Int(v % by)])
+        v /= by
     }
-    var s = value < 0 ? "-" : ""
-    var i = out.count - 1
-    while i >= 0 {
-        s.append(out[i])
-        i -= 1
+    if value < 0 {
+        out.append("-")
     }
-    return s
+    out.reverse()
+    return String(out)
 }
 func __tsBitsOf(_ x: UInt64, _ width: Int) -> UInt64 {
     return width == 64 ? x : x & ((UInt64(1) << UInt64(width)) - 1)
@@ -2702,33 +2700,66 @@ class FileManager {
         }
     }
 }
-struct Date: Comparable, CustomStringConvertible {
-    let timeIntervalSince1970: Double
+typealias TimeInterval = Double
+struct Date: Comparable, Hashable, CustomStringConvertible, Sendable {
+    let timeIntervalSinceReferenceDate: Double
     init() {
-        timeIntervalSince1970 = Double(__tsWallNanos()) / 1_000_000_000
+        timeIntervalSinceReferenceDate = Double(__tsWallNanos()) / 1_000_000_000 - 978_307_200
+    }
+    init(timeIntervalSinceReferenceDate: Double) {
+        self.timeIntervalSinceReferenceDate = timeIntervalSinceReferenceDate
     }
     init(timeIntervalSince1970: Double) {
-        self.timeIntervalSince1970 = timeIntervalSince1970
+        timeIntervalSinceReferenceDate = timeIntervalSince1970 - 978_307_200
     }
     init(timeIntervalSinceNow: Double) {
-        timeIntervalSince1970 = Double(__tsWallNanos()) / 1_000_000_000 + timeIntervalSinceNow
+        self.init(timeInterval: timeIntervalSinceNow, since: Date())
+    }
+    init(timeInterval: Double, since date: Date) {
+        timeIntervalSinceReferenceDate = date.timeIntervalSinceReferenceDate + timeInterval
+    }
+    static var now: Date { Date() }
+    static var distantPast: Date { Date(timeIntervalSinceReferenceDate: -63_114_076_800) }
+    static var distantFuture: Date { Date(timeIntervalSinceReferenceDate: 63_113_904_000) }
+    static var timeIntervalBetween1970AndReferenceDate: Double { 978_307_200 }
+    static var timeIntervalSinceReferenceDate: Double { Date().timeIntervalSinceReferenceDate }
+    var timeIntervalSince1970: Double {
+        return timeIntervalSinceReferenceDate + 978_307_200
     }
     var timeIntervalSinceNow: Double {
         return timeIntervalSince(Date())
     }
     func timeIntervalSince(_ date: Date) -> Double {
-        return timeIntervalSince1970 - date.timeIntervalSince1970
+        return timeIntervalSinceReferenceDate - date.timeIntervalSinceReferenceDate
     }
     func addingTimeInterval(_ interval: Double) -> Date {
-        return Date(timeIntervalSince1970: timeIntervalSince1970 + interval)
+        return Date(timeInterval: interval, since: self)
     }
-    static func == (a: Date, b: Date) -> Bool {
-        return a.timeIntervalSince1970 == b.timeIntervalSince1970
+    mutating func addTimeInterval(_ interval: Double) {
+        self = addingTimeInterval(interval)
+    }
+    func distance(to other: Date) -> Double {
+        return other.timeIntervalSince(self)
+    }
+    func advanced(by n: Double) -> Date {
+        return addingTimeInterval(n)
+    }
+    static func + (a: Date, b: Double) -> Date {
+        return a.addingTimeInterval(b)
+    }
+    static func - (a: Date, b: Double) -> Date {
+        return a.addingTimeInterval(-b)
     }
     static func < (a: Date, b: Date) -> Bool {
-        return a.timeIntervalSince1970 < b.timeIntervalSince1970
+        return a.timeIntervalSinceReferenceDate < b.timeIntervalSinceReferenceDate
     }
     var description: String {
+        return __text(" ", " +0000")
+    }
+    func ISO8601Format() -> String {
+        return __text("T", "Z")
+    }
+    func __text(_ between: String, _ end: String) -> String {
         var seconds = Int(timeIntervalSince1970)
         if Double(seconds) > timeIntervalSince1970 {
             seconds -= 1
@@ -2749,9 +2780,65 @@ struct Date: Comparable, CustomStringConvertible {
         let day = doy - (153 * mp + 2) / 5 + 1
         let month = mp < 10 ? mp + 3 : mp - 9
         let year = yoe + era * 400 + (month <= 2 ? 1 : 0)
-        let date = "\(year)-\(__tsTwoDigits(month))-\(__tsTwoDigits(day))"
+        let digits = "\(year)"
+        let zeros = String(repeating: "0", count: year < 0 ? 0 : max(0, 4 - digits.count))
+        let date = "\(zeros)\(digits)-\(__tsTwoDigits(month))-\(__tsTwoDigits(day))"
         let time = "\(__tsTwoDigits(rest / 3600)):\(__tsTwoDigits(rest / 60 % 60)):\(__tsTwoDigits(rest % 60))"
-        return date + " " + time + " +0000"
+        return date + between + time + end
+    }
+}
+// The date in `2024-02-29T12:30:00Z`, or with an offset such as `+02:00`.
+func __tsParseDate(_ text: String) -> Date? {
+    let all = Array(text.utf8)
+    func number(_ from: Int, _ count: Int) -> Int? {
+        if from + count > all.count {
+            return nil
+        }
+        var n = 0
+        for i in from..<from + count {
+            let d = Int(all[i]) - 48
+            if d < 0 || d > 9 {
+                return nil
+            }
+            n = n * 10 + d
+        }
+        return n
+    }
+    if all.count < 20 || all[4] != 45 || all[7] != 45 || all[10] != 84 || all[13] != 58 || all[16] != 58 {
+        return nil
+    }
+    guard let year = number(0, 4), let month = number(5, 2), let day = number(8, 2), let hour = number(11, 2),
+        let minute = number(14, 2), let second = number(17, 2)
+    else {
+        return nil
+    }
+    var offset = 0
+    if all[19] == 43 || all[19] == 45 {
+        let colon = all.count == 25 && all[22] == 58
+        guard colon || all.count == 24, let h = number(20, 2), let m = number(colon ? 23 : 22, 2) else {
+            return nil
+        }
+        offset = (h * 60 + m) * (all[19] == 43 ? 60 : -60)
+    } else if all[19] != 90 || all.count != 20 {
+        return nil
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+        return nil
+    }
+    let y = month <= 2 ? year - 1 : year
+    let era = (y >= 0 ? y : y - 399) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+    return Date(timeIntervalSince1970: Double(days * 86400 + hour * 3600 + minute * 60 + second - offset))
+}
+struct ISO8601DateFormatter {
+    init() {}
+    func string(from date: Date) -> String {
+        return date.ISO8601Format()
+    }
+    func date(from string: String) -> Date? {
+        return __tsParseDate(string)
     }
 }
 func __tsTwoDigits(_ n: Int) -> String {
@@ -2764,26 +2851,8 @@ func __tsTwoDigits(_ n: Int) -> String {
 const JSON: &str = include_str!("codable.swift");
 
 /// Foundation's `Data`.
-const FOUNDATION_DATA: &str = r#"struct Data: Equatable {
-    let _string: String
-    var count: Int { _string.utf8.count }
-    var isEmpty: Bool { _string.isEmpty }
-}
-extension Data {
-    init() {
-        self.init(_string: "")
-    }
-}
-func __tsStringFromData(_ d: Data) -> String? {
-    return d._string
-}
-func __tsDataOfString(_ s: String) -> Data? {
-    return Data(_string: s)
-}
-func __tsStringDecoding(_ d: Data) -> String {
-    return d._string
-}
-"#;
+const FOUNDATION_DATA: &str = include_str!("data.swift");
+const DATA_COLLECTION: &str = include_str!("data_collection.swift");
 
 /// Foundation's JSON coders.
 const FOUNDATION_JSON: &str = r#"class JSONEncoder {
@@ -2796,24 +2865,106 @@ const FOUNDATION_JSON: &str = r#"class JSONEncoder {
     enum KeyEncodingStrategy {
         case useDefaultKeys, convertToSnakeCase
     }
+    enum DateEncodingStrategy {
+        case deferredToDate, secondsSince1970, millisecondsSince1970, iso8601
+        var __way: Int {
+            switch self {
+            case .deferredToDate: return 0
+            case .secondsSince1970: return 1
+            case .millisecondsSince1970: return 2
+            case .iso8601: return 3
+            }
+        }
+    }
+    var dateEncodingStrategy = JSONEncoder.DateEncodingStrategy.deferredToDate
     var outputFormatting = JSONEncoder.OutputFormatting(rawValue: 0)
     var keyEncodingStrategy = JSONEncoder.KeyEncodingStrategy.useDefaultKeys
     init() {}
     func encode<T: Encodable>(_ value: T) throws -> Data {
-        let top = __JSONNode(nil, nil, snakeCase: keyEncodingStrategy == .convertToSnakeCase)
+        let top = __JSONNode(
+            nil, nil, snakeCase: keyEncodingStrategy == .convertToSnakeCase, dates: dateEncodingStrategy.__way)
         try value.encode(to: top)
-        return Data(_string: try __jsonText(top, value, outputFormatting.rawValue))
+        return Data(Array(try __jsonText(top, value, outputFormatting.rawValue).utf8))
     }
 }
 class JSONDecoder {
     enum KeyDecodingStrategy {
         case useDefaultKeys, convertFromSnakeCase
     }
+    enum DateDecodingStrategy {
+        case deferredToDate, secondsSince1970, millisecondsSince1970, iso8601
+        var __way: Int {
+            switch self {
+            case .deferredToDate: return 0
+            case .secondsSince1970: return 1
+            case .millisecondsSince1970: return 2
+            case .iso8601: return 3
+            }
+        }
+    }
+    var dateDecodingStrategy = JSONDecoder.DateDecodingStrategy.deferredToDate
     var keyDecodingStrategy = JSONDecoder.KeyDecodingStrategy.useDefaultKeys
     init() {}
     func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-        let value = try __jsonParse(data._string)
-        return try T(from: __JSONReader(value, nil, nil, camelCase: keyDecodingStrategy == .convertFromSnakeCase))
+        let value = try __jsonParse(__tsStringDecoding(data))
+        return try T(
+            from: __JSONReader(
+                value, nil, nil, camelCase: keyDecodingStrategy == .convertFromSnakeCase, dates: dateDecodingStrategy.__way))
+    }
+}
+extension Date: Encodable, Decodable {
+    init(from decoder: any Decoder) throws {
+        let way = __jsonReader(decoder).dates
+        if way == 3 {
+            guard let d = __tsParseDate(try String(from: decoder)) else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(
+                        codingPath: decoder.codingPath, debugDescription: "Expected date string to be ISO8601-formatted."))
+            }
+            self = d
+            return
+        }
+        let n = try Double(from: decoder)
+        self = way == 0
+            ? Date(timeIntervalSinceReferenceDate: n) : Date(timeIntervalSince1970: way == 1 ? n : n / 1000)
+    }
+    func encode(to encoder: any Encoder) throws {
+        switch __jsonNode(encoder).dates {
+        case 1:
+            try timeIntervalSince1970.encode(to: encoder)
+        case 2:
+            try (timeIntervalSince1970 * 1000).encode(to: encoder)
+        case 3:
+            try ISO8601Format().encode(to: encoder)
+        default:
+            try timeIntervalSinceReferenceDate.encode(to: encoder)
+        }
+    }
+}
+extension Data: Encodable, Decodable {
+    init(from decoder: any Decoder) throws {
+        guard let data = Data(base64Encoded: try String(from: decoder)) else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath, debugDescription: "Encountered Data is not valid Base64."))
+        }
+        self = data
+    }
+    func encode(to encoder: any Encoder) throws {
+        try base64EncodedString().encode(to: encoder)
+    }
+}
+extension UUID: Encodable, Decodable {
+    init(from decoder: any Decoder) throws {
+        guard let id = UUID(uuidString: try String(from: decoder)) else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath, debugDescription: "Attempted to decode UUID from invalid UUID string."))
+        }
+        self = id
+    }
+    func encode(to encoder: any Encoder) throws {
+        try uuidString.encode(to: encoder)
     }
 }
 "#;
@@ -2874,6 +3025,121 @@ func __tsWithLock<Value, R>(_ mutex: Mutex<Value>, _ body: (Mutex<Value>) throws
     }
     return try body(mutex)
 }
+struct AtomicLoadOrdering {
+    static var relaxed: AtomicLoadOrdering { AtomicLoadOrdering() }
+    static var acquiring: AtomicLoadOrdering { AtomicLoadOrdering() }
+    static var sequentiallyConsistent: AtomicLoadOrdering { AtomicLoadOrdering() }
+}
+struct AtomicStoreOrdering {
+    static var relaxed: AtomicStoreOrdering { AtomicStoreOrdering() }
+    static var releasing: AtomicStoreOrdering { AtomicStoreOrdering() }
+    static var sequentiallyConsistent: AtomicStoreOrdering { AtomicStoreOrdering() }
+}
+struct AtomicUpdateOrdering {
+    static var relaxed: AtomicUpdateOrdering { AtomicUpdateOrdering() }
+    static var acquiring: AtomicUpdateOrdering { AtomicUpdateOrdering() }
+    static var releasing: AtomicUpdateOrdering { AtomicUpdateOrdering() }
+    static var acquiringAndReleasing: AtomicUpdateOrdering { AtomicUpdateOrdering() }
+    static var sequentiallyConsistent: AtomicUpdateOrdering { AtomicUpdateOrdering() }
+}
+// (A mutex does more than any ordering asks for.)
+final class Atomic<Value> {
+    let __mutex: Mutex<Value>
+    init(_ initialValue: Value) {
+        __mutex = Mutex<Value>(initialValue)
+    }
+    func __change(_ to: (Value) -> Value) -> (oldValue: Value, newValue: Value) {
+        return __mutex.withLock { v in
+            let old = v
+            v = to(old)
+            return (oldValue: old, newValue: v)
+        }
+    }
+    func load(ordering: AtomicLoadOrdering) -> Value {
+        return __mutex.withLock { v in v }
+    }
+    func store(_ desired: Value, ordering: AtomicStoreOrdering) {
+        __mutex.withLock { v in v = desired }
+    }
+    func exchange(_ desired: Value, ordering: AtomicUpdateOrdering) -> Value {
+        return __change { _ in desired }.oldValue
+    }
+}
+extension Atomic where Value: Equatable {
+    func compareExchange(
+        expected: Value, desired: Value, ordering: AtomicUpdateOrdering
+    ) -> (exchanged: Bool, original: Value) {
+        let old = __change { $0 == expected ? desired : $0 }.oldValue
+        return (exchanged: old == expected, original: old)
+    }
+    func compareExchange(
+        expected: Value, desired: Value, successOrdering: AtomicUpdateOrdering, failureOrdering: AtomicLoadOrdering
+    ) -> (exchanged: Bool, original: Value) {
+        return compareExchange(expected: expected, desired: desired, ordering: successOrdering)
+    }
+    func weakCompareExchange(
+        expected: Value, desired: Value, ordering: AtomicUpdateOrdering
+    ) -> (exchanged: Bool, original: Value) {
+        return compareExchange(expected: expected, desired: desired, ordering: ordering)
+    }
+    func weakCompareExchange(
+        expected: Value, desired: Value, successOrdering: AtomicUpdateOrdering, failureOrdering: AtomicLoadOrdering
+    ) -> (exchanged: Bool, original: Value) {
+        return compareExchange(expected: expected, desired: desired, ordering: successOrdering)
+    }
+}
+extension Atomic where Value: FixedWidthInteger {
+    @discardableResult
+    func wrappingAdd(_ x: Value, ordering: AtomicUpdateOrdering) -> (oldValue: Value, newValue: Value) {
+        return __change { $0 &+ x }
+    }
+    @discardableResult
+    func wrappingSubtract(_ x: Value, ordering: AtomicUpdateOrdering) -> (oldValue: Value, newValue: Value) {
+        return __change { $0 &- x }
+    }
+    @discardableResult
+    func add(_ x: Value, ordering: AtomicUpdateOrdering) -> (oldValue: Value, newValue: Value) {
+        return __change { $0 + x }
+    }
+    @discardableResult
+    func subtract(_ x: Value, ordering: AtomicUpdateOrdering) -> (oldValue: Value, newValue: Value) {
+        return __change { $0 - x }
+    }
+    @discardableResult
+    func min(_ x: Value, ordering: AtomicUpdateOrdering) -> (oldValue: Value, newValue: Value) {
+        return __change { $0 < x ? $0 : x }
+    }
+    @discardableResult
+    func max(_ x: Value, ordering: AtomicUpdateOrdering) -> (oldValue: Value, newValue: Value) {
+        return __change { $0 > x ? $0 : x }
+    }
+    @discardableResult
+    func bitwiseAnd(_ x: Value, ordering: AtomicUpdateOrdering) -> (oldValue: Value, newValue: Value) {
+        return __change { $0 & x }
+    }
+    @discardableResult
+    func bitwiseOr(_ x: Value, ordering: AtomicUpdateOrdering) -> (oldValue: Value, newValue: Value) {
+        return __change { $0 | x }
+    }
+    @discardableResult
+    func bitwiseXor(_ x: Value, ordering: AtomicUpdateOrdering) -> (oldValue: Value, newValue: Value) {
+        return __change { $0 ^ x }
+    }
+}
+extension Atomic where Value == Bool {
+    @discardableResult
+    func logicalAnd(_ x: Bool, ordering: AtomicUpdateOrdering) -> (oldValue: Bool, newValue: Bool) {
+        return __change { $0 && x }
+    }
+    @discardableResult
+    func logicalOr(_ x: Bool, ordering: AtomicUpdateOrdering) -> (oldValue: Bool, newValue: Bool) {
+        return __change { $0 || x }
+    }
+    @discardableResult
+    func logicalXor(_ x: Bool, ordering: AtomicUpdateOrdering) -> (oldValue: Bool, newValue: Bool) {
+        return __change { $0 != x }
+    }
+}
 "#;
 
 /// Whether a declaration at `span` is part of the library.
@@ -2904,6 +3170,9 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
         }
         if program.buffers {
             sources.push(BUFFERS);
+        }
+        if foundation {
+            sources.push(DATA_COLLECTION);
         }
     }
     if conforms_to_numbers(program) {
@@ -3001,7 +3270,10 @@ pub(super) fn add_library(program: &mut Program, own: &std::collections::HashSet
         }
         Item::Extension(e) => {
             let gone = |p: &(String, crate::diag::Span)| replaced.contains(&p.0);
-            !replaced.contains(&e.target) && (e.conforms.is_empty() || !e.conforms.iter().all(gone))
+            // (`own` can hold parts of the library that are there already.)
+            !replaced.contains(&e.target)
+                && !(e.target == "Data" && own.contains("Data"))
+                && (e.conforms.is_empty() || !e.conforms.iter().all(gone))
         }
         _ => item_name(i).is_none_or(|n| !own.contains(n.split('.').next().unwrap_or(n))),
     }));
@@ -3084,6 +3356,7 @@ pub(super) fn sources() -> String {
         ("format", FORMAT),
         ("json", JSON),
         ("foundationData", FOUNDATION_DATA),
+        ("dataCollection", DATA_COLLECTION),
         ("foundationJSON", FOUNDATION_JSON),
         ("volatile", VOLATILE),
         ("synchronization", SYNCHRONIZATION),
@@ -3151,27 +3424,17 @@ pub(super) fn own_names(program: &Program) -> std::collections::HashSet<String> 
 pub(super) fn foundation_call(e: &mut Expr) -> Result<()> {
     let ExprKind::Call { callee, args, target } = &mut e.kind else { return Ok(()) };
     let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
-    // `Data(s.utf8)` and `String(data: d, encoding: .utf8)` (sema's
+    // `String(data: d, encoding: .utf8)` (sema's
     // `bytes_call` does `String(decoding: d, as: UTF8.self)`).
     if let Callee::Name(n, span) = callee {
         let simple = match (n.as_str(), labels.as_slice()) {
-            ("Data", [None]) => match &args[0].value.kind {
-                ExprKind::Member(_, m, _) if m == "utf8" => Some(("Data", Some("_string"))),
-                _ => None,
-            },
-            ("String", [Some("data"), Some("encoding")]) => Some(("__tsStringFromData", None)),
+            ("String", [Some("data"), Some("encoding")]) => Some("__tsStringFromData"),
             _ => None,
         };
-        if let Some((func, label)) = simple {
+        if let Some(func) = simple {
             let span = *span;
             args.truncate(1);
-            let a = &mut args[0];
-            if let ExprKind::Member(base, m, _) = &mut a.value.kind
-                && m == "utf8"
-            {
-                a.value = std::mem::replace(&mut **base, Expr::new(ExprKind::Nil, span));
-            }
-            a.label = label.map(str::to_string);
+            args[0].label = None;
             *callee = Callee::Name(func.to_string(), span);
             *target = CallTarget::Unresolved;
             return Ok(());

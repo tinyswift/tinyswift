@@ -235,6 +235,8 @@ struct Closure {
     var mainActor = false
     // Written `throws`.
     var throws = false
+    // The `E` of `{ () throws(E) in ... }`.
+    var error: TypeRef? = nil
     // Written `async`.
     var isAsync = false
     // Written after the call's parentheses: `f(x) { ... }`.
@@ -527,6 +529,7 @@ let moreNames = [
     "AnyHashable", "TextOutputStream", "MemoryLayout", "Identifiable", "ObjectIdentifier", "AnyIterator", "AnySequence", "IteratorSequence",
     "UnfoldSequence", "UnfoldFirstSequence", "sequence", "numericCast", "withExtendedLifetime",
     "StringInterpolation", "DefaultStringInterpolation", "StringInterpolationProtocol",
+    "RandomNumberGenerator", "SystemRandomNumberGenerator",
 ]
 
 // Whether `t` is a literal with `\(x, label: y)` in it.
@@ -555,7 +558,7 @@ func interpolatesMore(_ t: Token) -> Bool {
     return false
 }
 
-let moreCollectionNames = ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement"]
+let moreCollectionNames = ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement", "difference", "CollectionDifference"]
 // The names that give or make asynchronous sequences.
 let asyncSequenceNames = [
     "AsyncStream", "AsyncThrowingStream", "AsyncSequence", "AsyncIteratorProtocol", "withTaskGroup", "withThrowingTaskGroup",
@@ -1325,8 +1328,16 @@ func parseTokens(
         file.unavailable = table.unavailable
         file.any = table.any
         file.codable = tokens.contains { codableNames.contains(identText($0)) }
+        var importsFoundation = false
+        var namesData = false
         for (i, t) in tokens.enumerated() {
             let word = identText(t)
+            if word == "Foundation" && i > 0 && identText(tokens[i - 1]) == "import" {
+                importsFoundation = true
+            }
+            if word == "Data" {
+                namesData = true
+            }
             if moreNames.contains(word) || interpolatesMore(t) || (word == "lazy" && i > 0 && isPunctToken(tokens[i - 1], "."))
                 || (word == "to" && i + 2 < tokens.count && isPunctToken(tokens[i + 1], ":") && isPunctToken(tokens[i + 2], "&"))
             {
@@ -1346,7 +1357,7 @@ func parseTokens(
             }
         }
         file.taskLocals = usesTaskLocals(tokens)
-        file.collections = file.collections || file.moreCollections || file.buffers
+        file.collections = file.collections || file.moreCollections || file.buffers || (importsFoundation && namesData)
         return file
     } catch let e as ParseError {
         throw e.placed(parser.token())
@@ -1975,6 +1986,17 @@ func isPunctToken(_ t: Token, _ p: String) -> Bool {
 // (no type can have that name).
 let inoutName = "inout"
 
+// The result of a `throws(E)` function type is written `throws<E, R>` in it.
+let throwsName = "throws"
+
+// `R` and `E` of such a result; other results have no `E`.
+func splitThrows(_ result: TypeRef) -> (TypeRef, TypeRef?) {
+    if case .generic(throwsName, let of) = result.kind {
+        return (of[1], of[0])
+    }
+    return (result, nil)
+}
+
 func isIdentToken(_ t: Token, _ n: String) -> Bool {
     switch t.tok {
     case .ident(let q):
@@ -2397,6 +2419,7 @@ struct Parser {
     var typeDepth = 0
     // Whether the last closure header said `throws`.
     var closureThrows = false
+    var closureError: TypeRef? = nil
     var closureAsync = false
     var unsafeSpans: [(Int, Int)] = []
     var pendingExtern = false
@@ -3828,8 +3851,9 @@ struct Parser {
                 _ = bump()
                 effects = "async"
             }
-            if isIdent("throws") && isPunctAt(1, "->") {
-                _ = bump()
+            var error: TypeRef? = nil
+            if isIdent("throws") && (isPunctAt(1, "->") || isPunctAt(1, "(")) {
+                error = try throwsClause().1
                 effects += effects.isEmpty ? "throws" : " throws"
             }
             if eat("->") {
@@ -3838,7 +3862,11 @@ struct Parser {
                     throw ParseError(
                         message: "function types cannot have argument labels; use '_' before '\(label)'", at: labeled)
                 }
-                return TypeRef.function(elems, try typeRef(), effects).placed(start, end: lastEnd())
+                var result = try typeRef()
+                if let e = error {
+                    result = TypeRef.generic(throwsName, [e, result]).placed(result.at, end: result.end)
+                }
+                return TypeRef.function(elems, result, effects).placed(start, end: lastEnd())
             }
             if unnamed != noPlace {
                 throw ParseError(message: "tuple element cannot have two labels", at: unnamed)
@@ -6424,12 +6452,14 @@ struct Parser {
         var ret: TypeRef? = nil
         var implicitParams = false
         var throwing = false
+        var error: TypeRef? = nil
         var isAsync = false
         if listed && eat("in") {
         } else if let header = closureHeader() {
             params = header.0
             ret = header.1
             throwing = closureThrows
+            error = closureError
             isAsync = closureAsync
         } else {
             pos = save
@@ -6454,6 +6484,7 @@ struct Parser {
         }
         usedParams = outerParams
         c.throws = throwing
+        c.error = error
         c.isAsync = isAsync
         c.mainActor = marked
         c.captureNames = names
@@ -6542,9 +6573,13 @@ struct Parser {
         if closureAsync {
             _ = bump()
         }
-        closureThrows = isIdent("throws") && (isPunctAt(1, "->") || isPunctAt(1, "in"))
+        closureThrows = isIdent("throws") && (isPunctAt(1, "->") || isPunctAt(1, "in") || isPunctAt(1, "("))
+        closureError = nil
         if closureThrows {
-            _ = bump()
+            guard let clause = try? throwsClause() else {
+                return nil
+            }
+            closureError = clause.1
         }
         var ret: TypeRef? = nil
         if eat("->") {

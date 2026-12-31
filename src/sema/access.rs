@@ -537,7 +537,7 @@ impl Declarations<'_> {
             TypeRefKind::Optional(t, _) | TypeRefKind::Array(t) | TypeRefKind::Member(t, _) => self.least(t),
             TypeRefKind::Tuple(ts) => all(&mut ts.iter().map(|(_, t)| t)),
             TypeRefKind::Dict(k, v) => all(&mut [&**k, &**v].into_iter()),
-            TypeRefKind::Func(ps, r, ..) => all(&mut ps.iter().chain([&**r])),
+            TypeRefKind::Func(ps, r, .., e) => all(&mut ps.iter().chain([&**r]).chain(e.as_deref())),
             TypeRefKind::Generic(n, args) => narrowest(self.name(n).into_iter().chain(all(&mut args.iter()))),
             TypeRefKind::Opaque(ps, _) | TypeRefKind::Existential(ps, _) => {
                 narrowest(ps.iter().filter_map(|(p, _)| self.name(p)))

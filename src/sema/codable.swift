@@ -170,6 +170,9 @@ final class __JSONNode: Encoder {
     // Its own place, once something in it needs that.
     var place: __CodingPlace? = nil
     let snakeCase: Bool
+    // How dates are written: 0 as `Date` does, 1 in seconds since 1970, 2
+    // in milliseconds, 3 as text.
+    let dates: Int
     // 0: nothing yet, 1: `text`, 2: an object, 3: an array, 4: the string
     // `text`.
     var kind = 0
@@ -177,10 +180,11 @@ final class __JSONNode: Encoder {
     var keys: [String] = []
     var kids: [__JSONNode] = []
 
-    init(_ outer: __CodingPlace?, _ key: (any CodingKey)?, snakeCase: Bool) {
+    init(_ outer: __CodingPlace?, _ key: (any CodingKey)?, snakeCase: Bool, dates: Int) {
         self.outer = outer
         self.key = key
         self.snakeCase = snakeCase
+        self.dates = dates
     }
     var codingPath: [any CodingKey] {
         var path: [any CodingKey] = []
@@ -200,7 +204,7 @@ final class __JSONNode: Encoder {
         if place == nil, let own = self.key {
             place = __CodingPlace(outer, own)
         }
-        return __JSONNode(place, key, snakeCase: snakeCase)
+        return __JSONNode(place, key, snakeCase: snakeCase, dates: dates)
     }
     func set(_ text: String) {
         kind = 1
@@ -508,12 +512,14 @@ final class __JSONReader: Decoder {
     let parent: __JSONReader?
     let key: (any CodingKey)?
     let camelCase: Bool
+    let dates: Int
     let value: __JSONValue
-    init(_ value: __JSONValue, _ parent: __JSONReader?, _ key: (any CodingKey)?, camelCase: Bool) {
+    init(_ value: __JSONValue, _ parent: __JSONReader?, _ key: (any CodingKey)?, camelCase: Bool, dates: Int) {
         self.value = value
         self.parent = parent
         self.key = key
         self.camelCase = camelCase
+        self.dates = dates
     }
     var codingPath: [any CodingKey] {
         var path: [any CodingKey] = []
@@ -532,7 +538,7 @@ final class __JSONReader: Decoder {
         return false
     }
     func child(_ value: __JSONValue, _ key: any CodingKey) -> __JSONReader {
-        return __JSONReader(value, self, key, camelCase: camelCase)
+        return __JSONReader(value, self, key, camelCase: camelCase, dates: dates)
     }
     func mismatch(_ type: Any.Type, _ expected: String) -> DecodingError {
         if isNull {

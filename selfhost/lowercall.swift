@@ -762,7 +762,7 @@ extension Lower {
         var sig = Sig(name: "", labels: [], params: params, ret: ret)
         sig.inouts = inouts
         sig.isAsync = effects.hasPrefix("async")
-        if effects.hasSuffix("throws") {
+        if throwsIn(effects) {
             sig.throwsType = anyError
         }
         let fv = hold(v)
@@ -798,7 +798,7 @@ extension Lower {
             // `Self(...)` in an extension of a built-in type.
             return try builtin(made, args, t, expected)
         case .method(let recv, let m):
-            if case .name("Bool") = recv.kind, m == "random", !c.isVariable("Bool") {
+            if case .name("Bool") = recv.kind, m == "random", args.isEmpty, !c.isVariable("Bool") {
                 return try library("__tsRandomBool", [])
             }
             if let o = typeNamed(recv) {
@@ -1362,7 +1362,7 @@ extension Lower {
                 return try clamp(lower(args[0].value, nil), target)
             }
             let truncating = args[0].label == "truncatingIfNeeded"
-            var v = try lower(args[0].value, truncating ? nil : target)
+            var v = try lower(args[0].value, truncating || callsMethod(args[0].value) ? nil : target)
             if c.isPointer(v.ty) {
                 // `Int(bitPattern: raw)`
                 v.ty = .int

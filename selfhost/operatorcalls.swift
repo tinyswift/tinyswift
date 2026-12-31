@@ -96,6 +96,12 @@ extension Checker {
         var bestScore = -1
         var misses: [Sig] = []
         var failure: CheckError? = nil
+        // (`"a" + part` is a `String`, which the library's operators of
+        // `Substring` and of collections are not to change.)
+        var text: Ty? = nil
+        if let t = operands[0].ty, same(t, .string) {
+            text = t
+        }
         for sig in found where sig.params.count == operands.count {
             do {
                 try checkArgs(operandArgs(operands, sig.inouts, sig.passing), sig)
@@ -106,7 +112,7 @@ extension Checker {
                 misses.append(sig)
                 continue
             }
-            if let want = expected, !convertible(sig.ret, want) {
+            if let want = expected ?? (sig.decl == noPlace ? text : nil), !convertible(sig.ret, want) {
                 misses.append(sig)
                 continue
             }
@@ -130,6 +136,10 @@ extension Checker {
                     misses.append(sig)
                     continue
                 }
+                // (One of the library's leaves room for Swift's own.)
+                if sig.decl == noPlace, let want = expected ?? text, !convertible(sig.ret, want) {
+                    continue
+                }
                 let score = 2 * operandScore(operands, sig)
                 if score > bestScore {
                     best = [sig]
@@ -146,8 +156,8 @@ extension Checker {
         if best.isEmpty && misses.count == 1 {
             guard let error = failure else {
                 // The only one gives another type, which is for the caller
-                // to say.
-                return misses[0]
+                // to say. (One of the library's leaves room for Swift's own.)
+                return misses[0].decl == noPlace ? nil : misses[0]
             }
             // One function that nearly fits says best what is wrong.
             if isCustomOperator(name) {

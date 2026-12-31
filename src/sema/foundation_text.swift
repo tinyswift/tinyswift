@@ -153,3 +153,56 @@ func __String_padding(_ s: String, toLength length: Int, withPad pad: String, st
     }
     return out
 }
+struct UUID: Hashable, Comparable, CustomStringConvertible, Sendable {
+    let __high: UInt64
+    let __low: UInt64
+    init() {
+        // (Version 4, of random numbers.)
+        __high = __tsRandomNext() & 0xFFFF_FFFF_FFFF_0FFF | 0x4000
+        __low = __tsRandomNext() & 0x3FFF_FFFF_FFFF_FFFF | 0x8000_0000_0000_0000
+    }
+    init?(uuidString: String) {
+        var parts: [UInt64] = [0, 0]
+        var digits = 0
+        let all = Array(uuidString.utf8)
+        if all.count != 36 {
+            return nil
+        }
+        for i in 0..<36 {
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if all[i] != 45 {
+                    return nil
+                }
+                continue
+            }
+            let b = UInt64(all[i])
+            let d: UInt64
+            if b >= 48 && b <= 57 {
+                d = b - 48
+            } else if b | 32 >= 97 && b | 32 <= 102 {
+                d = (b | 32) - 87
+            } else {
+                return nil
+            }
+            parts[digits / 16] = parts[digits / 16] << 4 | d
+            digits += 1
+        }
+        __high = parts[0]
+        __low = parts[1]
+    }
+    var uuidString: String {
+        var out = ""
+        for i in 0..<32 {
+            if i == 8 || i == 12 || i == 16 || i == 20 {
+                out += "-"
+            }
+            let part = i < 16 ? __high : __low
+            out += String(Int(part >> UInt64(60 - i % 16 * 4) & 15), radix: 16, uppercase: true)
+        }
+        return out
+    }
+    var description: String { uuidString }
+    static func < (a: UUID, b: UUID) -> Bool {
+        return a.__high != b.__high ? a.__high < b.__high : a.__low < b.__low
+    }
+}
