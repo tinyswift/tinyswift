@@ -304,9 +304,22 @@ impl Checker {
         let Some((name, types)) = generic_parts(t) else { return Ok(()) };
         if self.extended_builtins.contains(name) {
             let Some(item) = self.extended_generics.get(name).cloned() else { return Ok(()) };
+            let known = self.extended(t).is_some();
             let Item::Struct(s) = &item else { unreachable!() };
             let span = s.name_span;
             self.type_instance(name, types, item, false, false, Some(t), (span, span))?;
+            if self.record {
+                // (An instance's own members use it, too.)
+                let owner = self.self_ctx.map(|c| c.0).or(self.static_ctx);
+                let by_library = self.current.is_some_and(|at| stdlib::is_library(Span::new(at, at)))
+                    || owner.is_some_and(|x| self.library_instances.contains(&x));
+                let id = self.extended(t);
+                match (by_library, known) {
+                    (true, false) => self.library_instances.extend(id),
+                    (false, _) => self.library_instances.retain(|x| Some(*x) != id),
+                    _ => {}
+                }
+            }
         }
         Ok(())
     }

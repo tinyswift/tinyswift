@@ -454,12 +454,14 @@ pub struct NamedType {
     pub span: Span,
     pub name: String,
     pub ty: String,
+    /// The type whose member the code is in.
+    pub owner: Option<StructId>,
 }
 
 impl NamedType {
-    fn new(span: Span, name: &str, ty: Type) -> NamedType {
+    fn new(span: Span, name: &str, ty: Type, owner: Option<StructId>) -> NamedType {
         let plain = |s: &str| crate::modules::plain(s).into_owned();
-        NamedType { span, name: plain(name), ty: plain(&ty.to_string()) }
+        NamedType { span, name: plain(name), ty: plain(&ty.to_string()), owner }
     }
 }
 
@@ -989,6 +991,7 @@ fn check_program(
         nil_returns: false,
         skip_nil_returns: false,
         types: Vec::new(),
+        library_instances: HashSet::new(),
         record: RECORD_TYPES.with(|r| r.get()),
         optional_result: false,
         capture_aliases: Vec::new(),
@@ -2114,7 +2117,11 @@ fn check_program(
         existentials: cx.existentials,
         witnesses: cx.witnesses,
         inout_vars: cx.inout_vars,
-        types: cx.types,
+        types: {
+            // (The library's code makes instances that the program's does not.)
+            let unused = cx.library_instances;
+            cx.types.into_iter().filter(|t| t.owner.is_none_or(|id| !unused.contains(&id))).collect()
+        },
         co_entry: cx.co_entry,
         parallel,
         tracks_access,
@@ -2672,6 +2679,9 @@ struct Checker {
     skip_nil_returns: bool,
     /// See `Checked::types`; filled only when `record`.
     types: Vec<NamedType>,
+    /// With `record`: the instances of extended built-in types that only the
+    /// library's code uses.
+    library_instances: HashSet<StructId>,
     record: bool,
     /// Set for the closure argument of `compactMap`.
     optional_result: bool,
@@ -3772,7 +3782,8 @@ impl Checker {
                 }
                 _ => ty,
             };
-            self.types.push(NamedType::new(span, name, shown));
+            let owner = self.self_ctx.map(|c| c.0).or(self.static_ctx);
+            self.types.push(NamedType::new(span, name, shown, owner));
         }
         let locked = self.lock_params.contains(&span.start) && self.is_mutex(ty);
         let scope = self.scopes.last_mut().unwrap();
@@ -7437,7 +7448,8 @@ impl Checker {
             && !stdlib::is_library(e.span)
             && e.span != Span::default()
         {
-            self.types.push(NamedType::new(e.span, n, t));
+            let owner = self.self_ctx.map(|c| c.0).or(self.static_ctx);
+            self.types.push(NamedType::new(e.span, n, t, owner));
         }
     }
 
@@ -8525,7 +8537,7 @@ impl Checker {
                 // other one is, unless both fit what is wanted.
                 let (at, bt) = if takes_type(a) && (!takes_type(b) || is_empty_literal(a) && !is_empty_literal(b)) {
                     let bt = self.expr(b, expected)?;
-                    let fits = expected.filter(|w| self.convertible(bt, *w));
+                    let fits = expected.filter(|w| bt == Type::Nil || self.convertible(bt, *w));
                     (self.expr(a, fits.or(Some(bt)))?, bt)
                 } else {
                     let at = self.expr(a, expected)?;
@@ -13620,6 +13632,7 @@ fn takes_type(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Paren(i) => takes_type(i),
         ExprKind::ArrayLit(_) | ExprKind::DictLit(_) => true,
+        ExprKind::Ternary(_, a, b) => [a, b].iter().all(|x| matches!(x.kind, ExprKind::Nil) || takes_type(x)),
         _ => gives_number(e) || is_str_lit(e) || is_implicit_member(e),
     }
 }

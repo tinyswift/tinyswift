@@ -43,7 +43,7 @@ print(board.cells, board.names.isEmpty, [Int].init(repeating: 7, count: 2), [Cha
 // A closure that gives `nil` before a value.
 extension BinaryInteger {
     var digits: [Int] {
-        let all = sequence(state: self) { n in
+        let all = sequence(state: self) { (n: inout Self) -> Int? in
             guard n > 0 else { return nil }
             defer { n /= 10 }
             return Int(n % 10)
@@ -52,7 +52,7 @@ extension BinaryInteger {
     }
 }
 print(90210.digits, UInt8(255).digits)
-let lengths = ["a", "", "ccc"].compactMap { s in
+let lengths = ["a", "", "ccc"].compactMap { s -> Int? in
     if s.isEmpty { return nil }
     return s.count
 }

@@ -61,12 +61,14 @@ print(first(&world), world.here.queue)
 // A literal or an implicit member that comes first in `? :`.
 let size: UInt = 7
 let big = size > 5
-print(big ? 1 : size, Int(big ? 1 : size), Double(big ? size : 1), big ? 1 : 2.5)
+print(big ? 1 : size, Int(big ? 1 : size), Double(big ? size : 1), Double(big ? 1 : 2.5))
 let known: Set<Int> = [2]
 let letter: Character = "a"
 print(big ? [3] : known, big ? "x" : letter, big ? [] : [4], big ? [] : Array(known))
 enum Mode { case light, dark }
 let mode = Mode.light
 print(big ? .dark : mode)
+let part: Double? = big ? 1.0 : limit > 5 ? -1 : nil
+print(part ?? 0.0)
 let maybe: Int? = big ? 1 : nil
 print(maybe ?? 0, (big ? nil : maybe) as Any)

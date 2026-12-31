@@ -20,7 +20,7 @@ func power<T: Numeric>(_ m: Matrix<T>, _ n: Int) -> Matrix<T> { n == 0 ? .identi
 print(power(Matrix([[1, 1], [1, 0]]), 30))
 struct Heap<T> {
     private var a: [T] = []; let less: (T, T) -> Bool
-    init(_ s: some Sequence<T> = [], by less: @escaping (T, T) -> Bool) { self.less = less; for x in s { push(x) } }
+    init(_ s: some Sequence<T>, by less: @escaping (T, T) -> Bool) { self.less = less; for x in s { push(x) } }
     var isEmpty: Bool { a.isEmpty }
     mutating func push(_ x: T) { a.append(x); var i = a.count - 1; while i > 0, case let p = (i - 1) / 2, less(a[i], a[p]) { a.swapAt(i, p); i = p } }
     mutating func pop() -> T? {

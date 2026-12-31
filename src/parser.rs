@@ -3849,6 +3849,17 @@ impl Parser {
             ));
         }
         crate::fallthrough::expand(&mut cases, &self.toks[..self.pos])?;
+        for case in &cases {
+            for p in case.patterns.iter().skip(1) {
+                if let Some(var) = binds_otherwise(&case.patterns[0], p) {
+                    let (this, that) = if var { ("var", "let") } else { ("let", "var") };
+                    return Err(Diagnostic::error(
+                        p.span,
+                        format!("'{this}' pattern binding must match previous '{that}' pattern binding"),
+                    ));
+                }
+            }
+        }
         // `case .a(let x) where x > 1, .b(let x) where x > 5:` is two cases.
         if all_tests.iter().any(|t| !t.is_empty()) {
             let whole = std::mem::take(&mut cases);
@@ -7815,6 +7826,24 @@ fn memberwise_init(fields: &[FieldDecl], span: Span) -> FuncDecl {
         body: Block { stmts },
         span,
     }
+}
+
+/// Whether `p` binds a name of `first` with `var` that `first` binds with
+/// `let` (`Some(true)`), or the other way round.
+fn binds_otherwise(first: &Pattern, p: &Pattern) -> Option<bool> {
+    fn kinds(p: &Pattern, out: &mut Vec<(String, bool)>) {
+        match &p.kind {
+            PatternKind::Bind { name, mutable, .. } => out.push((name.clone(), *mutable)),
+            PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().for_each(|(_, sp)| kinds(sp, out)),
+            PatternKind::OptionalSome(sub) | PatternKind::Cast(sub, ..) => kinds(sub, out),
+            PatternKind::Tuple(elems) => elems.iter().for_each(|x| kinds(x, out)),
+            _ => {}
+        }
+    }
+    let (mut before, mut now) = (Vec::new(), Vec::new());
+    kinds(first, &mut before);
+    kinds(p, &mut now);
+    now.into_iter().find(|(n, var)| before.iter().any(|(m, other)| m == n && other != var)).map(|(_, var)| var)
 }
 
 #[cfg(test)]

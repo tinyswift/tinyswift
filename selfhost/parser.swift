@@ -7744,6 +7744,16 @@ struct Parser {
         }
         var rest = Fallthrough(tokens: toks, end: pos)
         cases = try rest.cases(cases)
+        for c in cases where c.patterns.count > 1 {
+            let before = boundKinds(c.patterns[0])
+            for p in c.patterns[1...] {
+                for (n, mutable) in boundKinds(p) where before.contains(where: { $0.0 == n && $0.1 != mutable }) {
+                    let (this, that) = mutable ? ("var", "let") : ("let", "var")
+                    throw ParseError(
+                        message: "'\(this)' pattern binding must match previous '\(that)' pattern binding", at: p.at, end: p.end)
+                }
+            }
+        }
         // `case .a(let x) where x > 1, .b(let x) where x > 5:` is two cases.
         if allTests.contains(where: { !$0.isEmpty }) {
             let whole = cases
@@ -8487,4 +8497,22 @@ func unsafeFunctions(_ tokens: [Token]) -> [Int] {
         }
     }
     return out
+}
+
+// The names a pattern binds, and whether with `var`.
+func boundKinds(_ p: Pattern) -> [(String, Bool)] {
+    switch p.kind {
+    case .bind(let mutable, let n):
+        return [(n, mutable)]
+    case .enumCase(_, _, _, let subs), .tuple(let subs):
+        var out: [(String, Bool)] = []
+        for s in subs {
+            out += boundKinds(s)
+        }
+        return out
+    case .optionalSome(let sub), .cast(let sub, _):
+        return boundKinds(sub)
+    default:
+        return []
+    }
 }

@@ -53,5 +53,5 @@ struct Version: Comparable, LosslessStringConvertible, Hashable { let parts: [In
     static func < (a: Version, b: Version) -> Bool { a.parts.lexicographicallyPrecedes(b.parts) } }
 print(["1.2", "1.10.1", "x", "1.2.0", "0.9", "1..2"].compactMap(Version.init).sorted().map(\.description), Version("1.2") == Version("1.2.0"), Set(["1", "1.0"].compactMap { Version($0) }).count)
 struct Person { var name: String, age: Int, city: String? }
-let people = [Person(name: "Ann", age: 30, city: "Rome"), Person(name: "Bob", age: 25), Person(name: "Cid", age: 30, city: "Oslo"), Person(name: "Dee", age: 25, city: "Rome")]
+let people = [Person(name: "Ann", age: 30, city: "Rome"), Person(name: "Bob", age: 25, city: nil), Person(name: "Cid", age: 30, city: "Oslo"), Person(name: "Dee", age: 25, city: "Rome")]
 print(people.sorted { ($0.age, $1.name) < ($1.age, $0.name) }.map(\.name), Dictionary(grouping: people, by: \.city).map { ($0.key ?? "-", $0.value.count) }.sorted { $0.0 < $1.0 }.map { "\($0.0)\($0.1)" })

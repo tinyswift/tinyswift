@@ -88,7 +88,7 @@ final class Holder {
 let mixed: [any Shape] = [Square(side: 1), Strip(length: 5)]
 for shape in mixed {
     let any = AnyShape(shape)
-    print(any.name, any.scaled(by: 2).area, AnyShape(twice: shape).area, Holder(large: shape)?.area ?? 0)
+    print(any.name, any.scaled(by: 2).area, AnyShape(twice: shape).area, Holder(large: shape)?.area ?? 0.0)
 }
 print(mixed.map { AnyShape($0) }.map(\.name))
 

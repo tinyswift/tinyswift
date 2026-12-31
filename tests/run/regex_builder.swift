@@ -1,3 +1,4 @@
+// swift-flags: -enable-bare-slash-regex
 // RegexBuilder: regular expressions made of parts.
 import RegexBuilder
 

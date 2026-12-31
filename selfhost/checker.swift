@@ -1461,6 +1461,9 @@ func takesType(_ e: Expr) -> Bool {
     if case .paren(let inner) = e.kind {
         return takesType(inner)
     }
+    if case .ternary(_, let a, let b) = e.kind {
+        return (isNilLiteral(a) || takesType(a)) && (isNilLiteral(b) || takesType(b))
+    }
     return isArrayLiteral(e) || givesNumber(e) || isStrLiteral(e) || isImplicitMember(e)
 }
 
@@ -9936,7 +9939,10 @@ struct Checker {
             let bt: Ty
             if takesType(a) && (!takesType(b) || isEmptyLiteral(a) && !isEmptyLiteral(b)) {
                 bt = try expr(b, expected)
-                let fits = expected.map { convertible(bt, $0) } ?? false
+                var fits = expected.map { convertible(bt, $0) } ?? false
+                if case .null = bt {
+                    fits = expected != nil
+                }
                 at = try expr(a, fits ? expected : bt)
             } else {
                 let first = try expr(a, expected)

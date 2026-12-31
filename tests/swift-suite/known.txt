@@ -283,6 +283,7 @@ test/type/pack_expansion.swift:104  # accepts: a type pack that only its members
 test/type/pack_expansion.swift:68  # accepts: a type pack that only its members' types name
 test/type/self.swift:380  # accepts: cannot specialize non-generic type 'Self'
 validation-test/Sema/type_checker_crashers_fixed/rdar28048391.swift:7  # accepts: cannot convert return expression of type 'Self.Type' to return type 'Self'
+validation-test/Sema/type_checker_crashers_fixed/rdar83418797.swift:12  # accepts: a closure that gives `nil` before it gives a value
 validation-test/compiler_crashers_2_fixed/0199-rdar52679284.swift:5  # accepts: internal initializer 'init(wrappedValue:)' cannot have more restrictive access than its enclosing property wrapper type
 validation-test/compiler_crashers_2_fixed/issue-55167.swift:36  # accepts: converting non-escaping value to '@convention(c) () -> Void' may allow it to escape (an ordinary closure here)
 validation-test/compiler_crashers_2_fixed/issue-55167.swift:57  # accepts: converting non-escaping value to '@convention(c) () -> Void' may allow it to escape (an ordinary closure here)

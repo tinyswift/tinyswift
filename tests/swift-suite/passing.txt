@@ -1192,6 +1192,7 @@ test/Constraints/closures.swift:1149
 test/Constraints/closures.swift:115
 test/Constraints/closures.swift:1151
 test/Constraints/closures.swift:1155
+test/Constraints/closures.swift:1309
 test/Constraints/closures.swift:1340
 test/Constraints/closures.swift:15
 test/Constraints/closures.swift:16
@@ -2555,6 +2556,7 @@ test/Constraints/operator.swift:184
 test/Constraints/operator.swift:196
 test/Constraints/operator.swift:200
 test/Constraints/operator.swift:201
+test/Constraints/operator.swift:203
 test/Constraints/operator.swift:208
 test/Constraints/operator.swift:210
 test/Constraints/operator.swift:211
@@ -3043,6 +3045,7 @@ test/Constraints/rdar42750089.swift:3
 test/Constraints/rdar42750089.swift:34
 test/Constraints/rdar42750089.swift:37
 test/Constraints/rdar42750089.swift:45
+test/Constraints/rdar42750089.swift:52
 test/Constraints/rdar42750089.swift:7
 test/Constraints/rdar44569159.swift:14
 test/Constraints/rdar44569159.swift:3
@@ -3463,9 +3466,11 @@ test/Constraints/ternary_expr.swift:17
 test/Constraints/ternary_expr.swift:18
 test/Constraints/ternary_expr.swift:20
 test/Constraints/ternary_expr.swift:21
+test/Constraints/ternary_expr.swift:22
 test/Constraints/ternary_expr.swift:23
 test/Constraints/ternary_expr.swift:25
 test/Constraints/ternary_expr.swift:26
+test/Constraints/ternary_expr.swift:27
 test/Constraints/ternary_expr.swift:28
 test/Constraints/ternary_expr.swift:3
 test/Constraints/ternary_expr.swift:30
@@ -5832,6 +5837,8 @@ test/Parse/identifiers.swift:46
 test/Parse/identifiers.swift:47
 test/Parse/identifiers.swift:48
 test/Parse/identifiers.swift:49
+test/Parse/identifiers.swift:54
+test/Parse/identifiers.swift:59
 test/Parse/ifconfig_expr.swift:101
 test/Parse/ifconfig_expr.swift:118
 test/Parse/ifconfig_expr.swift:12
@@ -6801,6 +6808,7 @@ test/Parse/switch.swift:419
 test/Parse/switch.swift:424
 test/Parse/switch.swift:43
 test/Parse/switch.swift:448
+test/Parse/switch.swift:45
 test/Parse/switch.swift:453
 test/Parse/switch.swift:458
 test/Parse/switch.swift:464
@@ -13622,6 +13630,7 @@ test/stmt/statements.swift:430
 test/stmt/statements.swift:438
 test/stmt/statements.swift:459
 test/stmt/statements.swift:471
+test/stmt/statements.swift:475
 test/stmt/statements.swift:535
 test/stmt/statements.swift:558
 test/stmt/statements.swift:566

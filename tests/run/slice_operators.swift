@@ -39,7 +39,7 @@ for i in 1...4 { log.note(i) }
 print(log.recent)
 
 func rotated<T>(_ xs: [T], by n: Int) -> [T] {
-    xs[n...] + xs[..<n]
+    Array(xs[n...] + xs[..<n])
 }
 print(rotated(["a", "b", "c"], by: 1))
 
