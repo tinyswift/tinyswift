@@ -7,7 +7,7 @@ print(bs.count, bs.map { $0.s }, bs[0].n)
 let d = [1: xs[0], 2: xs[1]]
 print(d.compactMapValues { $0 as? B }.mapValues { $0.s })
 print(Set([1, 2, 3]).compactMap { k in xs.first { $0.n == k && k != 2 } }.map { $0.n }.sorted())
-print(xs.lazy.compactMap { $0 as? B }.map { $0.s }.joined())
+print(Array(xs.lazy.compactMap { $0 as? B }.map { $0.s }).joined())
 let os: [B?] = [bs[0], nil, bs[1]]
 print(os.compactMap { $0 }.count, os.compactMap { $0?.s }, os.firstIndex { $0 == nil } ?? -1, os.filter { $0 != nil }.count)
 var kept: [V?] = xs.map { $0 as? B }
