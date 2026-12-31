@@ -111,6 +111,10 @@ fn expand_enum(tokens: &mut Vec<Token>, start: usize) -> Result<()> {
     if !known && values.is_empty() || cases.is_empty() {
         return Ok(());
     }
+    if raw == "Bool" {
+        let message = "raw type 'Bool' is not expressible by a string, integer, or floating-point literal";
+        return Err(Diagnostic::error(tokens[start + 3].span, message));
+    }
     if let Some(at) = payload {
         return Err(Diagnostic::error(at, "enum with raw type cannot have cases with arguments"));
     }
@@ -190,7 +194,7 @@ fn fill(raw: &str, cases: &mut [Case]) -> Result<()> {
     for c in cases {
         let at = c.name.span;
         next = match c.value.as_slice() {
-            [] if matches!(raw, "Bool" | "Character" | "Unicode.Scalar") => {
+            [] if matches!(raw, "Character" | "Unicode.Scalar") => {
                 let message = "enum cases require explicit raw values when the raw type is not expressible by integer or string literal";
                 return Err(Diagnostic::error(at, message));
             }

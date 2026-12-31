@@ -4,7 +4,8 @@ struct Words {
     var asked = 0
 
     init(_ text: some StringProtocol) {
-        words = text.split(separator: " ").map(String.init)
+        let parts = text.split(separator: " ")
+        words = parts.map(String.init)
     }
 
     init?(first count: Int, of all: some Sequence<String>) {

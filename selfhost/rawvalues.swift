@@ -139,6 +139,11 @@ func expandRawEnum(_ tokens: inout [Token], _ start: Int) throws {
     if (!known && values.isEmpty) || cases.isEmpty {
         return
     }
+    if raw == "Bool" {
+        throw ParseError(
+            message: "raw type 'Bool' is not expressible by a string, integer, or floating-point literal",
+            at: tokens[start + 3].at, end: tokens[start + 3].end)
+    }
     if let c = payload {
         throw ParseError(message: "enum with raw type cannot have cases with arguments", at: c.at, end: c.end)
     }
@@ -222,7 +227,7 @@ func fillRawValues(_ raw: String, _ cases: inout [RawCase]) throws {
     for k in 0..<cases.count {
         let name = cases[k].name
         if cases[k].value.isEmpty {
-            if ["Bool", "Character", "Unicode.Scalar"].contains(raw) {
+            if ["Character", "Unicode.Scalar"].contains(raw) {
                 throw ParseError(
                     message:
                     "enum cases require explicit raw values when the raw type is not expressible by integer or string literal",

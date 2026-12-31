@@ -7,4 +7,5 @@ true
 l hél
 false true
 true false
-success(())
+success()
+one(1, 2) two(1, 2) none()

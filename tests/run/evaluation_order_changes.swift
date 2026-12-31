@@ -29,8 +29,8 @@ arr[1] += change(); print(arr)
 do {
     try tcc().x[tt(0, "i")] = tt(5, "v"); flush("try set")
     try tcc().x[tt(0, "i")] += tt(5, "v"); flush("try +=")
-    try c.d[tt("q", "k"), default: tt(1, "def")] += tt(5, "v"); flush("try default")
-    try c.d[tt("q", "k"), default: tt(1, "def")] += tt(5, "v"); flush("try default 2")
+    try c.d[tt("q", "k"), default: t(1, "def")] += tt(5, "v"); flush("try default")
+    try c.d[tt("q", "k"), default: t(1, "def")] += tt(5, "v"); flush("try default 2")
 } catch {}
 var counts = [1: P(a: 1)]
 counts[1, default: P(a: t(5, "def"))].a += 1

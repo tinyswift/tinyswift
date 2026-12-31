@@ -3564,11 +3564,11 @@ impl<'a> FnBuilder<'a> {
                     self.enter(yes);
                     self.text(&c.name);
                     if !c.payload.is_empty() {
-                        self.text("(");
+                        self.text(if c.has_parens() { "(" } else { "" });
                         let (v, at) = self.case_payload(id, i, v);
                         let n: usize = c.payload.iter().map(|p| self.cx.count(p.1)).sum();
                         self.print_members(&c.payload, &v[at..at + n], span)?;
-                        self.text(")");
+                        self.text(if c.has_parens() { ")" } else { "" });
                     }
                     self.jump(end);
                     self.enter(no);

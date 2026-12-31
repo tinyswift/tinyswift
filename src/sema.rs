@@ -213,6 +213,12 @@ impl CaseInfo {
         true
     }
 
+    /// Whether its text has parentheses around the payload: a tuple alone
+    /// has its own.
+    pub(crate) fn has_parens(&self) -> bool {
+        !matches!(self.payload.as_slice(), [] | [(None, Type::Tuple(_) | Type::Void)])
+    }
+
     /// The payload as stored: the box, or the payload's types.
     pub fn stored(&self) -> Vec<Type> {
         match self.boxed {

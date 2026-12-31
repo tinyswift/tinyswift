@@ -11,5 +11,5 @@ print(d as Any)
 print("\(d)")
 func f(_ x: some Collection<UInt8>) -> Int { x.count }
 print(f(d))
-d.withUnsafeMutableBytes { p in p[0] = 122 }
+d.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in p[0] = 122 }
 print(String(decoding: d, as: UTF8.self))

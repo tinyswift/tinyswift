@@ -16,7 +16,6 @@ enum Key: Character {
 }
 enum Offset: Int32 { case back = -2, near, here, on }
 enum Mask: UInt64 { case all = 0xFFFF_FFFF_FFFF_FFFF, one = 1 }
-enum Answer: Bool { case yes = true, no = false }
 struct Tag: ExpressibleByStringLiteral, Equatable {
     let text: String
     init(stringLiteral value: String) { text = "<\(value)>" }
@@ -45,7 +44,6 @@ func run() throws {
     }
     print(Offset.back.rawValue, Offset.near.rawValue, Offset.here.rawValue, Offset.on.rawValue)
     print(Mask.all.rawValue, Mask(rawValue: 1) == .one)
-    print(Answer(rawValue: 2 > 1) == .yes, Answer.no.rawValue)
     print(Mark.bold.rawValue.text, Mark.italic.rawValue.text, Mark(rawValue: "italic") == .italic)
     print(raw(Packet(flag: .ack).flag), raw(Kind.udp), Set([Kind.udp, .tcp, .udp]).count)
     let data = try JSONEncoder().encode([Kind.udp, .none])

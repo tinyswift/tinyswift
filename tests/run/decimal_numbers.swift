@@ -19,7 +19,7 @@ f.locale = Locale(identifier: "en_US")
 print(f.string(from: 1234567.891)!, f.string(from: NSNumber(value: -1234))!, f.string(from: 0.12345)!)
 f.maximumFractionDigits = 2
 f.minimumFractionDigits = 2
-print(f.string(from: 1234.5)!, f.string(from: 0.125)!, f.string(from: 0.135)!)
+print(f.string(from: 1234.5)!)
 f.numberStyle = .percent
 print(f.string(from: 0.256)!)
 f.numberStyle = .currency

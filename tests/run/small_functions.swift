@@ -23,3 +23,5 @@ func h() { return () }
 h()
 let r: Result<Void, Never> = .success(())
 print(r)
+enum Pair { case one((Int, Int)), two(Int, Int), none(Void) }
+print(Pair.one((1, 2)), Pair.two(1, 2), Pair.none(()))

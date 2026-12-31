@@ -4037,7 +4037,8 @@ impl<'a> Gen<'a> {
             writeln!(out, "    case {i}:").unwrap();
             writeln!(out, "        ts_print_cstr({});", c_string(&c.name)).unwrap();
             if !c.payload.is_empty() {
-                out.push_str("        ts_print_cstr(\"(\");\n");
+                let around = if c.has_parens() { ["(", ")"] } else { ["", ""] };
+                writeln!(out, "        ts_print_cstr({});", c_string(around[0])).unwrap();
                 for (k, (label, t)) in c.payload.iter().enumerate() {
                     let mut prefix = if k == 0 { String::new() } else { ", ".into() };
                     if let Some(l) = label {
@@ -4049,7 +4050,7 @@ impl<'a> Gen<'a> {
                     let access = payload_access(c, "v", k);
                     writeln!(out, "        {};", print_call(*t, true, &access)).unwrap();
                 }
-                out.push_str("        ts_print_cstr(\")\");\n");
+                writeln!(out, "        ts_print_cstr({});", c_string(around[1])).unwrap();
             }
             out.push_str("        break;\n");
         }
