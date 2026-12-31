@@ -34,7 +34,8 @@ for x in doubled.dropFirst(2).prefix(while: { $0 < 40 }) {
     print(x, terminator: " ")
 }
 print()
-print("hello".lazy.map { $0.uppercased() }.joined(), (1...5).lazy.map { $0 + 1 }.count)
+let loud: String = "hello".lazy.map { $0.uppercased() }.joined()
+print(loud, (1...5).lazy.map { $0 + 1 }.count)
 print(["b": 2].lazy.map { $0.key }.first!, Set([3]).lazy.filter { $0 > 1 }.isEmpty)
 print(Array(xs.lazy.flatMap { [$0, -$0] }.prefix(3)), xs.lazy.contains { $0 == 3 }, xs.lazy.sorted(by: >))
 let threes = (1...).lazy.map { $0 * 3 }
