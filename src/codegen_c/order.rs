@@ -70,6 +70,17 @@ impl Gen<'_> {
         own_exprs(s, &mut |e, place| {
             self.effects(e, place, &mut held);
         });
+        // `x.list[0] = x`: finding the element makes the array one of its
+        // own, which it is only if the value counts as another user of it.
+        if let StmtKind::Assign { target, value, .. } = &s.kind
+            && opens(target)
+        {
+            let mut storage = Effects::default();
+            self.add_storage(target, &mut storage);
+            if self.reads(value, &storage) {
+                held.push(value);
+            }
+        }
         self.held.extend(held);
     }
 
@@ -81,9 +92,15 @@ impl Gen<'_> {
         let parts = children(e);
         let several = parts.len() > 1;
         let within = place && !matches!(e.kind, ExprKind::Call { .. });
+        let changed = |x: &Expr| matches!(x.kind, ExprKind::InOut(_)) || is_changed_receiver(e, x);
+        // `x.list[0].list.append(x)`, `x.add(x)`: the argument is what `x` was
+        // before the call.
+        for x in parts.iter().filter(|x| several && changed(x)) {
+            self.add_storage(x, &mut later);
+        }
         for (i, x) in parts.into_iter().enumerate().rev() {
             // Storage that the call changes is found after its arguments.
-            let place = matches!(x.kind, ExprKind::InOut(_)) || is_changed_receiver(e, x) || within && i == 0;
+            let place = changed(x) || within && i == 0;
             if several && !later.is_empty() && !place && self.reads(x, &later) {
                 held.push(x);
             }
@@ -155,6 +172,24 @@ impl Gen<'_> {
 
     pub(super) fn is_shared(&self, name: &str) -> bool {
         self.checked.boxed.contains(name) || self.checked.globals.iter().any(|(g, _)| g == name)
+    }
+}
+
+/// Whether finding the storage `e` may copy the array or dictionary that it
+/// is in.
+fn opens(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Subscript(base, _) if base.ty.pointer_info().is_some() => false,
+        ExprKind::Subscript(..) | ExprKind::DictDefault(..) => true,
+        ExprKind::Member(base, ..) if matches!(base.ty, Type::Class(_)) || base.ty.pointer_info().is_some() => false,
+        ExprKind::Member(x, ..)
+        | ExprKind::TupleField(x, _)
+        | ExprKind::Paren(x)
+        | ExprKind::Access(x, _)
+        | ExprKind::Checked(x)
+        | ExprKind::ForceUnwrap(x)
+        | ExprKind::BindOptional(x) => opens(x),
+        _ => false,
     }
 }
 
