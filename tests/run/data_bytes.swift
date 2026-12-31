@@ -38,8 +38,10 @@ print(names[Data([2])] ?? 0, Set([Data([1]), Data([1])]).count)
 d.removeFirst()
 d.removeAll { $0 > 200 }
 print(Array(d))
-d.replaceSubrange(0..<2, with: [1, 1, 1])
-d.insert(99, at: 1)
+// (The first index is not 0 any more.)
+let start = d.startIndex
+d.replaceSubrange(start..<(start + 2), with: [1, 1, 1])
+d.insert(99, at: start + 1)
 print(Array(d), Array(d + Data([4])))
 
 struct Message: Codable, Equatable {

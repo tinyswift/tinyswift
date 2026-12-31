@@ -31,7 +31,7 @@ do {
 
 // Values of such types.
 let ask: (Int) throws(Late) -> Int = late
-let fail: () throws(Broken) -> Void = { throw Broken(what: "wheel") }
+let fail: () throws(Broken) -> Void = { () throws(Broken) in throw Broken(what: "wheel") }
 do {
     try fail()
 } catch {

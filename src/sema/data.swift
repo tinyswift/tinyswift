@@ -89,6 +89,21 @@ struct Data: Hashable, CustomStringConvertible, CustomDebugStringConvertible, Se
         let (from, to) = (bounds.lowerBound - startIndex, bounds.upperBound - startIndex)
         __bytes.replaceSubrange(from..<to, with: data.__bytes)
     }
+    // (What is left is a slice, which keeps its indices.)
+    @discardableResult
+    mutating func removeFirst() -> UInt8 {
+        precondition(!__bytes.isEmpty, "Can't remove items from an empty collection")
+        startIndex += 1
+        return __bytes.removeFirst()
+    }
+    mutating func removeFirst(_ k: Int) {
+        precondition(k >= 0 && k <= __bytes.count, "Can't remove more items from a collection than it contains")
+        startIndex += k
+        __bytes.removeFirst(k)
+    }
+    mutating func removeAll(where shouldBeRemoved: (UInt8) throws -> Bool) rethrows {
+        try __bytes.removeAll(where: shouldBeRemoved)
+    }
     mutating func resetBytes(in range: Range<Int>) {
         for i in range {
             self[i] = 0
