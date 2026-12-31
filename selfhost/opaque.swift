@@ -107,6 +107,9 @@ extension Checker {
     // Whether an associated type of `name` is the opaque result of a member
     // whose type is not known yet.
     mutating func awaitsOpaque(_ name: String) throws -> Bool {
+        if (conformances[name] ?? []).contains("Sequence"), let t = try assocBinding(name, "Iterator"), isOpaqueUnknown(t) {
+            return true
+        }
         for p in conformances[name] ?? [] {
             for a in protocols[p]?.assoc ?? [] {
                 if let t = try assocBinding(name, a.name), isOpaqueUnknown(t) {

@@ -83,7 +83,17 @@ extension Checker {
         let inner = optionalInner(from)
         let held = inner ?? from
         if case .existential = held {
-            return inner == nil ? nil : heldCast(x, kind, type, e)
+            if inner != nil {
+                return heldCast(x, kind, type, e)
+            }
+            // In generic code, `to` may be a type that no such value has.
+            if case .existential = to {
+                return nil
+            }
+            if typeParams.isEmpty || optionalInner(to) != nil || same(held, .existential([])) || erasable(to, held) {
+                return nil
+            }
+            return Expr(kind: .cast(asAny(x), kind, type)).placed(like: e)
         }
         if case .named(let a) = held, case .named(let b) = to, isClass(held), isClass(to) {
             if typeParams.isEmpty || isSubclass(a, b) || isSubclass(b, a) {

@@ -172,10 +172,6 @@ extension Lower {
             if case .member(_, "self") = c.checkedSources[i].kind {
                 // `T.self` only gives the type.
                 let t = c.checkedTypes[i]
-                if case .named(let n) = t, c.genericBase(n).hasSuffix("Stream") {
-                    // A new stream for `makeStream(of:)`.
-                    return try lower(.call(.name(n), [Arg(label: "__empty", value: .bool(true))]), nil)
-                }
                 if let inner = optionalInner(t) {
                     return nilValue(inner)
                 }
@@ -691,9 +687,6 @@ extension Lower {
             }
             if n == "super" && !c.isVariable(n) {
                 return try lower(.member(.selfRef, field), nil)
-            }
-            if n == "Task" && field == "isCancelled" && !c.userTask && !c.isVariable(n) {
-                return Val(id: op("Bool", "const false"), ty: .bool)
             }
         }
         if let o = typeNamed(base) {

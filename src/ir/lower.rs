@@ -4636,6 +4636,21 @@ impl<'a> FnBuilder<'a> {
                 self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
                 return Ok(Some(self.switch_call("c:ts_co_yield", vec![], &[Type::Int])[0]));
             }
+            "__tsCoCurrent" | "__tsCoSelf" => {
+                self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
+                let r = self.emit_call("c:ts_co_current", vec![], &[e.ty]);
+                if name == "__tsCoSelf" {
+                    self.retain(&r);
+                }
+                return Ok(Some(r[0]));
+            }
+            "__tsCoParkFor" => {
+                let (obj, ns) = (self.one(&args[0].value)?, self.one(&args[1].value)?);
+                self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());
+                let r = self.switch_call("c:ts_co_park_for", vec![obj, ns], &[Type::Int])[0];
+                self.release(&[obj]);
+                return Ok(Some(r));
+            }
             "__tsCoSleep" => {
                 let ns = self.one(&args[0].value)?;
                 self.cx.c_shims.borrow_mut().entry(" coro".into()).or_insert_with(|| crate::coro::CORO_C.into());

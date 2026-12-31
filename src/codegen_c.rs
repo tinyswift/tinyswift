@@ -820,7 +820,7 @@ pub(crate) fn qualified_name(checked: &Checked, module: &str, t: Type) -> String
         Type::Struct(id) | Type::Enum(id) | Type::Class(id) => {
             let info = &checked.structs[id.0 as usize];
             let first = &info.name[..info.name.find(['.', '<']).unwrap_or(info.name.len())];
-            let of_library = crate::sema::library_names().get(first) == Some(&false);
+            let of_library = checked.library_types.contains(first);
             let module = match first {
                 "JSONEncoder" | "JSONDecoder" | "Data" if of_library => "Foundation",
                 _ if of_library => "Swift",
@@ -4336,6 +4336,20 @@ impl<'a> Gen<'a> {
             "__tsCoYield" => {
                 self.need_coro = true;
                 "ts_co_yield()".into()
+            }
+            "__tsCoCurrent" => {
+                self.need_coro = true;
+                "ts_co_current()".into()
+            }
+            "__tsCoSelf" => {
+                self.need_coro = true;
+                let of = format!("(({})(intptr_t)ts_co_current())", c_type(e.ty));
+                let kept = self.retain_e(e.ty, &of);
+                self.owned(e.ty, &kept)
+            }
+            "__tsCoParkFor" => {
+                self.need_coro = true;
+                format!("ts_co_park_for((int64_t)(intptr_t){}, {})", vals[0], vals[1])
             }
             "__tsCoSleep" => {
                 self.need_coro = true;

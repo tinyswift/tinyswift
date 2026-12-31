@@ -841,6 +841,7 @@ extension Lower {
     func taskCall(_ sig: Sig, _ args: [Arg]) throws -> Val? {
         let names = [
             "__tsCoSpawn": "ts_co_spawn", "__tsCoYield": "ts_co_yield", "__tsCoSleep": "ts_co_sleep",
+            "__tsCoCurrent": "ts_co_current", "__tsCoSelf": "ts_co_current", "__tsCoParkFor": "ts_co_park_for",
             "__tsCoPark": "ts_co_park", "__tsCoLock": "ts_co_lock", "__tsCoUnlock": "ts_co_unlock",
             "__tsCoWake": "ts_co_wake", "__tsMutexLock": "ts_par_mutex_lock#p.",
             "__tsMutexUnlock": "ts_par_mutex_unlock#p.", "__tsActorEnter": "ts_co_actor_enter#p.",
@@ -869,6 +870,10 @@ extension Lower {
         let r = switchCall("c:" + name, ids, resultTypes(sig.ret, []))
         for v in vals {
             drop(v)
+        }
+        if sig.name == "__tsCoSelf" {
+            // (Not a new reference.)
+            return own(Val(id: r[0], ty: sig.ret))
         }
         return r.isEmpty ? voidVal : Val(id: r[0], ty: sig.ret)
     }
@@ -925,7 +930,8 @@ extension Lower {
 
     // `Task { ... }` and `Task.detached { ... }`, of the library type `t`.
     func startTask(_ callee: Callee, _ args: [Arg], _ t: Ty) throws -> Val? {
-        var isTask = false
+        let of = c.taskArguments(callee) ?? []
+        var isTask = !of.isEmpty
         switch callee {
         case .name("Task"):
             isTask = !c.userTask && !c.isVariable("Task")
@@ -949,11 +955,14 @@ extension Lower {
             types.append(s)
         }
         let sig = try libraryFunc(names[base]!, types)
-        var body = x
-        body.isTask = true
+        let body = c.taskBody(x, of)
         var moves = false
         if case .method = callee {
             moves = mayMove(x)
+            let start = try libraryFunc("__tsDetached" + names[base]!.dropFirst(4), types)
+            return try invoke(
+                "call " + irName(need(start.symbol)), nil, nil, start,
+                [Arg(label: "__parallel", value: .bool(moves)), unlabeled(.closure(body))])
         } else {
             nextTask = .stays
         }

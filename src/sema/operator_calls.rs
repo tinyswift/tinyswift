@@ -82,6 +82,9 @@ impl Checker {
         }
         found.extend(self.funcs_named(&name).cloned());
         found.retain(|s| s.params.len() == args.len());
+        // Any value can become an `AnyHashable`, but no operator does that alone.
+        let hides = |t: &Type| self.is_any_hashable(*t) && operands.iter().all(|o| o.ty != Some(*t));
+        found.retain(|s| !s.params.iter().any(hides));
         found.sort_by(|a, b| a.symbol.cmp(&b.symbol));
         found.dedup_by(|a, b| a.symbol == b.symbol);
         let score = |sig: &FuncSig| operands.iter().zip(&sig.params).filter(|(o, p)| o.ty == Some(**p)).count();
@@ -318,9 +321,11 @@ impl Checker {
 
     /// The rules for where an operator function may be, and what it takes.
     pub(super) fn operator_decl(&mut self, f: &FuncDecl, sig: &FuncSig, owner: Option<StructId>) -> Result<()> {
-        // (The library's generic ones are those of `RangeReplaceableCollection`.)
+        // (The library's generic ones are those of `RangeReplaceableCollection`,
+        // and those that it gives a type of the program are of `Numeric`.)
         let library = stdlib::is_library(f.name_span);
-        if !operators::is_operator(&f.name) || library && f.generics.is_empty() {
+        let given = library && owner.is_some_and(|id| self.conforms_to(self.nominal_type(id), "AdditiveArithmetic"));
+        if !operators::is_operator(&f.name) || library && f.generics.is_empty() && !given {
             return Ok(());
         }
         self.operator_names.insert(f.name.clone());
@@ -342,6 +347,7 @@ impl Checker {
                 info.type_args.as_ref().map_or(info.name.clone(), |(name, _)| name.clone())
             };
             let takes = sig.params.iter().any(|p| match p {
+                Type::Class(p) if self.is_subclass(id, *p) => true,
                 Type::Struct(p) | Type::Class(p) | Type::Enum(p) => base(*p) == base(id),
                 _ => false,
             });

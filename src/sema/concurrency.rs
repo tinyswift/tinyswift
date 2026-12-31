@@ -37,6 +37,36 @@ pub(super) const TASK_OF: &str = "$task of ";
 /// `Task` as a generic struct, the function `Task { ... }` becomes,
 /// `Never` (for `Task<T, Never>`), task groups and the async sequence
 /// protocols. Library code may call async functions without `await`.
+/// The methods of `AsyncSequence` (`async_sequences.swift`).
+pub(super) const PIPE_METHODS: [&str; 13] = [
+    "map",
+    "compactMap",
+    "flatMap",
+    "filter",
+    "prefix",
+    "dropFirst",
+    "drop",
+    "first",
+    "contains",
+    "allSatisfy",
+    "reduce",
+    "min",
+    "max",
+];
+
+/// The names that give or make asynchronous sequences.
+pub const ASYNC_SEQUENCES: [&str; 6] = [
+    "AsyncStream",
+    "AsyncThrowingStream",
+    "AsyncSequence",
+    "AsyncIteratorProtocol",
+    "withTaskGroup",
+    "withThrowingTaskGroup",
+];
+
+pub(super) const TASK_LOCALS: &str = include_str!("task_locals.swift");
+pub(super) const PIPES: &str = include_str!("async_sequences.swift");
+
 pub(super) const PRELUDE: &str = "\
 enum Never: Error, Hashable {}
 // Each task runs on its own stack (see `crate::coro`), started at once
@@ -46,9 +76,178 @@ final class __Coroutine {
     var __body: (() -> Void)?
     var __done = false
     var __self: __Coroutine? = nil
+    var __cancelled = false
+    var __children: __Children? = nil
+    var __handlers: [__CancelHandler] = []
+    var __locals: __TaskLocals? = nil
     init(_ body: @escaping () -> Void) {
         __body = body
     }
+    func __isDone() -> Bool {
+        __tsCoLock(self)
+        defer {
+            __tsCoUnlock(self)
+        }
+        return __done
+    }
+    func __isCancelled() -> Bool {
+        __tsCoLock(self)
+        defer {
+            __tsCoUnlock(self)
+        }
+        return __cancelled
+    }
+    // Tells the task and its child tasks, and wakes it if it sleeps.
+    func __cancel() {
+        __tsCoLock(self)
+        if __cancelled || __done {
+            __tsCoUnlock(self)
+            return
+        }
+        __cancelled = true
+        let children = __children
+        let handlers = __handlers
+        __handlers = []
+        __tsCoWake(self)
+        __tsCoUnlock(self)
+        for h in handlers.reversed() {
+            h.__run()
+        }
+        children?.__cancel()
+    }
+    // `co`, which hasn't started, is a child task of this one, which runs.
+    func __adopt(_ co: __Coroutine) {
+        __tsCoLock(self)
+        let children = __children ?? __Children(__cancelled)
+        __children = children
+        __tsCoUnlock(self)
+        children.__add(co)
+    }
+    // Whether `h` waits to be run. (Not when the task is cancelled already.)
+    func __watch(_ h: __CancelHandler) -> Bool {
+        __tsCoLock(self)
+        defer {
+            __tsCoUnlock(self)
+        }
+        if !__cancelled {
+            __handlers.append(h)
+        }
+        return !__cancelled
+    }
+    func __unwatch() {
+        __tsCoLock(self)
+        if !__handlers.isEmpty {
+            __handlers.removeLast()
+        }
+        __tsCoUnlock(self)
+    }
+}
+final class __CancelHandler {
+    let __run: () -> Void
+    init(_ run: @escaping () -> Void) {
+        __run = run
+    }
+}
+// The child tasks of a task or of a group. Only one task adds to them, but
+// any may cancel them. (Never two locks at once: they may be the same.)
+final class __Children {
+    var __tasks: [__Coroutine] = []
+    var __room = 16
+    var __cancelled: Bool
+    init(_ cancelled: Bool) {
+        __cancelled = cancelled
+    }
+    func __isCancelled() -> Bool {
+        __tsCoLock(self)
+        defer {
+            __tsCoUnlock(self)
+        }
+        return __cancelled
+    }
+    func __add(_ co: __Coroutine) {
+        __tsCoLock(self)
+        var old: [__Coroutine] = []
+        if __tasks.count >= __room {
+            old = __tasks
+            __tasks = []
+        }
+        __tsCoUnlock(self)
+        if !old.isEmpty {
+            // Those that have finished go.
+            old = old.filter { !$0.__isDone() }
+            __room = max(16, 2 * old.count)
+        }
+        __tsCoLock(self)
+        let late = __cancelled
+        if !late {
+            __tasks += old
+            __tasks.append(co)
+        }
+        __tsCoUnlock(self)
+        if late {
+            co.__cancelled = true
+            for c in old {
+                c.__cancel()
+            }
+        }
+    }
+    func __cancel() {
+        __tsCoLock(self)
+        __cancelled = true
+        let tasks = __tasks
+        __tasks = []
+        __tsCoUnlock(self)
+        for t in tasks {
+            t.__cancel()
+        }
+    }
+}
+// The values that `withValue` gave to task-local variables (see
+// `task_locals.swift`), the latest first. New tasks start with those of the
+// task that starts them.
+final class __TaskLocals {
+    let __key: Int
+    let __before: __TaskLocals?
+    let __give: () -> Void
+    init(_ key: Int, _ before: __TaskLocals?, _ give: @escaping () -> Void) {
+        __key = key
+        __give = give
+        __before = before
+    }
+}
+enum __TopLocals {
+    // Those outside any task.
+    static var __values: __TaskLocals? = nil
+    static var __keys = 0
+}
+func __tsLocals() -> __TaskLocals? {
+    if let task = __tsCurrentTask() {
+        return task.__locals
+    }
+    return __TopLocals.__values
+}
+func __tsSetLocals(_ locals: __TaskLocals?) {
+    if let task = __tsCurrentTask() {
+        task.__locals = locals
+    } else {
+        __TopLocals.__values = locals
+    }
+}
+// Detached tasks start with none.
+func __tsWithoutLocals<T>(_ start: () -> T) -> T {
+    let locals = __tsLocals()
+    __tsSetLocals(nil)
+    defer {
+        __tsSetLocals(locals)
+    }
+    return start()
+}
+struct CancellationError: Error {
+    init() {}
+}
+// The task that runs, or nil at the top level of the program.
+func __tsCurrentTask() -> __Coroutine? {
+    return __tsCoCurrent() == 0 ? nil : __tsCoSelf()
 }
 // A finished task lets go of what its operation captured, and of its own
 // reference to the result, before it wakes the tasks that wait for it: they
@@ -59,6 +258,7 @@ func __tsCoEntry(_ co: __Coroutine) {
     co.__done = true
     __tsCoWake(co)
     __tsCoUnlock(co)
+    co.__children = nil
     // Perhaps the last reference, so it goes after `co.__self` is cleared.
     let last = co.__self
     co.__self = nil
@@ -74,6 +274,17 @@ func __tsCoRun(_ co: __Coroutine) {
 func __tsStartTask(_ body: @escaping () -> Void, parallel: Bool = false) -> __Coroutine {
     let co = __Coroutine(body)
     co.__self = co
+    co.__locals = __tsLocals()
+    __tsCoSpawn(co, parallel)
+    return co
+}
+// A child of the running task, and of `group`.
+func __tsStartChild(_ body: @escaping () -> Void, parallel: Bool, group: __Children?) -> __Coroutine {
+    let co = __Coroutine(body)
+    co.__self = co
+    co.__locals = __tsLocals()
+    __tsCurrentTask()?.__adopt(co)
+    group?.__add(co)
     __tsCoSpawn(co, parallel)
     return co
 }
@@ -113,45 +324,161 @@ final class __TaskBox<T> {
 }
 struct Task<Success: Sendable> {
     let __box: __TaskBox<Success>
-    func cancel() {}
+    let __co: __Coroutine
+    var isCancelled: Bool {
+        return __co.__isCancelled()
+    }
+    func cancel() {
+        __co.__cancel()
+    }
     func __value() async -> Success {
         let box = __box
         __tsWaitUntil(box, { box.__done })
         return box.__result!
     }
+    func __outcome() async -> Result<Success, Never> {
+        return .success(__value())
+    }
 }
 func __tsTask<Success>(_ operation: @escaping () -> Success, parallel: Bool = false) -> Task<Success> {
     let box = __TaskBox<Success>(operation)
-    __tsStartTask({
+    let co = __tsStartTask({
         box.__run()
         box.__finish()
     }, parallel: parallel)
-    return Task<Success>(__box: box)
+    return Task<Success>(__box: box, __co: co)
 }
 struct __VoidTask {
     let __co: __Coroutine
-    func cancel() {}
+    var isCancelled: Bool {
+        return __co.__isCancelled()
+    }
+    func cancel() {
+        __co.__cancel()
+    }
     func __value() async {
         let co = __co
         __tsWaitUntil(co, { co.__done })
+    }
+    func __outcome() async -> Result<(), Never> {
+        __value()
+        return .success(())
     }
 }
 func __tsVoidTask(_ operation: @escaping () -> Void, parallel: Bool = false) -> __VoidTask {
     return __VoidTask(__co: __tsStartTask(operation, parallel: parallel))
 }
 func __tsTaskIsCancelled() -> Bool {
-    return false
+    return __tsCurrentTask()?.__isCancelled() ?? false
 }
-func __tsTaskCheckCancellation() throws {}
+func __tsTaskCheckCancellation() throws {
+    if __tsTaskIsCancelled() {
+        throw CancellationError()
+    }
+}
+func withTaskCancellationHandler<T>(operation: () async throws -> T, onCancel handler: @escaping () -> Void) async rethrows -> T {
+    guard let task = __tsCurrentTask() else {
+        return try await operation()
+    }
+    if !task.__watch(__CancelHandler(handler)) {
+        handler()
+    }
+    defer {
+        task.__unwatch()
+    }
+    return try await operation()
+}
 func __tsTaskYield() async {
     __tsCoYield()
 }
 // Sleeping lets the other tasks run until the time has passed.
 func __tsTaskSleep(nanoseconds duration: UInt64) async throws {
-    __tsSpin(Int(duration))
+    try __tsRest(duration > 9_223_372_036_854_775_807 ? Int.max : Int(duration))
 }
 func __tsTaskSleepFor(_ duration: Duration) async throws {
-    __tsSpin(duration._nanoseconds)
+    try __tsRest(duration._nanoseconds)
+}
+func __tsTaskSleepUntil(until deadline: ContinuousClock.Instant, tolerance: Duration? = nil, clock: ContinuousClock) async throws {
+    try __tsRest(clock.now.duration(to: deadline)._nanoseconds)
+}
+func __tsTaskSuspendUntil(until deadline: SuspendingClock.Instant, tolerance: Duration? = nil, clock: SuspendingClock) async throws {
+    try __tsRest(clock.now.duration(to: deadline)._nanoseconds)
+}
+func __tsMainActorRun<T>(body: () throws -> T) async rethrows -> T {
+    return try body()
+}
+func __tsMainActorAssume<T>(_ operation: () throws -> T) rethrows -> T {
+    return try operation()
+}
+extension ContinuousClock {
+    func sleep(for duration: Duration, tolerance: Duration? = nil) async throws {
+        try __tsRest(duration._nanoseconds)
+    }
+    func sleep(until deadline: ContinuousClock.Instant, tolerance: Duration? = nil) async throws {
+        try __tsRest(now.duration(to: deadline)._nanoseconds)
+    }
+}
+extension SuspendingClock {
+    func sleep(for duration: Duration, tolerance: Duration? = nil) async throws {
+        try __tsRest(duration._nanoseconds)
+    }
+    func sleep(until deadline: SuspendingClock.Instant, tolerance: Duration? = nil) async throws {
+        try __tsRest(now.duration(to: deadline)._nanoseconds)
+    }
+}
+// Tasks of all priorities take turns.
+struct TaskPriority: RawRepresentable, Hashable, Comparable, CustomStringConvertible {
+    var rawValue: UInt8
+    init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+    static let high = TaskPriority(rawValue: 0x19)
+    static let userInitiated = TaskPriority(rawValue: 0x19)
+    static let medium = TaskPriority(rawValue: 0x15)
+    static let low = TaskPriority(rawValue: 0x11)
+    static let utility = TaskPriority(rawValue: 0x11)
+    static let background = TaskPriority(rawValue: 0x09)
+    static func < (a: TaskPriority, b: TaskPriority) -> Bool {
+        return a.rawValue < b.rawValue
+    }
+    var description: String {
+        switch rawValue {
+        case 0x19:
+            return \"TaskPriority.high\"
+        case 0x15:
+            return \"TaskPriority.medium\"
+        case 0x11:
+            return \"TaskPriority.low\"
+        case 0x09:
+            return \"TaskPriority.background\"
+        default:
+            return \"TaskPriority(rawValue: \\(rawValue))\"
+        }
+    }
+}
+func __tsTaskPriority() -> TaskPriority {
+    return .medium
+}
+func __tsRest(_ nanoseconds: Int) throws {
+    guard let task = __tsCurrentTask(), nanoseconds > 0 else {
+        __tsSpin(nanoseconds)
+        return try __tsTaskCheckCancellation()
+    }
+    let start = __tsMonotonicNanos()
+    var left = nanoseconds
+    __tsCoLock(task)
+    while left > 0 && !task.__cancelled {
+        if __tsCoParkFor(task, left) == 0 {
+            // (No other task can run meanwhile.)
+            __tsSpin(left)
+        }
+        left = nanoseconds - (__tsMonotonicNanos() - start)
+    }
+    let cancelled = task.__cancelled
+    __tsCoUnlock(task)
+    if cancelled {
+        throw CancellationError()
+    }
 }
 func __tsSpin(_ nanoseconds: Int) {
     if __tsCoSleep(nanoseconds) != 0 {
@@ -186,7 +513,13 @@ final class __OutcomeBox<T> {
 }
 struct __ThrowingTask<Success: Sendable> {
     let __box: __OutcomeBox<Success>
-    func cancel() {}
+    let __co: __Coroutine
+    var isCancelled: Bool {
+        return __co.__isCancelled()
+    }
+    func cancel() {
+        __co.__cancel()
+    }
     func __value() async throws -> Success {
         let box = __box
         __tsWaitUntil(box, { box.__done })
@@ -197,6 +530,16 @@ struct __ThrowingTask<Success: Sendable> {
             throw e
         }
     }
+    func __outcome() async -> Result<Success, any Error> {
+        let box = __box
+        __tsWaitUntil(box, { box.__done })
+        switch box.__outcome! {
+        case .value(let v):
+            return .success(v)
+        case .failure(let e):
+            return .failure(e)
+        }
+    }
 }
 final class __ErrorBox {
     var __errors: [any Error] = []
@@ -205,13 +548,26 @@ final class __ErrorBox {
 struct __ThrowingVoidTask {
     let __co: __Coroutine
     let __box: __ErrorBox
-    func cancel() {}
+    var isCancelled: Bool {
+        return __co.__isCancelled()
+    }
+    func cancel() {
+        __co.__cancel()
+    }
     func __value() async throws {
         let co = __co
         __tsWaitUntil(co, { co.__done })
         if !__box.__errors.isEmpty {
             throw __box.__errors[0]
         }
+    }
+    func __outcome() async -> Result<(), any Error> {
+        let co = __co
+        __tsWaitUntil(co, { co.__done })
+        if !__box.__errors.isEmpty {
+            return .failure(__box.__errors[0])
+        }
+        return .success(())
     }
 }
 func __tsThrowingVoidTask(_ operation: @escaping () throws -> Void, parallel: Bool = false) -> __ThrowingVoidTask {
@@ -227,24 +583,24 @@ func __tsThrowingVoidTask(_ operation: @escaping () throws -> Void, parallel: Bo
 }
 func __tsThrowingTask<Success>(_ operation: @escaping () throws -> Success, parallel: Bool = false) -> __ThrowingTask<Success> {
     let box = __OutcomeBox<Success>(operation)
-    __tsStartTask({
+    let co = __tsStartTask({
         box.__run()
         box.__finish()
     }, parallel: parallel)
-    return __ThrowingTask<Success>(__box: box)
+    return __ThrowingTask<Success>(__box: box, __co: co)
 }
 // `Task.detached { ... }`, which belongs to no actor.
 func __tsDetachedTask<Success>(__parallel: Bool = false, _ operation: @escaping () -> Success) -> Task<Success> {
-    return __tsTask(operation, parallel: __parallel)
+    return __tsWithoutLocals({ __tsTask(operation, parallel: __parallel) })
 }
 func __tsDetachedVoidTask(__parallel: Bool = false, _ operation: @escaping () -> Void) -> __VoidTask {
-    return __tsVoidTask(operation, parallel: __parallel)
+    return __tsWithoutLocals({ __tsVoidTask(operation, parallel: __parallel) })
 }
 func __tsDetachedThrowingTask<Success>(__parallel: Bool = false, _ operation: @escaping () throws -> Success) -> __ThrowingTask<Success> {
-    return __tsThrowingTask(operation, parallel: __parallel)
+    return __tsWithoutLocals({ __tsThrowingTask(operation, parallel: __parallel) })
 }
 func __tsDetachedThrowingVoidTask(__parallel: Bool = false, _ operation: @escaping () throws -> Void) -> __ThrowingVoidTask {
-    return __tsThrowingVoidTask(operation, parallel: __parallel)
+    return __tsWithoutLocals({ __tsThrowingVoidTask(operation, parallel: __parallel) })
 }
 // Continuations: waiting for one lets the other tasks run.
 final class __Continuation<T> {
@@ -362,20 +718,108 @@ enum __AsyncStreamTermination {
     case finished
     case cancelled
 }
+enum __StreamBuffering {
+    case unbounded
+    case bufferingOldest(Int)
+    case bufferingNewest(Int)
+}
+enum __StreamYield<Element> {
+    case enqueued(remaining: Int)
+    case dropped(Element)
+    case terminated
+}
 final class __AsyncStreamContinuation<Element> {
+    typealias YieldResult = __StreamYield<Element>
+    typealias Termination = __AsyncStreamTermination
+    typealias BufferingPolicy = __StreamBuffering
     var __items: [Element] = []
+    // How many of them were taken, and how many of the others went to a
+    // task that waited for them, so that they don't count as buffered.
+    var __taken = 0
+    var __promised = 0
+    var __waiting = false
+    var __limit = __StreamBuffering.unbounded
     var __finished = false
     var onTermination: ((__AsyncStreamTermination) -> Void)? = nil
     init() {}
-    func yield(_ value: Element) {
+    func yield(_ value: Element) -> __StreamYield<Element> {
         __tsCoLock(self)
-        if !__finished {
-            __items.append(value)
-            __tsCoWake(self)
+        defer {
+            __tsCoUnlock(self)
         }
-        __tsCoUnlock(self)
+        if __finished {
+            return .terminated
+        }
+        let buffered = __items.count - __taken - __promised
+        var room = Int.max
+        var newest = false
+        switch __limit {
+        case .unbounded:
+            break
+        case .bufferingOldest(let n):
+            room = n
+        case .bufferingNewest(let n):
+            room = n
+            newest = true
+        }
+        if __waiting && buffered == 0 {
+            __waiting = false
+            __promised += 1
+        } else if buffered < room {
+            room = room == Int.max ? room : room - buffered - 1
+        } else if newest && buffered > 0 {
+            let old = __items.remove(at: __taken + __promised)
+            __items.append(value)
+            return .dropped(old)
+        } else {
+            return .dropped(value)
+        }
+        __items.append(value)
+        __tsCoWake(self)
+        return .enqueued(remaining: room)
     }
-    func finish() {
+    func yield(with result: Result<Element, Never>) -> __StreamYield<Element> {
+        switch result {
+        case .success(let value):
+            return yield(value)
+        case .failure:
+            finish()
+            return .terminated
+        }
+    }
+    // Whether a task that asks for an element gets an answer.
+    func __ready() -> Bool {
+        if __taken < __items.count || __finished {
+            return true
+        }
+        __waiting = true
+        return false
+    }
+    func __isReady() -> Bool {
+        __tsCoLock(self)
+        defer {
+            __tsCoUnlock(self)
+        }
+        return __taken < __items.count || __finished
+    }
+    // The next element of a stream that is ready.
+    func __take() -> Element? {
+        if __taken == __items.count {
+            return nil
+        }
+        let value = __items[__taken]
+        __taken += 1
+        __promised = max(0, __promised - 1)
+        if __taken == __items.count {
+            __items = []
+            __taken = 0
+        } else if __taken >= 64 && 2 * __taken >= __items.count {
+            __items.removeFirst(__taken)
+            __taken = 0
+        }
+        return value
+    }
+    func __end(_ how: __AsyncStreamTermination) {
         __tsCoLock(self)
         let first = !__finished
         __finished = true
@@ -383,31 +827,74 @@ final class __AsyncStreamContinuation<Element> {
         __tsCoUnlock(self)
         if first, let f = onTermination {
             onTermination = nil
-            f(.finished)
+            f(how)
         }
+    }
+    func finish() {
+        __end(.finished)
+    }
+    // The task that waits for the next element was cancelled.
+    func __cancel() {
+        __end(.cancelled)
     }
 }
 // A stream buffers what its producer yields; its consumer waits for the
 // next element or the end.
-final class AsyncStream<Element> {
+final class AsyncStream<Element>: AsyncSequence, AsyncIteratorProtocol {
+    typealias Continuation = __AsyncStreamContinuation<Element>
+    typealias AsyncIterator = AsyncStream<Element>
+    typealias Iterator = AsyncStream<Element>
     let __continuation = __AsyncStreamContinuation<Element>()
-    var __taken = 0
-    init(_ build: (__AsyncStreamContinuation<Element>) -> Void) {
+    var __unfold: (() async -> Element?)? = nil
+    var __onCancel: (() -> Void)? = nil
+    init(bufferingPolicy limit: __StreamBuffering = __StreamBuffering.unbounded, _ build: (__AsyncStreamContinuation<Element>) -> Void) {
+        __continuation.__limit = limit
         build(__continuation)
     }
-    init(__empty: Bool) {}
+    init(__empty limit: __StreamBuffering) {
+        __continuation.__limit = limit
+    }
+    init(unfolding produce: @escaping () async -> Element?, onCancel: (() -> Void)? = nil) {
+        __unfold = produce
+        __onCancel = onCancel
+    }
+    // An element that `unfolding` makes.
+    func __unfolded(_ produce: () async -> Element?) async -> Element? {
+        if __tsTaskIsCancelled() {
+            __unfold = nil
+            __continuation.__finished = true
+            __onCancel?()
+            __onCancel = nil
+            return nil
+        }
+        let made = await produce()
+        if made == nil {
+            __unfold = nil
+            __continuation.__finished = true
+            __onCancel = nil
+        }
+        return made
+    }
     func next() async -> Element? {
         let c = __continuation
-        let s = self
-        __tsLockWhen(c, { s.__taken < c.__items.count || c.__finished })
+        if let produce = __unfold {
+            return await __unfolded(produce)
+        }
+        let task = c.__isReady() ? nil : __tsCurrentTask()
+        if let task, !task.__watch(__CancelHandler({ c.__cancel() })) {
+            c.__cancel()
+        }
+        defer {
+            task?.__unwatch()
+        }
+        __tsLockWhen(c, { c.__ready() })
         defer {
             __tsCoUnlock(c)
         }
-        if __taken == c.__items.count {
-            return nil
+        if let value = c.__take() {
+            return value
         }
-        __taken += 1
-        return c.__items[__taken - 1]
+        return nil
     }
     func makeAsyncIterator() -> AsyncStream<Element> {
         return self
@@ -416,57 +903,198 @@ final class AsyncStream<Element> {
 func __tsMakeStream<Element>(_ stream: AsyncStream<Element>) -> (stream: AsyncStream<Element>, continuation: __AsyncStreamContinuation<Element>) {
     return (stream: stream, continuation: stream.__continuation)
 }
+enum __AsyncThrowingStreamTermination {
+    case finished((any Error)?)
+    case cancelled
+}
+func __tsMakeThrowingStream<Element, Failure>(_ stream: AsyncThrowingStream<Element, Failure>) -> (stream: AsyncThrowingStream<Element, Failure>, continuation: __AsyncThrowingStreamContinuation<Element>) {
+    return (stream: stream, continuation: stream.__continuation)
+}
 final class __AsyncThrowingStreamContinuation<Element> {
+    typealias YieldResult = __StreamYield<Element>
+    typealias Termination = __AsyncThrowingStreamTermination
+    typealias BufferingPolicy = __StreamBuffering
     var __items: [Element] = []
+    // How many of them were taken, and how many of the others went to a
+    // task that waited for them, so that they don't count as buffered.
+    var __taken = 0
+    var __promised = 0
+    var __waiting = false
+    var __limit = __StreamBuffering.unbounded
     var __finished = false
     var __error: (any Error)? = nil
+    var onTermination: ((__AsyncThrowingStreamTermination) -> Void)? = nil
     init() {}
-    func yield(_ value: Element) {
+    func yield(_ value: Element) -> __StreamYield<Element> {
         __tsCoLock(self)
-        if !__finished {
-            __items.append(value)
-            __tsCoWake(self)
+        defer {
+            __tsCoUnlock(self)
         }
-        __tsCoUnlock(self)
-    }
-    func finish() {
-        __tsCoLock(self)
-        __finished = true
+        if __finished {
+            return .terminated
+        }
+        let buffered = __items.count - __taken - __promised
+        var room = Int.max
+        var newest = false
+        switch __limit {
+        case .unbounded:
+            break
+        case .bufferingOldest(let n):
+            room = n
+        case .bufferingNewest(let n):
+            room = n
+            newest = true
+        }
+        if __waiting && buffered == 0 {
+            __waiting = false
+            __promised += 1
+        } else if buffered < room {
+            room = room == Int.max ? room : room - buffered - 1
+        } else if newest && buffered > 0 {
+            let old = __items.remove(at: __taken + __promised)
+            __items.append(value)
+            return .dropped(old)
+        } else {
+            return .dropped(value)
+        }
+        __items.append(value)
         __tsCoWake(self)
-        __tsCoUnlock(self)
+        return .enqueued(remaining: room)
     }
-    func finish(throwing error: any Error) {
+    func yield(with result: Result<Element, any Error>) -> __StreamYield<Element> {
+        switch result {
+        case .success(let value):
+            return yield(value)
+        case .failure(let error):
+            finish(throwing: error)
+            return .terminated
+        }
+    }
+    // Whether a task that asks for an element gets an answer.
+    func __ready() -> Bool {
+        if __taken < __items.count || __finished {
+            return true
+        }
+        __waiting = true
+        return false
+    }
+    func __isReady() -> Bool {
         __tsCoLock(self)
-        if !__finished {
+        defer {
+            __tsCoUnlock(self)
+        }
+        return __taken < __items.count || __finished
+    }
+    // The next element of a stream that is ready.
+    func __take() -> Element? {
+        if __taken == __items.count {
+            return nil
+        }
+        let value = __items[__taken]
+        __taken += 1
+        __promised = max(0, __promised - 1)
+        if __taken == __items.count {
+            __items = []
+            __taken = 0
+        } else if __taken >= 64 && 2 * __taken >= __items.count {
+            __items.removeFirst(__taken)
+            __taken = 0
+        }
+        return value
+    }
+    // Whether this ended the stream.
+    func __end(_ error: (any Error)?) -> Bool {
+        __tsCoLock(self)
+        let first = !__finished
+        if first {
             __error = error
         }
         __finished = true
         __tsCoWake(self)
         __tsCoUnlock(self)
+        return first
+    }
+    func __tell(_ how: __AsyncThrowingStreamTermination) {
+        if let f = onTermination {
+            onTermination = nil
+            f(how)
+        }
+    }
+    func finish() {
+        if __end(nil) {
+            __tell(.finished(nil))
+        }
+    }
+    func finish(throwing error: any Error) {
+        if __end(error) {
+            __tell(.finished(error))
+        }
+    }
+    // The task that waits for the next element was cancelled.
+    func __cancel() {
+        if __end(nil) {
+            __tell(.cancelled)
+        }
     }
 }
-final class AsyncThrowingStream<Element, Failure> {
+final class AsyncThrowingStream<Element, Failure>: AsyncSequence, AsyncIteratorProtocol {
+    typealias Continuation = __AsyncThrowingStreamContinuation<Element>
+    typealias AsyncIterator = AsyncThrowingStream<Element, Failure>
+    typealias Iterator = AsyncThrowingStream<Element, Failure>
     let __continuation = __AsyncThrowingStreamContinuation<Element>()
-    var __taken = 0
-    init(_ build: (__AsyncThrowingStreamContinuation<Element>) -> Void) {
+    var __unfold: (() async throws -> Element?)? = nil
+    var __onCancel: (() -> Void)? = nil
+    init(bufferingPolicy limit: __StreamBuffering = __StreamBuffering.unbounded, _ build: (__AsyncThrowingStreamContinuation<Element>) -> Void) {
+        __continuation.__limit = limit
         build(__continuation)
+    }
+    init(__empty limit: __StreamBuffering) {
+        __continuation.__limit = limit
+    }
+    init(unfolding produce: @escaping () async throws -> Element?) {
+        __unfold = produce
+    }
+    // An element that `unfolding` makes.
+    func __unfolded(_ produce: () async throws -> Element?) async throws -> Element? {
+        if __tsTaskIsCancelled() {
+            __unfold = nil
+            __continuation.__finished = true
+            __onCancel?()
+            __onCancel = nil
+            return nil
+        }
+        let made = try await produce()
+        if made == nil {
+            __unfold = nil
+            __continuation.__finished = true
+            __onCancel = nil
+        }
+        return made
     }
     func next() async throws -> Element? {
         let c = __continuation
-        let s = self
-        __tsLockWhen(c, { s.__taken < c.__items.count || c.__finished })
+        if let produce = __unfold {
+            return try await __unfolded(produce)
+        }
+        let task = c.__isReady() ? nil : __tsCurrentTask()
+        if let task, !task.__watch(__CancelHandler({ c.__cancel() })) {
+            c.__cancel()
+        }
+        defer {
+            task?.__unwatch()
+        }
+        __tsLockWhen(c, { c.__ready() })
         defer {
             __tsCoUnlock(c)
         }
-        if __taken == c.__items.count {
-            if let e = c.__error {
-                c.__error = nil
-                throw e
-            }
-            return nil
+        if let value = c.__take() {
+            return value
         }
-        __taken += 1
-        return c.__items[__taken - 1]
+        if let e = c.__error {
+            c.__error = nil
+            throw e
+        }
+        return nil
     }
     func makeAsyncIterator() -> AsyncThrowingStream<Element, Failure> {
         return self
@@ -531,10 +1159,12 @@ final class __ThrowingVoidChild {
 }
 // A group's child tasks run as tasks; their results arrive in the order
 // they finish.
-final class TaskGroup<ChildTaskResult: Sendable> {
+final class TaskGroup<ChildTaskResult: Sendable>: AsyncSequence, AsyncIteratorProtocol {
+    typealias Element = ChildTaskResult
     var __results: [ChildTaskResult] = []
     var __taken = 0
     var __running = 0
+    let __members = __Children(false)
     init() {}
     func __starting() {
         __tsCoLock(self)
@@ -565,18 +1195,21 @@ final class TaskGroup<ChildTaskResult: Sendable> {
         return __taken == __results.count && __running == 0
     }
     var isCancelled: Bool {
-        return false
+        return __members.__isCancelled() || __tsTaskIsCancelled()
     }
     func addTask(__parallel: Bool = false, operation: @escaping () async -> ChildTaskResult) {
         __starting()
         let g = self
         let child = __Child<ChildTaskResult>(operation)
-        __tsStartTask({
+        _ = __tsStartChild({
             child.__run()
             g.__finished(child)
-        }, parallel: __parallel)
+        }, parallel: __parallel, group: __members)
     }
     func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async -> ChildTaskResult) -> Bool {
+        if isCancelled {
+            return false
+        }
         addTask(__parallel: __parallel, operation: operation)
         return true
     }
@@ -596,7 +1229,9 @@ final class TaskGroup<ChildTaskResult: Sendable> {
         __drain()
         __taken = __results.count
     }
-    func cancelAll() {}
+    func cancelAll() {
+        __members.__cancel()
+    }
     func makeAsyncIterator() -> TaskGroup<ChildTaskResult> {
         return self
     }
@@ -612,6 +1247,7 @@ final class __AsyncLet<T> {
     var __operation: (() async -> T)?
     var __result: T? = nil
     var __done = false
+    var __co: __Coroutine? = nil
     init(_ operation: @escaping () async -> T) {
         __operation = operation
     }
@@ -631,6 +1267,8 @@ final class __AsyncLet<T> {
         __tsWaitUntil(t, { t.__done })
     }
     func __end() {
+        __co?.__cancel()
+        __co = nil
         __wait()
         __result = nil
     }
@@ -641,15 +1279,16 @@ final class __AsyncLet<T> {
 }
 func __tsAsyncLet<T>(__parallel: Bool = false, operation: @escaping () async -> T) -> __AsyncLet<T> {
     let t = __AsyncLet<T>(operation)
-    __tsStartTask({
+    t.__co = __tsStartChild({
         t.__run()
         t.__finish()
-    }, parallel: __parallel)
+    }, parallel: __parallel, group: nil)
     return t
 }
 final class __VoidAsyncLet {
     var __operation: (() async -> Void)?
     var __done = false
+    var __co: __Coroutine? = nil
     init(_ operation: @escaping () async -> Void) {
         __operation = operation
     }
@@ -669,6 +1308,8 @@ final class __VoidAsyncLet {
         __tsWaitUntil(t, { t.__done })
     }
     func __end() {
+        __co?.__cancel()
+        __co = nil
         __wait()
     }
     func __value() async {
@@ -677,16 +1318,17 @@ final class __VoidAsyncLet {
 }
 func __tsVoidAsyncLet(__parallel: Bool = false, operation: @escaping () async -> Void) -> __VoidAsyncLet {
     let t = __VoidAsyncLet(operation)
-    __tsStartTask({
+    t.__co = __tsStartChild({
         t.__run()
         t.__finish()
-    }, parallel: __parallel)
+    }, parallel: __parallel, group: nil)
     return t
 }
 final class __ThrowingAsyncLet<T> {
     var __operation: (() async throws -> T)?
     var __outcome: __TaskOutcome<T>? = nil
     var __done = false
+    var __co: __Coroutine? = nil
     init(_ operation: @escaping () async throws -> T) {
         __operation = operation
     }
@@ -710,6 +1352,8 @@ final class __ThrowingAsyncLet<T> {
         __tsWaitUntil(t, { t.__done })
     }
     func __end() {
+        __co?.__cancel()
+        __co = nil
         __wait()
         __outcome = nil
     }
@@ -725,16 +1369,17 @@ final class __ThrowingAsyncLet<T> {
 }
 func __tsThrowingAsyncLet<T>(__parallel: Bool = false, operation: @escaping () async throws -> T) -> __ThrowingAsyncLet<T> {
     let t = __ThrowingAsyncLet<T>(operation)
-    __tsStartTask({
+    t.__co = __tsStartChild({
         t.__run()
         t.__finish()
-    }, parallel: __parallel)
+    }, parallel: __parallel, group: nil)
     return t
 }
 final class __ThrowingVoidAsyncLet {
     var __operation: (() async throws -> Void)?
     var __outcome: __TaskOutcome<Bool>? = nil
     var __done = false
+    var __co: __Coroutine? = nil
     init(_ operation: @escaping () async throws -> Void) {
         __operation = operation
     }
@@ -759,6 +1404,8 @@ final class __ThrowingVoidAsyncLet {
         __tsWaitUntil(t, { t.__done })
     }
     func __end() {
+        __co?.__cancel()
+        __co = nil
         __wait()
         __outcome = nil
     }
@@ -771,16 +1418,18 @@ final class __ThrowingVoidAsyncLet {
 }
 func __tsThrowingVoidAsyncLet(__parallel: Bool = false, operation: @escaping () async throws -> Void) -> __ThrowingVoidAsyncLet {
     let t = __ThrowingVoidAsyncLet(operation)
-    __tsStartTask({
+    t.__co = __tsStartChild({
         t.__run()
         t.__finish()
-    }, parallel: __parallel)
+    }, parallel: __parallel, group: nil)
     return t
 }
-final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
+final class ThrowingTaskGroup<ChildTaskResult: Sendable>: AsyncSequence, AsyncIteratorProtocol {
+    typealias Element = ChildTaskResult
     var __results: [__TaskOutcome<ChildTaskResult>] = []
     var __taken = 0
     var __running = 0
+    let __members = __Children(false)
     init() {}
     func __starting() {
         __tsCoLock(self)
@@ -811,18 +1460,21 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
         return __taken == __results.count && __running == 0
     }
     var isCancelled: Bool {
-        return false
+        return __members.__isCancelled() || __tsTaskIsCancelled()
     }
     func addTask(__parallel: Bool = false, operation: @escaping () async throws -> ChildTaskResult) {
         __starting()
         let g = self
         let child = __ThrowingChild<ChildTaskResult>(operation)
-        __tsStartTask({
+        _ = __tsStartChild({
             child.__run()
             g.__finished(child)
-        }, parallel: __parallel)
+        }, parallel: __parallel, group: __members)
     }
     func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async throws -> ChildTaskResult) -> Bool {
+        if isCancelled {
+            return false
+        }
         addTask(__parallel: __parallel, operation: operation)
         return true
     }
@@ -843,13 +1495,25 @@ final class ThrowingTaskGroup<ChildTaskResult: Sendable> {
             throw e
         }
     }
+    func nextResult() async -> Result<ChildTaskResult, any Error>? {
+        do {
+            guard let v = try await next() else {
+                return nil
+            }
+            return .success(v)
+        } catch {
+            return .failure(error)
+        }
+    }
     func waitForAll() async throws {
         __drain()
         while __taken < __results.count {
             _ = try await next()
         }
     }
-    func cancelAll() {}
+    func cancelAll() {
+        __members.__cancel()
+    }
     func makeAsyncIterator() -> ThrowingTaskGroup<ChildTaskResult> {
         return self
     }
@@ -858,6 +1522,7 @@ final class __VoidTaskGroup {
     var __count = 0
     var __taken = 0
     var __running = 0
+    let __members = __Children(false)
     init() {}
     func __starting() {
         __tsCoLock(self)
@@ -883,18 +1548,21 @@ final class __VoidTaskGroup {
         return __taken == __count && __running == 0
     }
     var isCancelled: Bool {
-        return false
+        return __members.__isCancelled() || __tsTaskIsCancelled()
     }
     func addTask(__parallel: Bool = false, operation: @escaping () async -> Void) {
         __starting()
         let g = self
         let child = __VoidChild(operation)
-        __tsStartTask({
+        _ = __tsStartChild({
             child.__run()
             g.__finished()
-        }, parallel: __parallel)
+        }, parallel: __parallel, group: __members)
     }
     func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async -> Void) -> Bool {
+        if isCancelled {
+            return false
+        }
         addTask(__parallel: __parallel, operation: operation)
         return true
     }
@@ -902,12 +1570,31 @@ final class __VoidTaskGroup {
         __drain()
         __taken = __count
     }
-    func cancelAll() {}
+    func next() async -> Void? {
+        let g = self
+        __tsLockWhen(g, { g.__taken < g.__count || g.__running == 0 })
+        defer {
+            __tsCoUnlock(g)
+        }
+        if __taken == __count {
+            return nil
+        }
+        __taken += 1
+        let one: Void? = .some(())
+        return one
+    }
+    func makeAsyncIterator() -> __VoidTaskGroup {
+        return self
+    }
+    func cancelAll() {
+        __members.__cancel()
+    }
 }
 final class __VoidThrowingTaskGroup {
     var __results: [__TaskOutcome<Bool>] = []
     var __taken = 0
     var __running = 0
+    let __members = __Children(false)
     init() {}
     func __starting() {
         __tsCoLock(self)
@@ -938,18 +1625,21 @@ final class __VoidThrowingTaskGroup {
         return __taken == __results.count && __running == 0
     }
     var isCancelled: Bool {
-        return false
+        return __members.__isCancelled() || __tsTaskIsCancelled()
     }
     func addTask(__parallel: Bool = false, operation: @escaping () async throws -> Void) {
         __starting()
         let g = self
         let child = __ThrowingVoidChild(operation)
-        __tsStartTask({
+        _ = __tsStartChild({
             child.__run()
             g.__finished(child)
-        }, parallel: __parallel)
+        }, parallel: __parallel, group: __members)
     }
     func addTaskUnlessCancelled(__parallel: Bool = false, operation: @escaping () async throws -> Void) -> Bool {
+        if isCancelled {
+            return false
+        }
         addTask(__parallel: __parallel, operation: operation)
         return true
     }
@@ -962,7 +1652,28 @@ final class __VoidThrowingTaskGroup {
             }
         }
     }
-    func cancelAll() {}
+    func next() async throws -> Void? {
+        let g = self
+        __tsLockWhen(g, { g.__taken < g.__results.count || g.__running == 0 })
+        defer {
+            __tsCoUnlock(g)
+        }
+        if __taken == __results.count {
+            return nil
+        }
+        __taken += 1
+        if case .failure(let e) = __results[__taken - 1] {
+            throw e
+        }
+        let one: Void? = .some(())
+        return one
+    }
+    func makeAsyncIterator() -> __VoidThrowingTaskGroup {
+        return self
+    }
+    func cancelAll() {
+        __members.__cancel()
+    }
 }
 // A group's scope ends once its child tasks have finished, and the results
 // nobody took end with it (a task may still hold the group for a moment).
@@ -978,7 +1689,20 @@ func __tsWithVoidThrowingTaskGroup<R>(_ body: (__VoidThrowingTaskGroup) async th
     defer {
         g.__end()
     }
-    return try await body(g)
+    do {
+        return try await body(g)
+    } catch {
+        g.cancelAll()
+        throw error
+    }
+}
+// The first error of a child task ends the group.
+func __tsWithDiscardingThrowingTaskGroup<R>(_ body: (__VoidThrowingTaskGroup) async throws -> R) async throws -> R {
+    return try await __tsWithVoidThrowingTaskGroup({ g in
+        let result = try await body(g)
+        try await g.waitForAll()
+        return result
+    })
 }
 func __tsWithTaskGroup<T, R>(_ body: (TaskGroup<T>) async -> R) async -> R {
     let g = TaskGroup<T>()
@@ -992,7 +1716,12 @@ func __tsWithThrowingTaskGroup<T, R>(_ body: (ThrowingTaskGroup<T>) async throws
     defer {
         g.__end()
     }
-    return try await body(g)
+    do {
+        return try await body(g)
+    } catch {
+        g.cancelAll()
+        throw error
+    }
 }
 ";
 
@@ -1129,10 +1858,16 @@ impl Checker {
         }
     }
 
-    /// `task.value` is a call of the task's `__value()`, which waits.
+    /// `task.value` is a call of the task's `__value()`, which waits, and
+    /// `task.result` one of its `__outcome()`.
     pub(super) fn throwing_task_value(&mut self, e: &mut Expr) -> Result<()> {
         let ExprKind::Member(base, name, span) = &e.kind else { return Ok(()) };
-        if name != "value" || self.user_task || self.type_name_expr(base).is_some() {
+        let method = match name.as_str() {
+            "value" => "__value",
+            "result" => "__outcome",
+            _ => return Ok(()),
+        };
+        if self.user_task || self.type_name_expr(base).is_some() {
             return Ok(());
         }
         let t = self.expr(&mut (**base).clone(), None)?;
@@ -1143,12 +1878,66 @@ impl Checker {
             let span = *span;
             let ExprKind::Member(base, _, _) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
             e.kind = ExprKind::Call {
-                callee: Callee::Method(base, "__value".into(), span),
+                callee: Callee::Method(base, method.into(), span),
                 args: Vec::new(),
                 target: CallTarget::Unresolved,
             };
         }
         Ok(())
+    }
+
+    /// Whether iterating over an `id` may throw; `None` if that isn't an
+    /// asynchronous sequence.
+    pub(super) fn sequence_throws(&self, id: StructId) -> Option<bool> {
+        let of = |id: StructId, name: &str| self.methods.get(&(id, name.to_string(), vec![]));
+        match of(id, "makeAsyncIterator")?.ret {
+            Type::Struct(it) | Type::Class(it) | Type::Enum(it) => Some(of(it, "next")?.throws.is_some()),
+            _ => None,
+        }
+    }
+
+    /// The library function that makes a pipe of a `t` before its method
+    /// `name` is called with `args`, if `t` is an `AsyncSequence`: one that
+    /// throws if the sequence or a closure does.
+    pub(super) fn async_pipe(&mut self, t: Type, name: &str, args: &[Arg]) -> Option<&'static str> {
+        let (Type::Struct(id) | Type::Class(id) | Type::Enum(id)) = t else { return None };
+        if !PIPE_METHODS.contains(&name) || !self.generic_funcs.contains_key("__tsAsyncPipe") {
+            return None;
+        }
+        let throws = self.sequence_throws(id)?;
+        let is_pipe = self
+            .struct_info(id)
+            .type_args
+            .as_ref()
+            .is_some_and(|(n, _)| n.starts_with("__Async") && n.ends_with("Pipe"));
+        if !is_pipe && self.names_method(id, name, false) || is_pipe && throws {
+            return None;
+        }
+        let closure_throws = !throws
+            && args.last().is_some_and(|a| match &a.value.kind {
+                ExprKind::Closure(c) => c.throws || throwing::closure_throws(&c.body),
+                _ => plain_expr(&a.value) && self.expr(&mut a.value.clone(), None).is_ok_and(Type::func_throws),
+            });
+        match throws || closure_throws {
+            true => Some("__tsAsyncThrowingPipe"),
+            false => (!is_pipe).then_some("__tsAsyncPipe"),
+        }
+    }
+
+    /// The name of the method that `name` stands for when its closure waits:
+    /// Swift has these twice.
+    pub(super) fn waiting_method(&self, t: Type, name: &str, args: &[Arg]) -> Option<&'static str> {
+        let (Type::Struct(id) | Type::Class(id)) = t else { return None };
+        let new = match name {
+            "withValue" => "__withValue",
+            "measure" => "__measure",
+            _ => return None,
+        };
+        let waits = args.last().is_some_and(|a| match &a.value.kind {
+            ExprKind::Closure(c) => c.is_async || closure_awaits(&c.body),
+            _ => false,
+        });
+        (waits && self.names_method(id, new, false)).then_some(new)
     }
 
     /// `await x`.
@@ -1185,7 +1974,10 @@ impl Checker {
             }
             _ => None,
         };
-        let t = annotated.or(expected.filter(|t| !has_unknown(*t))).unwrap_or(Type::Void);
+        let resumed = resumed_with(c).cloned();
+        let t = annotated.or(expected.filter(|t| !has_unknown(*t)));
+        // `{ c in c.resume(returning: 3) }` says it, too.
+        let t = t.or_else(|| self.expr(&mut resumed?, None).ok()).unwrap_or(Type::Void);
         let nspan = *nspan;
         let f = match (throwing, t == Type::Void) {
             (false, true) => "__tsWithVoidContinuation",
@@ -1314,6 +2106,42 @@ impl Checker {
             || info.type_args.as_ref().is_some_and(|(n, _)| n == "__AsyncLet" || n == "__ThrowingAsyncLet")
     }
 
+    fn is_instant(&self, t: Type) -> bool {
+        matches!(t, Type::Struct(id) if matches!(self.struct_info(id).name.as_str(),
+            "ContinuousClock.Instant" | "SuspendingClock.Instant"))
+    }
+
+    pub(super) fn is_clock_instant(&mut self, e: &Expr) -> bool {
+        plain_expr(e) && self.expr(&mut e.clone(), None).is_ok_and(|t| self.is_instant(t))
+    }
+
+    /// `.seconds(1)` in `clock.now + .seconds(1)` is a `Duration`.
+    pub(super) fn clock_operand(&mut self, l: &mut Expr, r: &mut Expr, hint: Option<Type>) {
+        let ExprKind::Call { callee, .. } = &mut r.kind else { return };
+        let Callee::ImplicitMember(name, span) = &*callee else { return };
+        let mut is_instant = self.is_clock_instant(l);
+        // `.now + .seconds(1)`
+        if let (ExprKind::ImplicitMember(m, at), Some(t @ Type::Struct(id))) = (&l.kind, hint)
+            && self.is_instant(t)
+        {
+            is_instant = true;
+            let (m, at) = (m.clone(), *at);
+            let clock = self.struct_info(id).name.trim_end_matches(".Instant").to_string();
+            let clock = Expr::new(ExprKind::Name(clock), at);
+            let base = Expr::new(ExprKind::Member(Box::new(clock), "Instant".into(), at), at);
+            *l = Expr::new(ExprKind::Member(Box::new(base), m, at), l.span);
+        }
+        if is_instant {
+            let base = Expr::new(ExprKind::Name("Duration".into()), *span);
+            *callee = Callee::Method(Box::new(base), name.clone(), *span);
+        }
+    }
+
+    /// Whether `e` is a `SuspendingClock`.
+    fn is_suspending(&mut self, e: &Expr) -> bool {
+        matches!(self.expr(&mut e.clone(), None), Ok(Type::Struct(id)) if self.struct_info(id).name == "SuspendingClock")
+    }
+
     pub(super) fn rewrite_task(&mut self, e: &mut Expr) -> Result<()> {
         if self.user_task {
             return Ok(());
@@ -1330,27 +2158,64 @@ impl Checker {
             detached = true;
             *callee = Callee::Name("Task".into(), *span);
         }
+        // `Task<Int, any Error> { .. }` says what the closure gives.
+        if let ExprKind::Call { callee, args, .. } = &mut e.kind
+            && let Callee::Type(TypeRef { kind: TypeRefKind::Generic(n, of), span }) = callee
+            && let ("Task", [success, failure]) = (n.as_str(), of.as_slice())
+            && let Some(ExprKind::Closure(c)) = args.last_mut().map(|a| &mut a.value.kind)
+        {
+            c.ret.get_or_insert(success.clone());
+            c.throws |= !matches!(&failure.kind, TypeRefKind::Name(n) if n == "Never");
+            *callee = Callee::Name("Task".into(), *span);
+        }
         match &mut e.kind {
-            ExprKind::Member(b, name, span) if task_static(b) && name == "isCancelled" => {
+            ExprKind::Member(b, name, span)
+                if task_static(b) && matches!(name.as_str(), "isCancelled" | "currentPriority" | "basePriority") =>
+            {
                 let span = *span;
+                let f = if name == "isCancelled" { "__tsTaskIsCancelled" } else { "__tsTaskPriority" };
                 e.kind = ExprKind::Call {
-                    callee: Callee::Name("__tsTaskIsCancelled".into(), span),
+                    callee: Callee::Name(f.into(), span),
                     args: Vec::new(),
                     target: CallTarget::Unresolved,
                 };
+                return Ok(());
+            }
+            // `MainActor.run { .. }`: such a program has no other threads
+            // (see `main_actor_marks`).
+            ExprKind::Call { callee, args, .. } if main_actor_call(callee).is_some() => {
+                let Callee::Method(_, _, span) = &*callee else { unreachable!() };
+                let span = *span;
+                let f = main_actor_call(callee).unwrap();
+                *callee = Callee::Name(f.into(), span);
+                args.retain(|a| a.label.as_deref() != Some("resultType"));
                 return Ok(());
             }
             ExprKind::Call { callee: Callee::Method(b, name, span), args, .. } if task_static(b) => {
                 let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
                 let f = match (name.as_str(), labels.as_slice()) {
                     ("sleep", [Some("nanoseconds")]) => "__tsTaskSleep",
-                    ("sleep", [Some("for")]) => "__tsTaskSleepFor",
+                    ("sleep", [Some("for")] | [Some("for"), Some("tolerance")]) => "__tsTaskSleepFor",
+                    ("sleep", [Some("for"), Some("clock")] | [Some("for"), Some("tolerance"), Some("clock")]) => {
+                        "__tsTaskSleepFor"
+                    }
+                    ("sleep", [Some("until"), Some("clock")] | [Some("until"), Some("tolerance"), Some("clock")]) => {
+                        "__tsTaskSleepUntil"
+                    }
                     ("yield", []) => "__tsTaskYield",
                     ("checkCancellation", []) => "__tsTaskCheckCancellation",
                     _ => return Ok(()),
                 };
                 let span = *span;
+                let f = match args.last().map(|a| &a.value).filter(|_| f == "__tsTaskSleepUntil") {
+                    Some(Expr { kind: ExprKind::ImplicitMember(m, _), .. }) if m == "suspending" => {
+                        "__tsTaskSuspendUntil"
+                    }
+                    Some(clock) if plain_expr(clock) && self.is_suspending(clock) => "__tsTaskSuspendUntil",
+                    _ => f,
+                };
                 if f == "__tsTaskSleepFor" {
+                    args.truncate(1);
                     args[0].label = None;
                 }
                 let ExprKind::Call { args, .. } = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
@@ -1364,8 +2229,8 @@ impl Checker {
         }
         let ExprKind::Call { callee: Callee::Name(name, _), .. } = &mut e.kind else { return Ok(()) };
         if let Some(group) = match name.as_str() {
-            "withTaskGroup" => Some("TaskGroup"),
-            "withThrowingTaskGroup" => Some("ThrowingTaskGroup"),
+            "withTaskGroup" | "withDiscardingTaskGroup" => Some("TaskGroup"),
+            "withThrowingTaskGroup" | "withThrowingDiscardingTaskGroup" => Some("ThrowingTaskGroup"),
             _ => None,
         } {
             return rewrite_task_group(e, group);
@@ -1400,24 +2265,100 @@ impl Checker {
     }
 }
 
-/// `AsyncStream(Int.self) { .. }` becomes `AsyncStream<Int> { .. }`, and
-/// `AsyncStream.makeStream(of: Int.self)` becomes
-/// `__tsMakeStream(AsyncStream<Int>(__empty: true))`.
-fn rewrite_stream(e: &mut Expr) -> Result<Option<()>> {
-    let type_of = |x: &Expr| match &x.kind {
+/// The library function for `MainActor.run` and `MainActor.assumeIsolated`.
+fn main_actor_call(callee: &Callee) -> Option<&'static str> {
+    let Callee::Method(b, name, _) = callee else { return None };
+    match name.as_str() {
+        _ if !matches!(&b.kind, ExprKind::Name(n) if n == "MainActor") => None,
+        "run" => Some("__tsMainActorRun"),
+        "assumeIsolated" => Some("__tsMainActorAssume"),
+        _ => None,
+    }
+}
+
+/// `x` in `{ c in c.resume(returning: x) }`.
+fn resumed_with(c: &Closure) -> Option<&Expr> {
+    let [Stmt { kind: StmtKind::Expr(e) | StmtKind::Return(Some(e)), .. }] = c.body.stmts.as_slice() else {
+        return None;
+    };
+    let ExprKind::Call { callee: Callee::Method(recv, resume, _), args, .. } = &e.kind else { return None };
+    let own = matches!(&recv.kind, ExprKind::Name(n) if c.params.first().map_or("$0", |p| &p.0) == n);
+    match args.as_slice() {
+        [a] if own && resume == "resume" && a.label.as_deref() == Some("returning") && plain_expr(&a.value) => {
+            Some(&a.value)
+        }
+        _ => None,
+    }
+}
+
+/// `T` in `T.self`.
+fn type_named(x: &Expr) -> Option<TypeRef> {
+    match &x.kind {
         ExprKind::Member(base, m, _) if m == "self" => type_refs::type_ref_of(base),
         _ => None,
-    };
+    }
+}
+
+/// `AsyncStream.makeStream(of: Int.self)`, `AsyncStream<Int>.makeStream()`
+/// and the same for `AsyncThrowingStream`.
+pub(super) fn make_stream(e: &mut Expr) -> Result<()> {
     let span = e.span;
+    let ExprKind::Call { callee, args, .. } = &mut e.kind else { return Ok(()) };
+    let Callee::Method(b, m, mspan) = callee else { return Ok(()) };
+    if m != "makeStream" {
+        return Ok(());
+    }
+    let (n, mut targs) = match super::type_refs::type_ref_of(b).map(|t| t.kind) {
+        Some(TypeRefKind::Name(n)) => (n, Vec::new()),
+        Some(TypeRefKind::Generic(n, targs)) => (n, targs),
+        _ => return Ok(()),
+    };
+    let make = match n.as_str() {
+        "AsyncStream" => "__tsMakeStream",
+        "AsyncThrowingStream" => "__tsMakeThrowingStream",
+        _ => return Ok(()),
+    };
+    if targs.is_empty() {
+        let of = |l: &str| args.iter().find(|a| a.label.as_deref() == Some(l)).and_then(|a| type_named(&a.value));
+        let Some(t) = of("of") else {
+            let message = "expected the element type, as in 'makeStream(of: Int.self)'";
+            return Err(Diagnostic::error(span, message));
+        };
+        targs.push(t);
+        if n == "AsyncThrowingStream" {
+            let any = TypeRef { kind: TypeRefKind::Name("Error".into()), span: *mspan };
+            targs.push(of("throwing").unwrap_or(any));
+        }
+    }
+    let mspan = *mspan;
+    let limit = match args.iter_mut().find(|a| a.label.as_deref() == Some("bufferingPolicy")) {
+        Some(a) => std::mem::replace(&mut a.value, Expr::new(ExprKind::Nil, mspan)),
+        None => Expr::new(ExprKind::ImplicitMember("unbounded".into(), mspan), mspan),
+    };
+    let stream = Expr::new(
+        ExprKind::Call {
+            callee: Callee::Type(TypeRef { kind: TypeRefKind::Generic(n, targs), span: mspan }),
+            args: vec![Arg { label: Some("__empty".into()), value: limit }],
+            target: CallTarget::Unresolved,
+        },
+        span,
+    );
+    *callee = Callee::Name(make.into(), mspan);
+    *args = vec![Arg { label: None, value: stream }];
+    Ok(())
+}
+
+/// `AsyncStream(Int.self) { .. }` becomes `AsyncStream<Int> { .. }`, and
+/// `AsyncStream.makeStream(of: Int.self)` becomes
+/// `__tsMakeStream(AsyncStream<Int>(__empty: .unbounded))`.
+fn rewrite_stream(e: &mut Expr) -> Result<Option<()>> {
     let ExprKind::Call { callee, args, .. } = &mut e.kind else { return Ok(None) };
     match callee {
         Callee::Name(n, nspan) if matches!(n.as_str(), "AsyncStream" | "AsyncThrowingStream") => {
-            let Some(t) = args.first().filter(|a| a.label.is_none()).and_then(|a| type_of(&a.value)) else {
+            let Some(t) = args.first().filter(|a| a.label.is_none()).and_then(|a| type_named(&a.value)) else {
                 return Ok(None);
             };
             args.remove(0);
-            // `bufferingPolicy:` does not matter: nothing is dropped.
-            args.retain(|a| a.label.as_deref() != Some("bufferingPolicy"));
             if let Some(a) = args.iter_mut().find(|a| a.label.as_deref() == Some("throwing")) {
                 return Err(Diagnostic::error(a.value.span, "typed stream failures are not supported yet"));
             }
@@ -1426,28 +2367,6 @@ fn rewrite_stream(e: &mut Expr) -> Result<Option<()>> {
                 targs.push(TypeRef { kind: TypeRefKind::Name("Error".into()), span: *nspan });
             }
             *callee = Callee::Type(TypeRef { kind: TypeRefKind::Generic(n.clone(), targs), span: *nspan });
-            Ok(Some(()))
-        }
-        Callee::Method(b, m, mspan)
-            if m == "makeStream" && matches!(&b.kind, ExprKind::Name(n) if n == "AsyncStream") =>
-        {
-            let Some(t) = args.iter().find(|a| a.label.as_deref() == Some("of")).and_then(|a| type_of(&a.value)) else {
-                return Err(Diagnostic::error(span, "expected the element type, as in 'makeStream(of: Int.self)'"));
-            };
-            let mspan = *mspan;
-            let stream = Expr::new(
-                ExprKind::Call {
-                    callee: Callee::Type(TypeRef {
-                        kind: TypeRefKind::Generic("AsyncStream".into(), vec![t]),
-                        span: mspan,
-                    }),
-                    args: vec![Arg { label: Some("__empty".into()), value: Expr::new(ExprKind::Bool(true), mspan) }],
-                    target: CallTarget::Unresolved,
-                },
-                span,
-            );
-            *callee = Callee::Name("__tsMakeStream".into(), mspan);
-            *args = vec![Arg { label: None, value: stream }];
             Ok(Some(()))
         }
         _ => Ok(None),
@@ -1460,7 +2379,9 @@ fn rewrite_stream(e: &mut Expr) -> Result<Option<()>> {
 fn rewrite_task_group(e: &mut Expr, group: &str) -> Result<()> {
     let span = e.span;
     let ExprKind::Call { callee: Callee::Name(name, _), args, .. } = &mut e.kind else { unreachable!() };
-    let mut child = None;
+    // Such a group's tasks have no results.
+    let discarding = name.contains("Discarding");
+    let mut child = discarding.then(|| TypeRef { kind: TypeRefKind::Name("Void".into()), span });
     let mut result = None;
     let mut body = None;
     for a in std::mem::take(args) {
@@ -1512,7 +2433,10 @@ fn rewrite_task_group(e: &mut Expr, group: &str) -> Result<()> {
     if c.ret.is_none() {
         c.ret = result;
     }
-    *name = format!("__tsWith{}", group.trim_start_matches("__"));
+    *name = match (discarding, group.as_str()) {
+        (true, "__VoidThrowingTaskGroup") => "__tsWithDiscardingThrowingTaskGroup".into(),
+        _ => format!("__tsWith{}", group.trim_start_matches("__")),
+    };
     *args = vec![Arg { label: None, value: body }];
     Ok(())
 }

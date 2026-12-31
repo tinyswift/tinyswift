@@ -7,6 +7,11 @@ use super::*;
 /// Marks all the arguments of a variadic parameter, given as one array.
 const ELEMENTS: &str = "$elements";
 
+/// The parameter `xs: T...` given on as all the arguments of another.
+pub(super) fn given(xs: Expr) -> ExprKind {
+    ExprKind::Tuple(vec![(Some(ELEMENTS.into()), xs)])
+}
+
 fn elements(elems: Vec<Expr>, span: Span) -> ExprKind {
     ExprKind::Tuple(vec![(Some(ELEMENTS.into()), Expr::new(ExprKind::ArrayLit(elems), span))])
 }

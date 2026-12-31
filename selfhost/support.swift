@@ -241,6 +241,9 @@ func __tsActorLeave<A>(_ actor: A, _ before: Int) { fatalError() }
 func __tsCoSpawn(_ co: __Coroutine, _ parallel: Bool) { fatalError() }
 func __tsCoYield() -> Int { fatalError() }
 func __tsCoSleep(_ nanoseconds: Int) -> Int { fatalError() }
+func __tsCoCurrent() -> Int { fatalError() }
+func __tsCoSelf() -> __Coroutine { fatalError() }
+func __tsCoParkFor<T>(_ x: T, _ nanoseconds: Int) -> Int { fatalError() }
 func __tsCoPark<T>(_ x: T) -> Int { fatalError() }
 func __tsCoLock<T>(_ x: T) { fatalError() }
 func __tsCoUnlock<T>(_ x: T) { fatalError() }

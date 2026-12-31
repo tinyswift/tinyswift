@@ -1,0 +1,17 @@
+start 0 nobody []
+inside 5 nobody []
+both 5 ada []
+again 6 ada []
+after 5 nobody []
+outside 0 nobody []
+42
+throws 9 nobody []
+caught 0 nobody []
+waiting 7 nobody []
+task 7 nobody []
+detached 0 nobody []
+child 7 nobody []
+group 27
+nested 0 nobody ["a", "b"]
+one 0 nobody ["a"]
+1 2 0

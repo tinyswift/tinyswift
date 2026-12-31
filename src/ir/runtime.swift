@@ -2232,35 +2232,74 @@ func _coAddTimer(_ time: Int, _ co: Int) {
     _setWord(_coTimerCount(), n + 1)
 }
 
+/// Takes the timer at place `at` of the heap away.
+func _coDropTimer(_ at: Int) {
+    let heap = _word(_coTimers())
+    let n = _word(_coTimerCount()) - 1
+    _setWord(_coTimerCount(), n)
+    if at == n {
+        return
+    }
+    let last = heap + n * 24
+    var i = at
+    while 2 * i + 1 < n {
+        var k = 2 * i + 1
+        if k + 1 < n && _coBefore(heap + (k + 1) * 24, heap + k * 24) {
+            k += 1
+        }
+        if !_coBefore(heap + k * 24, last) {
+            break
+        }
+        _coCopyTimer(heap + k * 24, heap + i * 24)
+        i = k
+    }
+    while i > 0 && _coBefore(last, heap + (i - 1) / 2 * 24) {
+        _coCopyTimer(heap + (i - 1) / 2 * 24, heap + i * 24)
+        i = (i - 1) / 2
+    }
+    _coCopyTimer(last, heap + i * 24)
+}
+
 /// Wakes the sleepers whose time has come. Returns when the next one's
 /// comes, or 0 without any.
 func _coFireTimers() -> Int {
-    var n = _word(_coTimerCount())
-    if n == 0 {
+    if _word(_coTimerCount()) == 0 {
         return 0
     }
     let heap = _word(_coTimers())
     let now = __tsMonotonicNanos()
-    while n > 0 && _word(heap) <= now {
-        _coPush(_word(heap + 16))
-        n -= 1
-        let last = heap + n * 24
-        var i = 0
-        while 2 * i + 1 < n {
-            var k = 2 * i + 1
-            if k + 1 < n && _coBefore(heap + (k + 1) * 24, heap + k * 24) {
-                k += 1
-            }
-            if !_coBefore(heap + k * 24, last) {
-                break
-            }
-            _coCopyTimer(heap + k * 24, heap + i * 24)
-            i = k
+    while _word(_coTimerCount()) > 0 && _word(heap) <= now {
+        let co = _word(heap + 16)
+        _coDropTimer(0)
+        // One that is parked on an object may have been woken already.
+        if _word(co + 16) == 2 {
+            _coUnpark(co)
         }
-        _coCopyTimer(last, heap + i * 24)
+        if _word(co + 16) != 0 {
+            _coPush(co)
+        }
     }
-    _setWord(_coTimerCount(), n)
-    return n == 0 ? 0 : _word(heap)
+    return _word(_coTimerCount()) == 0 ? 0 : _word(heap)
+}
+
+/// Takes a parked task off the list of its object.
+func _coUnpark(_ co: Int) {
+    let list = _coBucket(_word(co + 8))
+    var before = 0
+    var c = _word(list)
+    while c != co {
+        before = c
+        c = _word(c)
+    }
+    let next = _word(co)
+    if before == 0 {
+        _setWord(list, next)
+    } else {
+        _setWord(before, next)
+    }
+    if next == 0 {
+        _setWord(list + 8, before)
+    }
 }
 
 /// Outside any task: runs the next ready task or, if `block`, waits for a
@@ -2516,22 +2555,56 @@ func _coBucket(_ key: Int) -> Int {
     return _word(_coParked()) + Int(hash >> 56) * 16
 }
 
-func _tsCoPark(_ key: Int) -> Int {
-    if _coResumed() {
-        return 1
-    }
-    let co = _coCurrent()
+/// Adds the running task to those parked on an object.
+func _coEnqueue(_ co: Int, _ key: Int) {
     let list = _coBucket(key)
     _setWord(co, 0)
     _setWord(co + 8, key)
-    _setWord(co + 16, 1)
     if _word(list) == 0 {
         _setWord(list, co)
     } else {
         _setWord(_word(list + 8), co)
     }
     _setWord(list + 8, co)
+}
+
+func _tsCoPark(_ key: Int) -> Int {
+    if _coResumed() {
+        return 1
+    }
+    let co = _coCurrent()
+    _coEnqueue(co, key)
+    _setWord(co + 16, 1)
     return _coLeave()
+}
+
+/// Parks the running task (not the code outside any) on an object, but only
+/// for a time.
+func _tsCoParkFor(_ key: Int, _ nanoseconds: Int) -> Int {
+    let co = _coCurrent()
+    if _coResumed() {
+        let heap = _word(_coTimers())
+        var i = 0
+        while i < _word(_coTimerCount()) {
+            if _word(heap + 24 * i + 16) == co {
+                _coDropTimer(i)
+                break
+            }
+            i += 1
+        }
+        return 1
+    }
+    let now = __tsMonotonicNanos()
+    _coEnqueue(co, key)
+    _setWord(co + 16, 2)
+    _coAddTimer(nanoseconds > Int.max - now ? Int.max : now + nanoseconds, co)
+    return _coLeave()
+}
+
+/// What the running task was started with, 0 outside any.
+func _tsCoRunning() -> Int {
+    let co = _word(_coRunning())
+    return co == 0 ? 0 : _word(co + 32)
 }
 
 /// Makes the tasks parked on an object ready, in the order they came.

@@ -526,8 +526,40 @@ struct Stmt {
 let moreNames = [
     "AnyHashable", "TextOutputStream", "MemoryLayout", "Identifiable", "ObjectIdentifier", "AnyIterator", "AnySequence", "IteratorSequence",
     "UnfoldSequence", "UnfoldFirstSequence", "sequence", "numericCast", "withExtendedLifetime",
+    "StringInterpolation", "DefaultStringInterpolation", "StringInterpolationProtocol",
 ]
+
+// Whether `t` is a literal with `\(x, label: y)` in it.
+func interpolatesMore(_ t: Token) -> Bool {
+    guard case .str(let parts) = t.tok else {
+        return false
+    }
+    for p in parts {
+        if case .interp(let inner) = p {
+            if inner.count > 1 && isPunctToken(inner[1], ":") {
+                return true
+            }
+            var depth = 0
+            for x in inner {
+                if isPunctToken(x, "(") || isPunctToken(x, "[") || isPunctToken(x, "{") {
+                    depth += 1
+                } else if isPunctToken(x, ")") || isPunctToken(x, "]") || isPunctToken(x, "}") {
+                    depth -= 1
+                }
+                if (depth == 0 && isPunctToken(x, ",")) || interpolatesMore(x) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
 let moreCollectionNames = ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement"]
+// The names that give or make asynchronous sequences.
+let asyncSequenceNames = [
+    "AsyncStream", "AsyncThrowingStream", "AsyncSequence", "AsyncIteratorProtocol", "withTaskGroup", "withThrowingTaskGroup",
+]
 // What gives or names a buffer pointer (src/sema/buffers.swift).
 let bufferNames = [
     "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "UnsafeRawBufferPointer", "UnsafeMutableRawBufferPointer",
@@ -828,6 +860,9 @@ struct File {
     var more = false
     var moreCollections = false
     var buffers = false
+    // Whether it needs `async_sequences.swift` and `task_locals.swift`.
+    var asyncSequences = false
+    var taskLocals = false
     // The dependencies it imports.
     var moduleImports: [String] = []
     var moduleImportsAt: [Int] = []
@@ -1292,13 +1327,16 @@ func parseTokens(
         file.codable = tokens.contains { codableNames.contains(identText($0)) }
         for (i, t) in tokens.enumerated() {
             let word = identText(t)
-            if moreNames.contains(word)
+            if moreNames.contains(word) || interpolatesMore(t) || (word == "lazy" && i > 0 && isPunctToken(tokens[i - 1], "."))
                 || (word == "to" && i + 2 < tokens.count && isPunctToken(tokens[i + 1], ":") && isPunctToken(tokens[i + 2], "&"))
             {
                 file.more = true
             }
             if moreCollectionNames.contains(word) {
                 file.moreCollections = true
+            }
+            if asyncSequenceNames.contains(word) {
+                file.asyncSequences = true
             }
             if bufferNames.contains(word) {
                 file.buffers = true
@@ -1307,6 +1345,7 @@ func parseTokens(
                 file.collections = true
             }
         }
+        file.taskLocals = usesTaskLocals(tokens)
         file.collections = file.collections || file.moreCollections || file.buffers
         return file
     } catch let e as ParseError {
@@ -1526,6 +1565,24 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
                 continue
             }
         }
+        // `String.StringInterpolation` is `DefaultStringInterpolation`.
+        if modifier == "String" && i + 2 < tokens.count && isPunctToken(tokens[i + 1], "."),
+            identText(tokens[i + 2]) == "StringInterpolation"
+        {
+            var member = false
+            if let last = out.last, isPunctToken(last, ".") {
+                member = true
+            }
+            if !member {
+                out.append(
+                    Token(
+                        tok: .ident(defaultInterpolation), newlineBefore: newline || t.newlineBefore, spaceBefore: t.spaceBefore,
+                        at: t.at, end: tokens[i + 2].end))
+                newline = false
+                i += 3
+                continue
+            }
+        }
         if let m = accessModifier(tokens, i), m.next < tokens.count, continuesDecl(tokens[m.next]) {
             newline = newline || t.newlineBefore
             i = m.next
@@ -1559,7 +1616,14 @@ func mainActorMarks(_ tokens: [Token]) -> (marks: [Int: Bool], others: Bool) {
     ]
     var marks: [Int: Bool] = [:]
     var others = false
-    for i in 0..<tokens.count where identText(tokens[i]) == "@MainActor" {
+    for i in 0..<tokens.count {
+        // (`MainActor.run { ... }`)
+        if identText(tokens[i]) == "MainActor" && i + 1 < tokens.count && isPunctToken(tokens[i + 1], ".") {
+            others = true
+        }
+        if identText(tokens[i]) != "@MainActor" {
+            continue
+        }
         var next = i + 1
         while next < tokens.count && (word(tokens[next]).hasPrefix("@") || modifiers.contains(word(tokens[next]))) {
             next += 1
@@ -1766,6 +1830,100 @@ func returningNil(_ s: Stmt, _ failable: Bool, _ caught: Bool) throws -> Stmt {
         return s
     }
     return Stmt(kind: kind, at: s.at, namesAt: s.namesAt, end: s.end, branches: s.branches)
+}
+
+// Marks all the arguments of a variadic parameter, given as one array.
+let elementsLabel = "$elements"
+
+// What a call that stands for an interpolation with labels or with several
+// values is named, and the static function next to each
+// `appendInterpolation` that gives a changed copy (see
+// src/sema/interpolation.rs).
+let interpolateName = "$interpolate"
+// The same for `appendLiteral`.
+let interpolateLiteral = "$interpolateLiteral"
+// The library's `String.StringInterpolation`.
+let defaultInterpolation = "DefaultStringInterpolation"
+
+// `methods` with the static functions that those named `appendInterpolation`
+// and `appendLiteral` need.
+func withCompanions(_ methods: [FuncDecl]) -> [FuncDecl] {
+    var out = methods
+    for f in methods where f.kind == "normal" {
+        if f.name == "appendInterpolation" {
+            out.append(companion(f, interpolateName))
+        } else if f.name == "appendLiteral" {
+            out.append(companion(f, interpolateLiteral))
+        }
+    }
+    return out
+}
+
+// The declarations with the companions of their methods.
+func withCompanions(_ items: [Item]) -> [Item] {
+    var out: [Item] = []
+    for item in items {
+        switch item {
+        case .typeDecl(let d):
+            var new = d
+            new.body.methods = withCompanions(d.body.methods)
+            out.append(.typeDecl(new))
+        case .extensionDecl(let d):
+            var new = d
+            new.body.methods = withCompanions(d.body.methods)
+            out.append(.extensionDecl(new))
+        case .enumDecl(let d):
+            var new = d
+            new.body.methods = withCompanions(d.body.methods)
+            out.append(.enumDecl(new))
+        default:
+            out.append(item)
+        }
+    }
+    return out
+}
+
+// `static func $interpolate(_ into: Self, _ x: T) -> Self {
+// var copy = into; copy.appendInterpolation(x); return copy }`.
+func companion(_ f: FuncDecl, _ name: String) -> FuncDecl {
+    let at = f.nameAt
+    func placed(_ e: Expr) -> Expr {
+        return e.placed(at, end: at)
+    }
+    var args: [Arg] = []
+    for p in f.params {
+        var value = placed(Expr.name(p.name))
+        if p.isInout {
+            value = placed(Expr(kind: .inOut(value)))
+        } else if p.autoclosure {
+            value = placed(Expr.call(.name(p.name), []))
+        } else if p.variadic {
+            value = placed(Expr.tuple([elementsLabel], [value]))
+        }
+        args.append(Arg(label: p.label ?? "", value: value))
+    }
+    let (into, copy) = ("__into", "__copy")
+    var call = placed(Expr.call(.method(placed(Expr.name(copy)), f.name), args))
+    if f.isAsync {
+        call = placed(Expr(kind: .awaitExpr(call)))
+    }
+    if f.throwing {
+        call = placed(Expr(kind: .tryExpr("plain", call)))
+    }
+    let own = TypeRef.name("Self").placed(at, end: at)
+    var first = Stmt.varDecl(f.isMutating, copy, nil, placed(Expr.name(into))).placed(at, end: at)
+    first.namesAt = [at]
+    var made = f
+    made.kind = "static"
+    made.name = name
+    made.isMutating = false
+    made.isOverride = false
+    made.consuming = false
+    made.params =
+        [FuncParam(label: nil, name: into, type: own, defaultValue: nil, isInout: false, convention: "", at: at, end: at)] + f.params
+    made.ret = own
+    made.body = [first, Stmt.expr(call).placed(at, end: at), Stmt.returnStmt(placed(Expr.name(copy))).placed(at, end: at)]
+    return made
 }
 
 // The function that stands for the calls of an initializer `init?`:
@@ -2848,11 +3006,59 @@ struct Parser {
         }
     }
 
+    // After the type `e`: `Int?.none` and `Optional<Int>.some(1)`, which are
+    // `nil as Int?` and `1 as Int?`.
+    mutating func optionalCase(_ e: Expr) throws -> Expr? {
+        var type = TypeRef.name("")
+        var dot = 0
+        switch e.kind {
+        case .name(let n):
+            guard isPunct("?"), let c = n.first, c >= "A" && c <= "Z" else {
+                return nil
+            }
+            type = TypeRef(kind: .optional(TypeRef.name(n).placed(e.at, end: e.end))).placed(e.at, end: e.end)
+            dot = 1
+        case .typeExpr(let t):
+            switch t.kind {
+            case .optional:
+                type = t
+            case .generic("Optional", let args):
+                type = TypeRef(kind: .optional(args[0])).placed(t.at, end: t.end)
+            default:
+                return nil
+            }
+        default:
+            return nil
+        }
+        let name = isPunctAt(dot, ".") ? identAt(dot + 1) : ""
+        let some = name == "some" && isPunctAt(dot + 2, "(")
+        if name != "none" && !some {
+            return nil
+        }
+        for _ in 0..<dot + 2 {
+            _ = bump()
+        }
+        var value = Expr.null.placed(lastPlace(), end: lastEnd())
+        if some {
+            _ = bump()
+            let saved = noTrailing
+            noTrailing = false
+            defer { noTrailing = saved }
+            value = try expr()
+            try expect(")", "to end argument list")
+        }
+        return Expr.cast(value, "as", type).placed(e.at, end: lastEnd())
+    }
+
     mutating func postfixOf(_ start: Expr) throws -> Expr {
         var e = start
         var chained = false
         while true {
             let tight = !token().spaceBefore
+            if let made = try optionalCase(e) {
+                e = made
+                continue
+            }
             if case .custom(.postfix, let op) = peek(0) {
                 _ = bump()
                 e = operatorCall(Fix.postfix.function(op), e, nil).placed(e.at, end: lastEnd())
@@ -3103,7 +3309,15 @@ struct Parser {
                         throw ParseError(message: "expected expression in interpolation", at: sub.here())
                     }
                     do {
-                        pieces.append(.interp(try sub.expr()))
+                        let first = sub.pos
+                        let args = try sub.callArgs()
+                        if args.count == 1 && args[0].label.isEmpty {
+                            pieces.append(.interp(args[0].value))
+                        } else {
+                            // `\(x, label: y)`
+                            let at = sub.toks[first].at
+                            pieces.append(.interp(Expr.call(.name(interpolateName), args).placed(at, at, end: sub.lastEnd())))
+                        }
                         unsafeSpans += sub.unsafeSpans
                         usedParams = max(usedParams, sub.usedParams)
                     } catch let e as ParseError {
@@ -3144,7 +3358,8 @@ struct Parser {
                     return .call(.type(ty), args)
                 }
                 pos = save - 1
-                if let ty = try? typeRef(), isPunct(".") {
+                // (`(Int, Set<Int>).self`)
+                if let ty = try? typeRef(), isPunct(".") || isPunct(")") || isPunct("]") || isPunct(",") {
                     return .typeExpr(ty)
                 }
                 pos = save
@@ -3227,7 +3442,7 @@ struct Parser {
         case ".":
             var name = identAt(0)
             let start = here()
-            if isPunct("init") && isPunctAt(1, "(") {
+            if isPunct("init") && (isPunctAt(1, "(") || isPunctAt(1, "{")) {
                 // `.init(x)`, of the type that is expected here.
                 name = "init"
             }
@@ -3439,7 +3654,10 @@ struct Parser {
                 "protocol type '\(name)' specialized with too \(how) type arguments (got \(args.count), but expected \(primary.count))",
                 at: start)
         }
-        for k in 0..<args.count {
+        // (Whether a sequence of the library fails is not known: it throws if
+        // its iterator says so.)
+        let hidden = name == "AsyncSequence" || name == "AsyncIteratorProtocol"
+        for k in 0..<args.count where !(hidden && primary[k] == "Failure") {
             same.append(.same(subject.isEmpty ? primary[k] : "\(subject).\(primary[k])", at, args[k]))
         }
         return [name]
@@ -4304,7 +4522,7 @@ struct Parser {
         }
         out += nested
         nested = []
-        out = overriddenFields(out)
+        out = withCompanions(overriddenFields(out))
         globals.methods += observedGlobals.methods
         if !globals.methods.isEmpty {
             out.append(
@@ -7120,7 +7338,7 @@ struct Parser {
         }
         body = first + body
         if awaited {
-            return try forAwait(start, tried, vars, tuple, lo, body, places.first ?? noPlace)
+            return try forAwait(start, tried, vars, tuple, lo, body, places)
         }
         var s = Stmt.forEach(vars, tuple, lo, body)
         if let h = hi {
@@ -7170,10 +7388,17 @@ struct Parser {
     // `{ var it = seq.makeAsyncIterator(); while let x = [try] await it.next() { body } }`
     // (with `try`, `while true { guard let x = try await it.next() else { break } ... }`).
     func forAwait(
-        _ start: Int, _ tried: Bool, _ vars: [String], _ tuple: Bool, _ seq: Expr, _ body: [Stmt], _ place: Int
+        _ start: Int, _ tried: Bool, _ vars: [String], _ tuple: Bool, _ seq: Expr, _ body: [Stmt], _ places: [Int]
     ) throws -> Stmt {
+        var vars = vars
+        var body = body
         if tuple {
-            throw ParseError(message: "tuple patterns in 'for await' loops are not supported yet", at: start)
+            // `for await (k, v) in g { ... }`: `let (k, v) = x` comes first.
+            let element = Expr.name("$asyncElement").placed(seq.at, end: seq.end)
+            var names = Stmt.tupleDecl(false, vars, element).placed(seq.at, end: seq.end)
+            names.namesAt = places
+            body.insert(names, at: 0)
+            vars = ["$asyncElement"]
         }
         let it = "$asyncIterator"
         let make = Expr.call(.method(seq, "makeAsyncIterator"), []).placed(seq.at, end: seq.end)
@@ -7182,7 +7407,7 @@ struct Parser {
             value = .tryExpr("plain", value)
         }
         let name = vars[0] == "_" ? "$asyncElement" : vars[0]
-        let cond = Cond.bind(false, name, value, place)
+        let cond = Cond.bind(false, name, value, places.first ?? noPlace)
         var loop: Stmt
         if tried {
             loop = .whileStmt([.expr(.bool(true))], [.guardStmt([cond], [.breakStmt("")])] + body)
@@ -7362,10 +7587,16 @@ struct Parser {
             let subs = try subpatterns(bind)
             return .enumCase("", c, subs.0, subs.1)
         }
-        let n = identAt(0)
+        var n = identAt(0)
         if !n.isEmpty && n.first! >= "A" && n.first! <= "Z" && isPunctAt(1, ".") && !identAt(2).isEmpty {
             _ = bump()
             _ = bump()
+            // `Outer.Inner.case`
+            while let first = identAt(0).first, first >= "A" && first <= "Z", isPunctAt(1, "."), !identAt(2).isEmpty {
+                n += "." + identAt(0)
+                _ = bump()
+                _ = bump()
+            }
             let c = try identName("enum case name")
             let subs = try subpatterns(bind)
             return .enumCase(plainType(n).0, c, subs.0, subs.1)
@@ -7445,6 +7676,14 @@ struct Parser {
         return (labels, subs)
     }
 
+    // The pattern of a `catch`: a `{` after it starts the body.
+    mutating func catchPattern() throws -> Pattern {
+        let saved = noTrailing
+        noTrailing = true
+        defer { noTrailing = saved }
+        return try pattern("")
+    }
+
     mutating func catchClause() throws -> CatchClause {
         let start = here()
         _ = bump()
@@ -7455,7 +7694,7 @@ struct Parser {
                 _ = bump()
                 ty = try typeRef()
             } else if isPunct("let") || isPunct("var") {
-                var p = try pattern("")
+                var p = try catchPattern()
                 if case .cast(let sub, let t) = p.kind {
                     ty = t
                     p = sub
@@ -7465,7 +7704,7 @@ struct Parser {
                 }
                 pat = p
             } else {
-                var p = try pattern("")
+                var p = try catchPattern()
                 switch p.kind {
                 case .cast(let sub, let t):
                     ty = t

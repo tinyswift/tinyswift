@@ -434,8 +434,61 @@ extension Checker {
 
     // Whether the sequence `n` gets the method `name` from an array.
     func isSequenceMethod(_ n: String, _ name: String) -> Bool {
+        if pipeMethods.contains(name) && sequenceThrows(n) != nil {
+            return !namesMethod(n, name, false)
+        }
         return (sequenceMethods.contains(name) || arraySequenceMethods.contains(name)) && sequenceIterator(n) != nil
-            && !structs[n]!.methods.contains(where: { $0.name == name })
+            && !namesMethod(n, name, false)
+    }
+
+    // Whether `n` has a method `name` of its own, which may take a closure.
+    // (`{ ... }` is not for the `contains(_:)` of a range or a set.)
+    func namesMethod(_ n: String, _ name: String, _ closure: Bool) -> Bool {
+        let hides = closure && name == "contains"
+        return structs[n]!.methods.contains(where: { $0.name == name && !(hides && $0.labels.first != "where") })
+            || (genericMethods[n] ?? []).contains(where: {
+            $0.decl.name == name && !(hides && $0.decl.params.first?.label != "where")
+        })
+    }
+
+    // The library's version of a sequence's method that stops as soon as it
+    // knows enough: the sequence may go on forever.
+    func endingSequenceMethod(_ name: String, _ args: [Arg]) -> String? {
+        guard args.count == 1 else {
+            return nil
+        }
+        let label = args[0].label
+        let closure = isClosureArg(args[0].value)
+        switch name {
+        case "prefix":
+            if label == "while" || (label.isEmpty && closure) {
+                return "__Sequence_prefixWhile"
+            }
+            return label.isEmpty ? "__Sequence_prefix" : nil
+        case "first":
+            return label == "where" || label.isEmpty ? "__Sequence_firstWhere" : nil
+        case "allSatisfy":
+            return label.isEmpty ? "__Sequence_allSatisfy" : nil
+        case "contains":
+            if label == "where" || (label.isEmpty && closure) {
+                return "__Sequence_containsWhere"
+            }
+            return label.isEmpty ? "__Sequence_contains" : nil
+        default:
+            return nil
+        }
+    }
+
+    // `xs.lazy` as a call of the library's `__tsLazy(xs)`.
+    mutating func lazyCall(_ t: Ty, _ base: Expr) -> (Callee, [Arg])? {
+        var isSequence = builtinElement(t) != nil
+        if case .named(let n) = t, sequenceIterator(n) != nil {
+            isSequence = fieldNamed(structs[n]!, "lazy") == nil && !namesMethod(n, "lazy", false)
+        }
+        guard isSequence, libraryTypes["LazySequence"] != nil else {
+            return nil
+        }
+        return (.name("__tsLazy"), [unlabeled(checked(t, base))])
     }
 
     // Whether `n` stands for a built-in type to which the library gives a

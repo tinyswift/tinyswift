@@ -19,6 +19,8 @@
 //!   all tasks on one thread they have nothing to do.
 //! - `ts_co_yield()` lets the other ready tasks run.
 //! - `ts_co_sleep(ns)` parks the caller for a time (0 if it can't).
+//! - `ts_co_park_for(key, ns)` is `ts_co_park` that also ends after a time.
+//! - `ts_co_current()` is the `arg` of the running task, 0 outside any.
 //! - `ts_co_wait_fd(fd, events)` parks it until a file descriptor is ready
 //!   (`poll` events: 1 to read, 4 to write). It returns 1, or 0 if the
 //!   descriptor was closed in the meantime: its number may be another
@@ -82,6 +84,7 @@ typedef struct ts_co {
     int64_t *actor;          /* the lock of the actor it is on, if any */
     int64_t key;             /* the object it is parked on */
     int parked;
+    int timed;               /* parked on `key`, but only for a time */
     char *stack;
     size_t size;
     ts_co_fn fn;
@@ -397,22 +400,50 @@ static void ts_co_add_timer(ts_worker *w, int64_t at, ts_co *co) {
     w->timers[i] = t;
 }
 
+/* Takes the first timer of `w` (or the one at `i`) away. */
+static void ts_co_drop_timer(ts_worker *w, int64_t i) {
+    ts_co_timer t = w->timers[--w->ntimers];
+    if (i == w->ntimers) return;
+    int64_t k;
+    while ((k = 2 * i + 1) < w->ntimers) {
+        if (k + 1 < w->ntimers && ts_co_before(w->timers[k + 1], w->timers[k])) k++;
+        if (!ts_co_before(w->timers[k], t)) break;
+        w->timers[i] = w->timers[k];
+        i = k;
+    }
+    while (i > 0 && ts_co_before(t, w->timers[(i - 1) / 2])) {
+        w->timers[i] = w->timers[(i - 1) / 2];
+        i = (i - 1) / 2;
+    }
+    w->timers[i] = t;
+}
+
+/* Whether `co` was still parked on its key, on which it no longer is. */
+static int ts_co_unpark(ts_co *co) {
+    int64_t key = co->key;
+    ts_co_lock(key);
+    struct ts_bucket *b = ts_co_bucket(key);
+    ts_co *before = 0, *c = b->head;
+    while (c && c != co) before = c, c = c->next;
+    if (c) {
+        if (before) before->next = co->next; else b->head = co->next;
+        if (b->tail == co) b->tail = before;
+        co->next = 0;
+    }
+    ts_co_unlock(key);
+    return c != 0;
+}
+
 /* Wakes the sleepers whose time has come; how long until the next one, in
    nanoseconds (-1 without any). */
 static int64_t ts_co_fire_timers(ts_worker *w) {
     if (w->ntimers == 0) return -1;
     int64_t now = ts_co_now();
     while (w->ntimers > 0 && w->timers[0].at <= now) {
-        ts_co_push(w, w->timers[0].co);
-        ts_co_timer t = w->timers[--w->ntimers];
-        int64_t i = 0, k;
-        while ((k = 2 * i + 1) < w->ntimers) {
-            if (k + 1 < w->ntimers && ts_co_before(w->timers[k + 1], w->timers[k])) k++;
-            if (!ts_co_before(w->timers[k], t)) break;
-            w->timers[i] = w->timers[k];
-            i = k;
-        }
-        w->timers[i] = t;
+        ts_co *co = w->timers[0].co;
+        ts_co_drop_timer(w, 0);
+        /* (One that was woken is on its way already.) */
+        if (!co->timed || ts_co_unpark(co)) ts_co_push(w, co);
     }
     return w->ntimers ? w->timers[0].at - now : -1;
 }
@@ -943,6 +974,31 @@ int64_t ts_co_park(int64_t key) {
     return r;
 }
 
+int64_t ts_co_park_for(int64_t key, int64_t ns) {
+    ts_worker *w = ts_worker_get();
+    ts_co *co = w->current;
+    int64_t now = ts_co_now();
+    ts_co_enqueue(w, key);
+    co->timed = 1;
+    ts_co_add_timer(w, ns > INT64_MAX - now ? INT64_MAX : now + ns, co);
+    ts_co_unlock(key);
+    ts_co_suspend(w);
+    co->timed = 0;
+    for (int64_t i = 0; i < w->ntimers; i++) {
+        if (w->timers[i].co == co) {
+            ts_co_drop_timer(w, i);
+            break;
+        }
+    }
+    ts_co_lock(key);
+    return 1;
+}
+
+int64_t ts_co_current(void) {
+    ts_worker *w = ts_worker_get();
+    return w->current == &w->top ? 0 : w->current->arg;
+}
+
 void ts_co_wake(int64_t key) {
     struct ts_bucket *b = ts_co_bucket(key);
     ts_co *co = b->head;
@@ -1024,7 +1080,16 @@ void ts_co_unwait_fd(int64_t fd) {
 }
 #else
 /* No stack switching here: a task runs to completion when it starts. */
-void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel, int64_t busy) { (void)parallel; (void)busy; ((ts_co_fn)(intptr_t)fn)(arg); }
+static int64_t ts_co_running;
+void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel, int64_t busy) {
+    (void)parallel; (void)busy;
+    int64_t before = ts_co_running;
+    ts_co_running = arg;
+    ((ts_co_fn)(intptr_t)fn)(arg);
+    ts_co_running = before;
+}
+int64_t ts_co_current(void) { return ts_co_running; }
+int64_t ts_co_park_for(int64_t key, int64_t ns) { (void)key; (void)ns; return 0; }
 int64_t ts_co_yield(void) { return 0; }
 int64_t ts_co_run(void) { return 0; }
 void ts_co_lock(int64_t key) { (void)key; }
@@ -1071,5 +1136,9 @@ pub fn is_runtime(name: &str) -> bool {
 /// Whether C function `name` belongs to the runtime and never waits, so
 /// that native code need not write out its buffered output before calling it.
 pub fn is_quiet(name: &str) -> bool {
-    is_runtime(name) && !matches!(name, "ts_co_park" | "ts_co_yield" | "ts_co_run" | "ts_co_sleep" | "ts_co_wait_fd")
+    is_runtime(name)
+        && !matches!(
+            name,
+            "ts_co_park" | "ts_co_park_for" | "ts_co_yield" | "ts_co_run" | "ts_co_sleep" | "ts_co_wait_fd"
+        )
 }

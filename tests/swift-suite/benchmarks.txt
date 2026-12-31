@@ -34,6 +34,7 @@ DictionaryBridge
 DictionaryBridgeToObjC
 DictionaryLiteralTest
 DictionaryOfAnyHashableStrings
+DictionaryRemove
 DictionarySubscriptDefault
 ErrorHandling
 Exclusivity
@@ -71,6 +72,7 @@ RGBHistogram
 RangeIteration
 RangeOverlaps
 RecursiveOwnedParameter
+SequenceAlgos
 Sim2DArray
 SortArrayInClass
 SortLargeExistentials

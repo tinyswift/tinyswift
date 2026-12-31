@@ -3,11 +3,31 @@
 // src/sema/literals.swift) is expected, a literal is a call of its
 // initializer.
 
-// Marks all the arguments of a variadic parameter, given as one array.
-let elementsLabel = "$elements"
-
 // What enums with raw values conform to.
 let rawProtocol = "RawRepresentable"
+
+// Whether `x` is a part of a literal with labels or several values.
+func isLabeled(_ x: Expr) -> Bool {
+    if case .call(.name(let n), _) = x.kind {
+        return n == interpolateName
+    }
+    return false
+}
+
+// Whether an extension in `items` says how `\(x)` shows some values.
+func showsValues(_ items: [Item]) -> Bool {
+    for item in items {
+        guard case .extensionDecl(let d) = item, d.name == defaultInterpolation || d.name == "StringInterpolationProtocol" else {
+            continue
+        }
+        for m in d.body.methods where m.name == "appendInterpolation" {
+            if let first = m.params.first, first.label == nil, m.params.filter({ $0.defaultValue == nil }).count <= 1 {
+                return true
+            }
+        }
+    }
+    return false
+}
 
 // The array that stands for all the arguments of a variadic parameter, if
 // `e` is one.
@@ -16,6 +36,25 @@ func givenElements(_ e: Expr) -> Expr? {
         return parts[0]
     }
     return nil
+}
+
+// `pieces` with text, if only `""`, before and after each value: Swift
+// appends all of it.
+func alternating(_ pieces: [Piece]) -> [Piece] {
+    var all: [Piece] = []
+    var text = ""
+    for p in pieces {
+        switch p {
+        case .lit(let s):
+            text += s
+        case .interp:
+            all.append(.lit(text))
+            all.append(p)
+            text = ""
+        }
+    }
+    all.append(.lit(text))
+    return all
 }
 
 extension Checker {
@@ -41,6 +80,83 @@ extension Checker {
             break
         }
         return try redirectValue(.name(n), [Arg(label: label, value: value.placed(e.at, end: e.end))], t)
+    }
+
+    // The literal `"a \(x)"`, where the program says something about
+    // interpolation: as calls of that.
+    func ownInterpolation(_ e: Expr, _ expected: Ty?) -> Expr? {
+        guard case .str(let pieces) = e.kind, structs[defaultInterpolation] != nil, e.at != noPlace, !isStrLiteral(e) else {
+            return nil
+        }
+        if let t = expected, case .named(let n) = t {
+            let of = n + ".StringInterpolation"
+            if structs[of] == nil {
+                return nil
+            }
+            var length = 0
+            var count = 0
+            for p in pieces {
+                switch p {
+                case .lit(let s):
+                    length += s.utf8.count
+                case .interp:
+                    count += 1
+                }
+            }
+            var all = startOf(of, length, count, e)
+            for p in alternating(pieces) {
+                switch p {
+                case .lit(let s):
+                    let text = Expr.str([.lit(s)]).placed(like: e)
+                    let base = Expr.name(of).placed(like: e)
+                    let args = [Arg(label: "", value: all), Arg(label: "", value: text)]
+                    all = Expr.call(.method(base, interpolateLiteral), args).placed(like: e)
+                case .interp(let x):
+                    all = appended(of, all, x)
+                }
+            }
+            return Expr.call(.name(n), [Arg(label: "stringInterpolation", value: all)]).placed(like: e)
+        }
+        var out: [Piece] = []
+        var changed = false
+        for p in pieces {
+            if case .interp(let x) = p, isLabeled(x) || shownByProgram && !isMade(x) {
+                let text = appended(defaultInterpolation, startOf(defaultInterpolation, 0, 1, x), x)
+                out.append(.interp(Expr.member(text, "description").placed(like: x)))
+                changed = true
+            } else {
+                out.append(p)
+            }
+        }
+        return changed ? Expr.str(out).placed(like: e) : nil
+    }
+
+    // Whether `x` is what `ownInterpolation` made of a part.
+    func isMade(_ x: Expr) -> Bool {
+        if case .member(let of, _) = x.kind, case .call(.method(_, let n), _) = of.kind {
+            return n == interpolateName
+        }
+        return false
+    }
+
+    // `of(literalCapacity: n, interpolationCount: count)`
+    func startOf(_ of: String, _ n: Int, _ count: Int, _ e: Expr) -> Expr {
+        let args = [
+            Arg(label: "literalCapacity", value: Expr.int(n).placed(like: e)),
+            Arg(label: "interpolationCount", value: Expr.int(count).placed(like: e)),
+        ]
+        return Expr.call(.name(of), args).placed(like: e)
+    }
+
+    // `into` with the part `x` of a literal.
+    func appended(_ of: String, _ into: Expr, _ x: Expr) -> Expr {
+        var args = [Arg(label: "", value: into)]
+        if case .call(.name(let n), let given) = x.kind, n == interpolateName {
+            args += given
+        } else {
+            args.append(Arg(label: "", value: x))
+        }
+        return Expr.call(.method(Expr.name(of).placed(like: x), interpolateName), args).placed(like: x)
     }
 
     // The label of the initializer that makes a `t` from the literal `e`.

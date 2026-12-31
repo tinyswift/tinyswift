@@ -1,0 +1,28 @@
+#1
+#2
+#3
+24
+2 3 5 7 11 13 17 19 
+even 2
+even 4
+even 6
+1 1 2 1 2 3 
+3 4 5 7 8 9 1 2 3 
+3 0
+true false
+true
+4 1
+2
+3 9
+item 1!
+item 0!
+failed: Broken()
+too big: 4
+true
+10 150
+30
+3 n2
+[1, 2, 3] ["1", "2", "3", "4"]
+5
+failed: Broken()
+[2, 4, 6] [2]

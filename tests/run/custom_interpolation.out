@@ -1,0 +1,10 @@
+lit plain
+[14,4]|L:user |***|L: age |I:42|L: x |D:2.5/2|L: |D:true/4|L:
+[0,2]|L:|I:1|L:|I:2|L:
+v: P<1> and ff, 3 s 1-2-3
+aP<1>b 6
+got none
+got 4
+hi [1, 2]
+select * from users where id = $1 and age > $2 [7, 9]
+select 1 []

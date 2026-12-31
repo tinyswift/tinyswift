@@ -103,6 +103,13 @@ impl Checker {
                     let args = vec![Arg { label: None, value }];
                     *e = Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span);
                 }
+                ExprKind::ArrayLit(all) if !all.is_empty() && self.generic_types.contains_key(n) => {
+                    let given = std::mem::take(all).into_iter().map(|value| Arg { label: None, value });
+                    let mut args: Vec<Arg> = given.collect();
+                    args[0].label = Some("arrayLiteral".into());
+                    let callee = Callee::Name(n.clone(), inner.span);
+                    e.kind = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
+                }
                 _ => {}
             }
         }

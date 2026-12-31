@@ -817,7 +817,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 60] = [
+const CHECKER: [&str; 61] = [
     "lexer.swift",
     "localtypes.swift",
     "fallthrough.swift",
@@ -834,6 +834,7 @@ const CHECKER: [&str; 60] = [
     "metatypes.swift",
     "memorylayout.swift",
     "substring.swift",
+    "accumulators.swift",
     "superclasses.swift",
     "unbound.swift",
     "staticchoice.swift",

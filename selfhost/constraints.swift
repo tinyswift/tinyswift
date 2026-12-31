@@ -234,7 +234,7 @@ extension Checker {
 
     // Whether the number type `t` conforms to the number protocol `p`.
     func numberConforms(_ t: Ty, _ p: String) -> Bool {
-        if !numberProtocols.contains(p) || isProtocolName(p) || !isNumeric(t) {
+        if !numberProtocols.contains(p) || (isProtocolName(p) && givenProtocols[p] == nil) || !isNumeric(t) {
             return false
         }
         let info = intInfo(t)

@@ -87,6 +87,9 @@ extension Checker {
         case .paren(let x):
             return wantsContext(x)
         case .member(let base, _), .call(.method(let base, _), _):
+            if case .name("Task") = base.kind {
+                return false
+            }
             return isGenericName(base) || isImplicitMember(base)
         case .call(.name(let n), let args):
             return differInResults(n, args)
@@ -108,24 +111,27 @@ extension Checker {
     // out: that of the other, or of the range that is `expected`. Nil if they
     // are fine as they are.
     mutating func rangeBounds(_ args: [Arg], _ expected: Ty?) -> [Arg]? {
-        if !args.contains(where: { isNumber($0.value) }) {
+        // (`"a"..."z"` can be of characters.)
+        let text = args.contains { isStrLiteral($0.value) }
+        let literals = args.map { text ? isStrLiteral($0.value) : isNumber($0.value) }
+        if !literals.contains(true) {
             return nil
         }
         var bound: Ty? = nil
         if let n = expectedInstance("Range", expected) ?? expectedInstance("ClosedRange", expected) {
             bound = typeMembers[n]?.params["Bound"]
         }
-        if bound == nil, let a = args.first(where: { !isNumber($0.value) && plainExpr($0.value) }) {
-            bound = try? expr(a.value, nil)
+        if bound == nil, let k = literals.firstIndex(of: false), plainExpr(args[k].value) {
+            bound = try? expr(args[k].value, nil)
         }
         if bound == nil, args.contains(where: { isDouble($0.value) }) {
             bound = .double
         }
-        guard let t = bound, isNumeric(t), !same(t, .int) else {
+        guard let t = bound, text ? !same(t, .string) : isNumeric(t) && !same(t, .int) else {
             return nil
         }
         return args.map { a in
-            guard isNumber(a.value) else {
+            guard text ? isStrLiteral(a.value) : isNumber(a.value) else {
                 return a
             }
             let e = a.value

@@ -12,6 +12,7 @@ use crate::parser::{FAILABLE, NO_VALUE, STATIC_SETTER};
 use std::collections::{HashMap, HashSet};
 
 mod access;
+mod accumulators;
 mod assoc;
 mod builtin_extensions;
 mod callable;
@@ -33,6 +34,7 @@ pub mod holds;
 mod implicit_unwrap;
 mod initializers;
 mod inout_capture;
+pub(crate) mod interpolation;
 mod key_paths;
 mod library_members;
 mod literals;
@@ -66,6 +68,7 @@ mod unbound;
 mod witnesses;
 mod write_back;
 pub(crate) use codable::NAMES as CODABLE;
+pub(crate) use concurrency::ASYNC_SEQUENCES;
 pub use existentials::{Req, Witness};
 pub(crate) use nested::generic_name;
 pub(crate) use protocols::COLLECTIONS;
@@ -128,6 +131,9 @@ impl FuncSig {
     pub fn display(&self) -> String {
         match library_members::member_of(&self.name) {
             _ if is_named(&self.name, FAILABLE) => format!("init({})", labels_str(&self.labels)),
+            _ if self.name == interpolation::INTERPOLATE => {
+                format!("appendInterpolation({})", labels_str(self.labels.get(1..).unwrap_or_default()))
+            }
             // Without the receiver.
             Some("init") | None => format!("{}({})", self.name, labels_str(&self.labels)),
             Some(m) => format!("{m}({})", labels_str(self.labels.get(1..).unwrap_or_default())),
@@ -330,6 +336,8 @@ pub struct Checked {
     /// Whether the program checks some accesses to variables for overlaps
     /// while it runs (`ExprKind::Access`).
     pub tracks_access: bool,
+    /// The names of the types that the library declares.
+    pub library_types: HashSet<String>,
 }
 
 /// What a program says that ends because the `deinit` of an object of `class`
@@ -488,9 +496,12 @@ fn plain_expr(e: &Expr) -> bool {
         | ExprKind::SelfRef
         | ExprKind::Checked(_) => true,
         ExprKind::Str(parts) => parts.iter().all(|p| matches!(p, InterpPart::Lit(_))),
-        ExprKind::Member(b, _, _) | ExprKind::Paren(b) | ExprKind::Unary(_, b) => plain_expr(b),
+        ExprKind::Member(b, _, _) | ExprKind::Paren(b) | ExprKind::Unary(_, b) | ExprKind::ForceUnwrap(b) => {
+            plain_expr(b)
+        }
         ExprKind::Binary(_, a, b) | ExprKind::Subscript(a, b) => plain_expr(a) && plain_expr(b),
         ExprKind::ArrayLit(elems) => elems.iter().all(plain_expr),
+        ExprKind::Tuple(elems) => elems.iter().all(|(_, x)| plain_expr(x)),
         ExprKind::DictLit(pairs) => pairs.iter().all(|(k, v)| plain_expr(k) && plain_expr(v)),
         ExprKind::Call { callee, args, .. } => {
             let callee_ok = match callee {
@@ -501,6 +512,24 @@ fn plain_expr(e: &Expr) -> bool {
             callee_ok && args.iter().all(|a| plain_expr(&a.value))
         }
         _ => false,
+    }
+}
+
+/// Whether the method `name` of a `t` is a library function that takes the
+/// receiver, or one of the characters', and doesn't change it.
+fn has_text_method(t: Type, name: &str) -> bool {
+    match t {
+        Type::String => {
+            (SEQUENCE_METHODS.contains(&name) && name != "joined")
+                || matches!(name, "uppercased" | "lowercased" | "dropFirst" | "dropLast" | "prefix" | "suffix")
+                || matches!(name, "starts" | "index" | "distance" | "firstIndex" | "lastIndex" | "replacing" | "split")
+                || matches!(name, "trimmingCharacters" | "replacingOccurrences" | "components")
+        }
+        Type::Character => matches!(name, "uppercased" | "lowercased"),
+        _ => {
+            t.optional_inner().is_some() && matches!(name, "map" | "flatMap")
+                || t.dict_types().is_some() && SEQUENCE_METHODS.contains(&name)
+        }
     }
 }
 
@@ -897,6 +926,8 @@ fn check_program(
         globals: Vec::new(),
         all_sigs: HashMap::new(),
         rethrowing: false,
+        shown_by_program: interpolation::shows_values(&program.items),
+        with_defaults: names_with_defaults(&program.items),
         generic_funcs: HashMap::new(),
         hash_wanted: Default::default(),
         hash_seen: HashSet::new(),
@@ -1026,6 +1057,12 @@ fn check_program(
     if !cx.user_task && !cx.intrinsics {
         let own = stdlib::own_names(&program);
         stdlib::add_library(&mut program, &own, concurrency::PRELUDE);
+        if program.task_locals {
+            stdlib::add_library(&mut program, &own, concurrency::TASK_LOCALS);
+        }
+        if program.async_sequences {
+            stdlib::add_library(&mut program, &own, concurrency::PIPES);
+        }
     }
     if !cx.intrinsics {
         let wrappers = nullable_externs(&mut program);
@@ -1366,6 +1403,7 @@ fn check_program(
 
     // Pass 1c: function and method signatures.
     let mut declared: Vec<(MethodKey, bool, Span, FuncKind, String)> = Vec::new();
+    let mut asking: Vec<(StructId, &mut Vec<FuncDecl>)> = Vec::new();
     for item in &mut program.items {
         match item {
             Item::Func(f) => {
@@ -1404,10 +1442,19 @@ fn check_program(
             }
             Item::Struct(StructDecl { name, methods, .. }) | Item::Enum(EnumDecl { name, methods, .. }) => {
                 let id = cx.struct_ids[&*name];
+                if methods.iter().any(asks_the_sequence) {
+                    asking.push((id, methods));
+                    continue;
+                }
                 cx.method_sigs(id, methods, &mut declared)?;
             }
             Item::Stmt(_) | Item::TypeAlias { .. } | Item::Protocol(_) | Item::Extension(_) => {}
         }
+    }
+
+    // (These look at the methods of the iterator.)
+    for (id, methods) in asking {
+        cx.method_sigs(id, methods, &mut declared)?;
     }
 
     access::redeclared(&cx)?;
@@ -1962,6 +2009,8 @@ fn check_program(
     if parallel {
         parallel::lock_actors(&mut program, &mut cx);
     }
+    let of_library = |(n, p): (&String, &Span)| stdlib::is_library(*p).then(|| n.clone());
+    let library_types = cx.type_places.iter().filter_map(of_library).collect();
     let mut tracks_access = false;
     if !cx.intrinsics {
         let (tracks, variables) = exclusivity::track(&mut program, &cx, &overrides, &implicit);
@@ -1998,6 +2047,7 @@ fn check_program(
         co_entry: cx.co_entry,
         parallel,
         tracks_access,
+        library_types,
     }))
 }
 
@@ -2531,6 +2581,10 @@ struct Checker {
     /// Generic methods, with the generic parameters of their type's
     /// instance; each call instantiates a copy, like a generic function.
     generic_methods: HashMap<MethodKey, GenericMethod>,
+    /// The functions with arguments that a call can leave out.
+    with_defaults: HashSet<String>,
+    /// An extension says how `\(x)` shows some values.
+    shown_by_program: bool,
     /// Further ones with the same key.
     generic_overloads: HashMap<MethodKey, Vec<GenericMethod>>,
     /// Local functions declared in closures, checked (see `stmt`).
@@ -3418,18 +3472,23 @@ impl Checker {
         if self.nonisolated_spans.contains(&f.name_span.start) {
             self.nonisolated.insert(symbol.clone());
         }
-        let rethrows = matches!(&f.throws, Some(Some(t)) if matches!(&t.kind, TypeRefKind::Name(n) if n == "rethrows"));
+        let mut rethrows =
+            matches!(&f.throws, Some(Some(t)) if matches!(&t.kind, TypeRefKind::Name(n) if n == "rethrows"));
         let throws = match &f.throws {
             None => None,
             Some(None) => Some(self.error_type(f.name_span)?),
             Some(Some(_)) if rethrows => {
-                if !sig_params_throw(f) {
+                // In an extension of `AsyncSequence` it also says that the
+                // sequence may throw.
+                let sequence = owner.and_then(|(id, _)| self.sequence_throws(id));
+                if !sig_params_throw(f) && sequence.is_none() {
                     return Err(Diagnostic::error(
                         f.name_span,
                         "'rethrows' function must take a throwing function argument",
                     ));
                 }
-                Some(self.error_type(f.name_span)?)
+                rethrows = sig_params_throw(f) && sequence != Some(true);
+                if rethrows || sequence == Some(true) { Some(self.error_type(f.name_span)?) } else { None }
             }
             Some(Some(t)) if matches!(&t.kind, TypeRefKind::Name(n) if n == "Never") => None,
             Some(Some(t)) => {
@@ -3440,7 +3499,8 @@ impl Checker {
                         format!("thrown type '{et}' does not conform to the 'Error' protocol"),
                     ));
                 }
-                Some(et)
+                // `throws(Failure)` in a `Result<Int, Never>`.
+                Some(et).filter(|t| !is_never(*t))
             }
         };
         if throws.is_some() && !matches!(f.kind, FuncKind::Normal | FuncKind::Static | FuncKind::Init) {
@@ -4030,6 +4090,24 @@ impl Checker {
                 let new_owner = owner.map(|o| o.0).or(self.sig_owner);
                 let saved_owner = std::mem::replace(&mut self.sig_owner, new_owner);
                 let mut hint = self.partial_type(&p.ty, &names, &bound).filter(|t| closures || !has_unknown(*t));
+                // `reduce(into: [:]) { $0[$1] = 1 }`: the closure says it.
+                if closures
+                    && let (Some(want), TypeRefKind::Func(takes, ..)) = (hint, &p.ty.kind)
+                    && let Some(TypeRefKind::Generic(inout, of)) = takes.first().map(|t| &t.kind)
+                    && inout == INOUT
+                    && let TypeRefKind::Name(r) = &of[0].kind
+                    && names.contains(r)
+                    && !bound.contains_key(r)
+                    && let Some((lit, _)) = args.iter().zip(&decl.params).find(|(a, p)| {
+                        is_empty_literal(&a.value) && matches!(&p.ty.kind, TypeRefKind::Name(n) if n == r)
+                    })
+                {
+                    self.type_params = saved_params.clone();
+                    if let Some(t) = self.filled_literal(&lit.value, &a.value, want) {
+                        bound.insert(r.clone(), t);
+                        hint = self.partial_type(&p.ty, &names, &bound);
+                    }
+                }
                 // `\.name` for a `KeyPath<T, V>`: `T` may be known.
                 let path = match &p.ty.kind {
                     TypeRefKind::Generic(k, of) if key_paths::is_key_path(&a.value) => {
@@ -4050,7 +4128,7 @@ impl Checker {
                 }
                 // An empty literal says nothing: the result might, or a
                 // closure's parameters.
-                let empty = is_empty_literal(&a.value);
+                let empty = says_nothing(&a.value);
                 if empty
                     && hint.is_none()
                     && let (Some(r), Some(want)) = (&decl.ret, expected)
@@ -4884,44 +4962,85 @@ impl Checker {
 
     /// If no member `key` of type `id` takes exactly these argument labels
     /// but one does once its default arguments are filled in, fills them in.
-    fn fill_member_defaults(&self, id: StructId, key: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
+    /// Where several do, it is the first that takes the arguments.
+    fn fill_member_defaults(&mut self, id: StructId, key: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
         // One that this module cannot use counts only if no other does.
         let hidden = |s: &FuncSig| self.hidden_member(s, self.user_span.start).is_some();
         let exact = self.methods.get(&(id, key.to_string(), labels.clone())).filter(|s| s.passes_as_written());
         let exact = exact.filter(|s| takes_closure(s, args));
-        if exact.is_some_and(|s| !hidden(s)) {
-            return;
-        }
         let generics = self.generic_members(id, key);
         let as_written = |f: &FuncDecl| f.params.iter().all(|p| p.passing().is_as_written());
-        if generics.iter().any(|f| as_written(f) && param_labels(f) == *labels) {
+        let written =
+            exact.is_some_and(|s| !hidden(s)) || generics.iter().any(|f| as_written(f) && param_labels(f) == *labels);
+        if written && !self.leaves_out(key) {
             return;
         }
-        let mut cands: Vec<&FuncSig> = self
+        let mut ways: Vec<Way> = Vec::new();
+        if written {
+            ways.push((key.to_string(), labels.clone(), args.clone()));
+        }
+        let mut cands: Vec<(&str, &FuncSig)> = self
             .methods
             .iter()
             .filter(|((s, k, _), _)| *s == id && (k == key || is_named(k, "init") && is_named(key, "init")))
-            .map(|(_, s)| s)
+            .map(|((_, k, _), s)| (k.as_str(), s))
             .collect();
         if exact.is_some() {
-            cands.retain(|s| !hidden(s));
+            cands.retain(|(_, s)| !hidden(s));
         }
-        cands.retain(|s| takes_closure(s, args));
-        cands.sort_by(|a, b| (hidden(a), &a.symbol).cmp(&(hidden(b), &b.symbol)));
-        for c in cands {
-            if fill_defaults(&c.labels, &c.defaults, &c.passing, args) {
-                *labels = c.labels.clone();
-                return;
-            }
+        cands.retain(|(_, s)| takes_closure(s, args));
+        cands.sort_by(|(_, a), (_, b)| (hidden(a), &a.symbol).cmp(&(hidden(b), &b.symbol)));
+        for (k, c) in cands {
+            add_way(&mut ways, k, &c.labels, &c.defaults, &c.passing, args);
         }
         for f in generics {
-            let own = param_labels(f);
             let defaults: Vec<_> = f.params.iter().map(|p| p.default.clone()).collect();
-            if fill_defaults(&own, &defaults, &param_passing(f), args) {
-                *labels = own;
-                return;
-            }
+            add_way(&mut ways, key, &param_labels(f), &defaults, &param_passing(f), args);
         }
+        self.take_way(ways, args, labels, |cx, (key, labels, args)| {
+            let key = (id, key.clone(), labels.clone());
+            let span = cx.user_span;
+            if let Some(sig) = cx.methods.get(&key).cloned()
+                && let Ok(sig) = cx.overload(&key, sig, args, None, span)
+                && cx.check_args(&mut args.clone(), &sig).is_ok()
+            {
+                return true;
+            }
+            let all = cx.generic_candidates(&key);
+            cx.one_takes(&all, args, span)
+        });
+    }
+
+    /// Whether some function called `name`, which may be the key of a
+    /// member, has arguments that a call can leave out.
+    fn leaves_out(&self, name: &str) -> bool {
+        let name = name.strip_prefix("static ").unwrap_or(name);
+        self.with_defaults.contains(name.split(crate::modules::MARK).next().unwrap())
+    }
+
+    /// Whether one of the generic functions `all` takes `args`.
+    fn one_takes(&mut self, all: &[overloads::Candidate], args: &[Arg], span: Span) -> bool {
+        !all.is_empty()
+            && self.generic_call(all, args, None, span).is_ok_and(|symbol| {
+                let sig = self.all_sigs[&symbol].clone();
+                self.check_args(&mut args.to_vec(), &sig).is_ok()
+            })
+    }
+
+    /// Makes `args` and `labels` those of the first of `ways` that `takes`
+    /// says is right, or of the first of all.
+    fn take_way(
+        &mut self,
+        mut ways: Vec<Way>,
+        args: &mut Vec<Arg>,
+        labels: &mut Vec<Option<String>>,
+        takes: impl Fn(&mut Self, &Way) -> bool,
+    ) {
+        if ways.is_empty() {
+            return;
+        }
+        let k = if ways.len() == 1 { 0 } else { ways.iter().position(|w| takes(self, w)).unwrap_or(0) };
+        (_, *labels, *args) = ways.swap_remove(k);
     }
 
     /// The generic methods called `key` that values of the type `id` have,
@@ -4940,13 +5059,18 @@ impl Checker {
     }
 
     /// Like `fill_member_defaults`, for global (and generic) functions.
-    fn fill_func_defaults(&self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
-        if self.funcs_named(name).any(|s| s.labels == *labels && s.passes_as_written() && takes_closure(s, args))
-            || self
-                .generics_named(name)
-                .any(|f| param_labels(f) == *labels && f.params.iter().all(|p| p.passing().is_as_written()))
-        {
+    fn fill_func_defaults(&mut self, name: &str, args: &mut Vec<Arg>, labels: &mut Vec<Option<String>>) {
+        let written =
+            self.funcs_named(name).any(|s| s.labels == *labels && s.passes_as_written() && takes_closure(s, args))
+                || self
+                    .generics_named(name)
+                    .any(|f| param_labels(f) == *labels && f.params.iter().all(|p| p.passing().is_as_written()));
+        if written && !self.leaves_out(name) {
             return;
+        }
+        let mut ways: Vec<Way> = Vec::new();
+        if written {
+            ways.push((name.to_string(), labels.clone(), args.clone()));
         }
         let mut cands: Vec<Overload> = self
             .funcs_named(name)
@@ -4958,11 +5082,20 @@ impl Checker {
             cands.push((param_labels(f), f.params.iter().map(|p| p.default.clone()).collect(), param_passing(f)));
         }
         for (l, d, v) in cands {
-            if fill_defaults(&l, &d, &v, args) {
-                *labels = l;
-                return;
-            }
+            add_way(&mut ways, name, &l, &d, &v, args);
         }
+        self.take_way(ways, args, labels, |cx, (name, labels, args)| {
+            let sigs: Vec<FuncSig> = cx.funcs_named(name).filter(|s| s.labels == *labels).cloned().collect();
+            if sigs.iter().any(|s| cx.check_args(&mut args.clone(), s).is_ok()) {
+                return true;
+            }
+            let all: Vec<_> = cx
+                .generics_named(name)
+                .filter(|f| param_labels(f) == *labels)
+                .map(|f| overloads::Candidate { decl: f.clone(), owner: None, outer: HashMap::new() })
+                .collect();
+            cx.one_takes(&all, args, cx.user_span)
+        });
     }
 
     /// Like `fill_member_defaults`, for local functions.
@@ -5487,6 +5620,15 @@ impl Checker {
                 if copy {
                     self.inout_copies.insert(name.clone());
                 }
+            }
+            StmtKind::Assign { target, op: op @ AssignOp::Compound(BinOp::Add | BinOp::Sub), value }
+                if self.is_clock_instant(target) =>
+            {
+                // `deadline += .seconds(1)`
+                let AssignOp::Compound(bop) = std::mem::replace(op, AssignOp::Assign) else { unreachable!() };
+                let r = std::mem::replace(value, Expr::new(ExprKind::Nil, s.span));
+                *value = Expr::new(ExprKind::Binary(bop, Box::new(target.clone()), Box::new(r)), s.span);
+                return self.stmt(s);
             }
             StmtKind::Assign { target, op, value }
                 if let Some(call) = self.set_computed_local(target, *op, value)? =>
@@ -6650,10 +6792,12 @@ impl Checker {
     /// The element type of a non-empty array literal without context.
     fn unify_elements(&mut self, elems: &mut [Expr], span: Span) -> Result<Type> {
         // `.a` has the type of the others: `[E.b, .a]`.
-        let own = elems.iter().any(|x| !is_implicit_member(x) && !matches!(x.kind, ExprKind::Nil));
+        // (And `[]` that of the others: `[[1], []]`.)
+        let open = |x: &Expr| is_implicit_member(x) || is_empty_literal(x);
+        let own = elems.iter().any(|x| !open(x) && !matches!(x.kind, ExprKind::Nil));
         let mut types = Vec::new();
         for x in elems.iter_mut() {
-            let later = own && is_implicit_member(x);
+            let later = own && open(x);
             types.push(if later { Type::Unknown } else { self.value(x, None)? });
         }
         let first = types.iter().copied().find(|t| !matches!(t, Type::Nil | Type::Unknown));
@@ -6669,7 +6813,20 @@ impl Checker {
         {
             t = f;
         }
-        if types.contains(&Type::Nil) && t.optional_inner().is_none() {
+        // Objects of several classes are of the one that all inherit from.
+        if let Type::Class(mut c) = t {
+            let all: Option<Vec<StructId>> =
+                types.iter().map(|t| if let Type::Class(c) = t { Some(*c) } else { None }).collect();
+            while let Some(p) = self.struct_info(c).superclass
+                && all.as_ref().is_some_and(|all| !all.iter().all(|x| self.is_subclass(*x, c)))
+            {
+                c = p;
+            }
+            if all.is_some_and(|all| all.iter().all(|x| self.is_subclass(*x, c))) {
+                t = Type::Class(c);
+            }
+        }
+        if t.optional_inner().is_none() && types.iter().any(|x| *x == Type::Nil || x.optional_inner() == Some(t)) {
             t = Type::optional(t);
         }
         for (x, have) in elems.iter_mut().zip(types) {
@@ -6844,6 +7001,7 @@ impl Checker {
                 target: CallTarget::Unresolved,
             };
         }
+        self.own_interpolation(e, expected);
         self.own_literal(e, expected);
         self.as_any_hashable(e, expected);
         let t = self.expr_inner(e, expected)?;
@@ -6861,6 +7019,9 @@ impl Checker {
         if self.function_subscripts {
             self.static_subscript(e);
         }
+        if !self.user_task {
+            concurrency::make_stream(e)?;
+        }
         self.name_type_exprs(e)?;
         self.rewrite_dynamic_member(e);
         self.generic_base(e, expected)?;
@@ -6874,7 +7035,7 @@ impl Checker {
         self.print_to(e);
         self.rewrite_getter(e);
         self.rewrite_callable(e)?;
-        if matches!(&e.kind, ExprKind::Member(_, n, _) if n == "value") {
+        if matches!(&e.kind, ExprKind::Member(_, n, _) if n == "value" || n == "result") {
             self.throwing_task_value(e)?;
         }
         if let Some(t) = self.own_operation(e, expected)? {
@@ -7226,6 +7387,7 @@ impl Checker {
                         | "startIndex"
                         | "endIndex"
                         | "capitalized"
+                        | "lazy"
                 )
                 .then(|| (**base).clone());
                 let outer = self.unset.clone();
@@ -7237,6 +7399,20 @@ impl Checker {
                 let bt = self.expr(base, None);
                 self.unset = outer;
                 let bt = bt?;
+                if field == "lazy"
+                    && self.generic_funcs.contains_key("__tsLazy")
+                    && (builtin_element(bt).is_some()
+                        || matches!(bt, Type::Struct(id) | Type::Class(id) | Type::Enum(id)
+                            if self.sequence_iterator(id).is_some()
+                                && !self.methods.contains_key(&(id, member_key(FuncKind::Getter, "lazy"), vec![]))
+                                && !self.struct_info(id).fields.iter().any(|f| f.name == "lazy")))
+                    && let Some(base) = unchecked
+                {
+                    let args = vec![Arg { label: None, value: base }];
+                    let callee = Callee::Name("__tsLazy".into(), *fspan);
+                    e.kind = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
+                    return self.expr(e, expected);
+                }
                 if let Some(base_again) = again
                     && self.unwrap_implicit(base).is_some()
                 {
@@ -7943,6 +8119,9 @@ impl Checker {
                     // An optional context still wants a plain value from arithmetic.
                     _ => expected.map(|t| t.optional_inner().unwrap_or(t)),
                 };
+                if matches!(op, BinOp::Add | BinOp::Sub) {
+                    self.clock_operand(l, r, hint);
+                }
                 // An implicit member (`.north`) or a literal takes its type from the other side.
                 let (mut lt, mut rt) = if self.wants_context(l)
                     || !self.wants_context(r)
@@ -8113,6 +8292,31 @@ impl Checker {
                     }
                     e.ty = oc.ret;
                     return Ok(oc.ret);
+                }
+                if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                    && let (Some(a), Some(b)) = (lt.tuple_elems(), rt.tuple_elems())
+                    && a.len() == b.len()
+                    && (2..=6).contains(&a.len())
+                {
+                    let less = if matches!(op, BinOp::Lt | BinOp::Le) { "less" } else { "greater" };
+                    let equal = matches!(op, BinOp::Le | BinOp::Ge);
+                    let (a, b) = {
+                        let dummy = || Box::new(Expr::new(ExprKind::Nil, e.span));
+                        (*std::mem::replace(l, dummy()), *std::mem::replace(r, dummy()))
+                    };
+                    let mut args = Vec::new();
+                    for (value, ty) in [(a, lt), (b, rt)] {
+                        let at = value.span;
+                        let mut value = Expr::new(ExprKind::Checked(Box::new(value)), at);
+                        value.ty = ty;
+                        args.push(Arg { label: None, value });
+                    }
+                    args.push(Arg { label: None, value: Expr::new(ExprKind::Bool(equal), e.span) });
+                    let callee = Callee::Name(format!("__Tuple_{less}{}", lt.tuple_elems().unwrap().len()), e.span);
+                    e.kind = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
+                    let t = self.expr(e, None)?;
+                    strip_checked(e);
+                    return Ok(t);
                 }
                 let ok = match op {
                     BinOp::Add => lt.is_numeric() || lt == Type::String || lt.array_elem().is_some(),
@@ -8899,9 +9103,32 @@ impl Checker {
                 // A sequence's other methods (`map`, `filter`, `reversed`,
                 // ...) are an array's, on its elements.
                 if (SEQUENCE_METHODS.contains(&name.as_str()) || ARRAY_SEQUENCE_METHODS.contains(&name.as_str()))
-                    && self.is_sequence(recv, Some(name))
+                    && self.is_sequence(recv, Some(name), args.first().is_some_and(|a| self.is_closure(&a.value)))
                     && !(substring_test && self.expr(&mut (**recv).clone(), None).is_ok_and(|t| self.is_substring(t)))
                 {
+                    let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
+                    let closure = matches!(args.first(), Some(a) if self.is_closure(&a.value));
+                    let stops = match (name.as_str(), labels.as_slice()) {
+                        ("prefix", [None]) if !closure => Some("prefix"),
+                        ("prefix", [Some("while") | None]) => Some("prefixWhile"),
+                        ("first", [Some("where") | None]) => Some("firstWhere"),
+                        ("allSatisfy", [None]) => Some("allSatisfy"),
+                        ("contains", [Some("where")]) => Some("containsWhere"),
+                        ("contains", [None]) => Some(if closure { "containsWhere" } else { "contains" }),
+                        _ => None,
+                    };
+                    let known = self.expr(&mut (**recv).clone(), None)?;
+                    if let Some(f) = stops
+                        && self.member_owner(known).is_some()
+                    {
+                        // It may go on forever.
+                        let at = *name_span;
+                        let value = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+                        args[0].label = None;
+                        args.insert(0, Arg { label: None, value });
+                        *callee = Callee::Name(format!("__Sequence_{f}"), at);
+                        return self.call(e, expected);
+                    }
                     collect_sequence(recv);
                 }
                 // A string's sequence methods are its characters' (`s.map`,
@@ -8985,6 +9212,29 @@ impl Checker {
                     let span = recv_again.span;
                     **recv = Expr::new(ExprKind::ForceUnwrap(Box::new(recv_again)), span);
                     return self.call(e, expected);
+                }
+                if unchecked_recv.is_none() && has_text_method(rt, name) {
+                    // Those that look at the receiver again get it checked.
+                    let span = recv.span;
+                    let value = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+                    **recv = Expr::new(ExprKind::Checked(Box::new(value)), span);
+                    recv.ty = rt;
+                    let t = self.call(e, expected);
+                    strip_checked(e);
+                    return t;
+                }
+                if let Some(new) = self.waiting_method(rt, name, args) {
+                    *name = new.into();
+                }
+                if let Some(pipe) = self.async_pipe(rt, name, args) {
+                    // (`async_sequences.swift` has the methods.)
+                    let span = recv.span;
+                    let value = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, span));
+                    let args = vec![Arg { label: None, value: Expr::new(ExprKind::Checked(Box::new(value)), span) }];
+                    **recv = Expr::new(library_members::library_call(pipe.into(), args, span), span);
+                    let t = self.call(e, expected);
+                    strip_checked(e);
+                    return t;
                 }
                 if self.is_text_member(rt, name) {
                     self.substring_text(recv)?;
@@ -9156,6 +9406,17 @@ impl Checker {
                         ));
                     }
                     expect_args(&name, args, &[], span)?;
+                    // (The built-in ones only know ASCII.)
+                    if let Some(recv) = unchecked_recv.filter(|_| !stdlib::is_library(nspan)) {
+                        let call = |f: &str, value, at| {
+                            let args = vec![Arg { label: None, value }];
+                            let callee = Callee::Name(f.to_string(), nspan);
+                            Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, at)
+                        };
+                        let text = call("String", recv, span);
+                        *e = call(&format!("__Text_{name}"), text, span);
+                        return self.expr(e, expected);
+                    }
                     *target = CallTarget::Builtin(format!("String.{name}"));
                     e.ty = Type::String;
                     return Ok(Type::String);
@@ -9165,6 +9426,9 @@ impl Checker {
                     // Library functions taking the string first.
                     let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
                     let library = match (name.as_str(), labels.as_slice()) {
+                        // (The built-in ones only know ASCII.)
+                        ("uppercased", []) if !stdlib::is_library(nspan) => Some("__Text_uppercased"),
+                        ("lowercased", []) if !stdlib::is_library(nspan) => Some("__Text_lowercased"),
                         ("dropFirst", [] | [None]) => Some("__tsStrDropFirst"),
                         ("dropLast", [] | [None]) => Some("__tsStrDropLast"),
                         ("prefix", [None]) => Some("__tsStrPrefix"),
@@ -9395,7 +9659,11 @@ impl Checker {
                 {
                     self.made_by_closure(f, t);
                 }
-                let ft = self.unwrapped(f, None)?;
+                // `{ ... }()` is gone after the call.
+                self.nonescaping_arg = matches!(f.kind, ExprKind::Closure(_));
+                let ft = self.unwrapped(f, None);
+                self.nonescaping_arg = false;
+                let ft = ft?;
                 if ft.func_parts().is_none() {
                     return Err(Diagnostic::error(f.span, format!("cannot call value of non-function type '{ft}'")));
                 }
@@ -9602,7 +9870,7 @@ impl Checker {
                 && self.expr(&mut a.value.clone(), None).is_ok_and(|t| builtin_element(t).is_some_and(|_| t.dict_types().is_none())));
         let name = if collects { "Array".to_string() } else { name };
         if name == "Array" && self.lookup(&name).is_none() && args.len() == 1 && args[0].label.is_none() {
-            if self.is_sequence(&args[0].value, None) {
+            if self.is_sequence(&args[0].value, None, false) {
                 *callee = Callee::Name("__tsCollect".into(), name_span);
                 return self.call(e, expected);
             }
@@ -10322,9 +10590,20 @@ impl Checker {
                 // if the elements are added to it, or if it is an integer
                 // and the function wants no `Int`.
                 let float = matches!(elem, Type::Double | Type::Float);
-                let expected = expected.map(|t| t.optional_inner().unwrap_or(t)).filter(|t| t.is_numeric());
-                let hint = match args[0].value.kind {
+                let result = expected.map(|t| t.optional_inner().unwrap_or(t));
+                let expected = result.filter(|t| t.is_numeric());
+                let first = &args[0].value;
+                let own = !elem.is_numeric()
+                    && match first.kind {
+                        ExprKind::Int(_) => self.conforms_to(elem, "ExpressibleByIntegerLiteral"),
+                        ExprKind::Float(_) => self.conforms_to(elem, "ExpressibleByFloatLiteral"),
+                        _ => is_implicit_member(first) || is_empty_literal(first),
+                    };
+                let hint = match first.kind {
                     ExprKind::Int(_) | ExprKind::Float(_) if expected.is_some() => expected,
+                    // `.zero`, `[]` or a literal of a type of the program.
+                    _ if own && combines(&args[1].value) => Some(elem),
+                    _ if is_implicit_member(first) || is_empty_literal(first) => result,
                     ExprKind::Int(_) if elem.is_numeric() && combines(&args[1].value) => Some(elem),
                     ExprKind::Int(_) if float && !self.reduces_to_int(&args[1].value, elem) => Some(elem),
                     ExprKind::Float(_) if float && combines(&args[1].value) => Some(elem),
@@ -10619,6 +10898,11 @@ impl Checker {
 
     /// `.case(args)` / `Enum.case(args)`.
     fn enum_case_call(&mut self, e: &mut Expr, id: StructId, name: &str, span: Span) -> Result<Type> {
+        if let (interpolation::INTERPOLATE, ExprKind::Call { args, .. }) = (name, &e.kind) {
+            let given: Vec<_> = args.iter().skip(1).map(|a| a.label.clone()).collect();
+            let text = format!("no 'appendInterpolation' accepts the argument labels '({})'", labels_str(&given));
+            return Err(Diagnostic::error(span, text));
+        }
         let (idx, case) = self.lookup_case(id, name, span)?;
         let ExprKind::Call { args, target, .. } = &mut e.kind else { unreachable!() };
         let want: Vec<Option<String>> = case.payload.iter().map(|p| p.0.clone()).collect();
@@ -11319,7 +11603,11 @@ impl Checker {
             }
             self.ret_ty = Some(rt);
             (self.in_init, self.opt_depth) = (false, 0);
-            self.block_in_current_scope(&mut c.body)?;
+            // `var x = x` may hide a parameter.
+            self.scopes.push(HashMap::new());
+            let checked = self.block_in_current_scope(&mut c.body);
+            self.scopes.pop();
+            checked?;
             if rt == Type::Unknown {
                 rt = self.ret_ty.unwrap();
                 if rt == Type::Unknown {
@@ -11694,7 +11982,8 @@ impl Checker {
 
     /// Whether `e` is a value of a user `Sequence` type (without a method
     /// named `method`), found by checking a copy of it when that is harmless.
-    fn is_sequence(&mut self, e: &Expr, method: Option<&String>) -> bool {
+    /// (`{ ... }` is not for the `contains(_:)` of a range or a set.)
+    fn is_sequence(&mut self, e: &Expr, method: Option<&String>, closure: bool) -> bool {
         if !plain_expr(e) {
             return false;
         }
@@ -11703,8 +11992,7 @@ impl Checker {
         let Ok(Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
             return t.is_ok_and(|t| self.any_sequence(t));
         };
-        self.sequence_iterator(id).is_some()
-            && method.is_none_or(|m| !self.methods.keys().any(|k| k.0 == id && k.1 == *m))
+        self.sequence_iterator(id).is_some() && method.is_none_or(|m| !self.names_method(id, m, closure))
     }
 
     /// Whether `t` is an `any Collection<Int>` or the like.
@@ -11724,7 +12012,19 @@ impl Checker {
     fn is_sequence_method(&self, id: StructId, name: &str) -> bool {
         (SEQUENCE_METHODS.contains(&name) || ARRAY_SEQUENCE_METHODS.contains(&name))
             && self.sequence_iterator(id).is_some()
-            && !self.methods.keys().any(|k| k.0 == id && k.1 == name)
+            && !self.names_method(id, name, false)
+            || concurrency::PIPE_METHODS.contains(&name)
+                && self.sequence_throws(id).is_some()
+                && !self.names_method(id, name, false)
+    }
+
+    /// Whether `id` has a method `name` of its own, which may take a closure.
+    fn names_method(&self, id: StructId, name: &str, closure: bool) -> bool {
+        let takes = |labels: &[Option<String>]| {
+            !closure || name != "contains" || labels.first().is_some_and(|l| l.as_deref() == Some("where"))
+        };
+        let mut all = self.methods.keys().chain(self.generic_methods.keys());
+        all.any(|k| k.0 == id && k.1 == name && takes(&k.2))
     }
 
     /// Whether `e` is `a[i..<j]` on an array.
@@ -11736,7 +12036,7 @@ impl Checker {
     /// Whether `e` is a sequence of characters other than an array or a
     /// string.
     fn gives_characters(&mut self, e: &Expr) -> bool {
-        if !self.is_sequence(e, None) {
+        if !self.is_sequence(e, None, false) {
             return false;
         }
         let Ok(t) = self.expr(&mut e.clone(), None) else { return false };
@@ -12102,8 +12402,20 @@ impl Checker {
                 self.co_entry = Some(entry.symbol.clone());
                 Type::Void
             }
-            "__tsCoYield" => {
+            "__tsCoYield" | "__tsCoCurrent" => {
                 expect_args(name, args, &[], span)?;
+                Type::Int
+            }
+            // The running task's object: what `__tsCoCurrent` tells, unless 0.
+            "__tsCoSelf" => {
+                expect_args(name, args, &[], span)?;
+                self.resolve_type(&TypeRef { kind: TypeRefKind::Name("__Coroutine".into()), span })?
+            }
+            "__tsCoParkFor" => {
+                expect_args(name, args, &[None, None], span)?;
+                self.expr(&mut args[0].value, None)?;
+                self.expr(&mut args[1].value, Some(Type::Int))?;
+                self.convert(&mut args[1].value, Type::Int)?;
                 Type::Int
             }
             "__tsCoSleep" => {
@@ -12385,6 +12697,49 @@ fn compound_ok(op: BinOp, t: Type, span: Span) -> Result<()> {
     Err(Diagnostic::error(span, format!("binary operator '{}=' cannot be applied to type '{t}'", op.symbol())))
 }
 
+/// A way to read a call: the name (or key) of what it calls, its labels and
+/// all its arguments.
+type Way = (String, Vec<Option<String>>, Vec<Arg>);
+
+/// Adds what `args` are for a function with `labels`, if it takes them and
+/// `ways` has none with these labels.
+fn add_way(
+    ways: &mut Vec<Way>,
+    name: &str,
+    labels: &[Option<String>],
+    defaults: &[Option<Expr>],
+    passing: &[Passing],
+    args: &[Arg],
+) {
+    let mut args = args.to_vec();
+    if ways.iter().all(|w| w.1 != labels) && fill_defaults(labels, defaults, passing, &mut args) {
+        ways.push((name.to_string(), labels.to_vec(), args));
+    }
+}
+
+/// The names of the functions in `items` that have arguments which a call
+/// can leave out.
+fn names_with_defaults(items: &[Item]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut add = |fs: &[FuncDecl]| {
+        for f in fs {
+            if f.params.iter().any(|p| p.default.is_some() || p.variadic) {
+                out.insert(f.name.split(crate::modules::MARK).next().unwrap().to_string());
+            }
+        }
+    };
+    for i in items {
+        match i {
+            Item::Func(f) => add(std::slice::from_ref(f)),
+            Item::Struct(s) => add(&s.methods),
+            Item::Enum(e) => add(&e.methods),
+            Item::Extension(e) => add(&e.methods),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Inserts default values for the parameters a call leaves out, if the
 /// call's labels then match `labels`. Returns whether it did.
 fn fill_defaults(
@@ -12548,6 +12903,14 @@ fn swift_type_name(t: Type) -> String {
         return format!("Dictionary<{}, {}>", swift_type_name(k), swift_type_name(v));
     }
     t.to_string()
+}
+
+/// Whether `e` is an empty literal, or a tuple with one.
+fn says_nothing(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Tuple(all) => all.iter().any(|(_, x)| says_nothing(x)),
+        _ => is_empty_literal(e),
+    }
 }
 
 /// Whether `e` is `[]` or `[:]`.
@@ -12944,6 +13307,13 @@ fn contains_bind(e: &Expr) -> bool {
         ExprKind::Subscript(base, _) => contains_bind(base),
         _ => false,
     }
+}
+
+/// Whether `f` is declared `rethrows` for the sequence that it is a method
+/// of, not for a function that it takes.
+fn asks_the_sequence(f: &FuncDecl) -> bool {
+    let rethrows = matches!(&f.throws, Some(Some(t)) if matches!(&t.kind, TypeRefKind::Name(n) if n == "rethrows"));
+    rethrows && !sig_params_throw(f)
 }
 
 /// Whether a parameter of `f` has a throwing function type.

@@ -84,6 +84,11 @@ extension Checker {
         for s in funcs where names.contains(s.name) {
             found.append(s)
         }
+        // Any value can become an `AnyHashable`, but no operator does that alone.
+        let hashable = Ty.named("AnyHashable")
+        if isLibraryType("AnyHashable") && !operands.contains(where: { $0.ty != nil && same($0.ty!, hashable) }) {
+            found = found.filter { !$0.params.contains(where: { same($0, hashable) }) }
+        }
         let recording = access.recording
         access.recording = false
         defer { access.recording = recording }
@@ -316,8 +321,10 @@ extension Checker {
 
     // The rules for where an operator function may be, and what it takes.
     mutating func operatorDecl(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
-        // (The library's generic ones are those of `RangeReplaceableCollection`.)
-        if !isOperator(f.name) || (f.nameAt == noPlace && f.generics.isEmpty) {
+        // (The library's generic ones are those of `RangeReplaceableCollection`,
+        // and those that it gives a type of the program are of `Numeric`.)
+        let isGiven = f.nameAt == noPlace && owner.map({ conforms(selfTypeOf($0), "AdditiveArithmetic") }) == true
+        if !isOperator(f.name) || (f.nameAt == noPlace && f.generics.isEmpty && !isGiven) {
             return
         }
         operatorNames[f.name] = true

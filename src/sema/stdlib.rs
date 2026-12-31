@@ -8,12 +8,20 @@ use crate::ast::{Arg, CallTarget, Callee, Expr, ExprKind, Item, Program};
 use crate::diag::{Diagnostic, Result};
 
 /// Slices, and the members of built-in types that `library_members` finds.
-const MEMBERS: &str =
-    concat!(include_str!("members.swift"), "\n", include_str!("numbers.swift"), "\n", include_str!("substring.swift"));
+const MEMBERS: &str = concat!(
+    include_str!("members.swift"),
+    "\n",
+    include_str!("numbers.swift"),
+    "\n",
+    include_str!("cases.swift"),
+    "\n",
+    include_str!("substring.swift")
+);
 /// Raw values, literals and option sets.
 const LITERALS: &str = include_str!("literals.swift");
 
 /// `Collection` and what refines it.
+const ARITHMETIC: &str = include_str!("arithmetic.swift");
 const COLLECTIONS: &str = include_str!("collections.swift");
 const MORE: &str = include_str!("more.swift");
 const MORE_COLLECTIONS: &str = include_str!("more_collections.swift");
@@ -1826,6 +1834,9 @@ struct Duration: Comparable, CustomStringConvertible {
 struct ContinuousClock {
     struct Instant: Comparable {
         let _nanoseconds: Int
+        static var now: ContinuousClock.Instant {
+            return ContinuousClock().now
+        }
         func duration(to other: ContinuousClock.Instant) -> Duration {
             return Duration(_nanoseconds: other._nanoseconds - _nanoseconds)
         }
@@ -1838,6 +1849,15 @@ struct ContinuousClock {
         static func + (a: ContinuousClock.Instant, b: Duration) -> ContinuousClock.Instant {
             return ContinuousClock.Instant(_nanoseconds: a._nanoseconds + b._nanoseconds)
         }
+        static func - (a: ContinuousClock.Instant, b: Duration) -> ContinuousClock.Instant {
+            return ContinuousClock.Instant(_nanoseconds: a._nanoseconds - b._nanoseconds)
+        }
+        static func += (a: inout ContinuousClock.Instant, b: Duration) {
+            a = a + b
+        }
+        static func -= (a: inout ContinuousClock.Instant, b: Duration) {
+            a = a - b
+        }
         static func == (a: ContinuousClock.Instant, b: ContinuousClock.Instant) -> Bool {
             return a._nanoseconds == b._nanoseconds
         }
@@ -1849,9 +1869,75 @@ struct ContinuousClock {
     var now: ContinuousClock.Instant {
         return ContinuousClock.Instant(_nanoseconds: __tsMonotonicNanos())
     }
-    func measure(_ work: () -> Void) -> Duration {
+    var minimumResolution: Duration {
+        return .nanoseconds(1)
+    }
+    static var continuous: ContinuousClock {
+        return ContinuousClock()
+    }
+    func measure(_ work: () throws -> Void) rethrows -> Duration {
         let start = now
-        work()
+        try work()
+        return now - start
+    }
+    func __measure(_ work: () async throws -> Void) async rethrows -> Duration {
+        let start = now
+        try await work()
+        return now - start
+    }
+}
+struct SuspendingClock {
+    struct Instant: Comparable {
+        let _nanoseconds: Int
+        static var now: SuspendingClock.Instant {
+            return SuspendingClock().now
+        }
+        func duration(to other: SuspendingClock.Instant) -> Duration {
+            return Duration(_nanoseconds: other._nanoseconds - _nanoseconds)
+        }
+        func advanced(by duration: Duration) -> SuspendingClock.Instant {
+            return SuspendingClock.Instant(_nanoseconds: _nanoseconds + duration._nanoseconds)
+        }
+        static func - (a: SuspendingClock.Instant, b: SuspendingClock.Instant) -> Duration {
+            return Duration(_nanoseconds: a._nanoseconds - b._nanoseconds)
+        }
+        static func + (a: SuspendingClock.Instant, b: Duration) -> SuspendingClock.Instant {
+            return SuspendingClock.Instant(_nanoseconds: a._nanoseconds + b._nanoseconds)
+        }
+        static func - (a: SuspendingClock.Instant, b: Duration) -> SuspendingClock.Instant {
+            return SuspendingClock.Instant(_nanoseconds: a._nanoseconds - b._nanoseconds)
+        }
+        static func += (a: inout SuspendingClock.Instant, b: Duration) {
+            a = a + b
+        }
+        static func -= (a: inout SuspendingClock.Instant, b: Duration) {
+            a = a - b
+        }
+        static func == (a: SuspendingClock.Instant, b: SuspendingClock.Instant) -> Bool {
+            return a._nanoseconds == b._nanoseconds
+        }
+        static func < (a: SuspendingClock.Instant, b: SuspendingClock.Instant) -> Bool {
+            return a._nanoseconds < b._nanoseconds
+        }
+    }
+    init() {}
+    var now: SuspendingClock.Instant {
+        return SuspendingClock.Instant(_nanoseconds: __tsMonotonicNanos())
+    }
+    var minimumResolution: Duration {
+        return .nanoseconds(1)
+    }
+    static var suspending: SuspendingClock {
+        return SuspendingClock()
+    }
+    func measure(_ work: () throws -> Void) rethrows -> Duration {
+        let start = now
+        try work()
+        return now - start
+    }
+    func __measure(_ work: () async throws -> Void) async rethrows -> Duration {
+        let start = now
+        try await work()
         return now - start
     }
 }
@@ -2360,6 +2446,9 @@ func __tsFormat(_ format: String, _ args: [__FormatArg]) -> String {
 }
 "##;
 
+/// Foundation's searches in strings, comparisons and error messages.
+const FOUNDATION_TEXT: &str = include_str!("foundation_text.swift");
+
 const FOUNDATION: &str = r#"@_extern(c) func floor(_ x: Double) -> Double
 @_extern(c) func ceil(_ x: Double) -> Double
 @_extern(c) func round(_ x: Double) -> Double
@@ -2376,8 +2465,27 @@ const FOUNDATION: &str = r#"@_extern(c) func floor(_ x: Double) -> Double
 @_extern(c) func atan2(_ y: Double, _ x: Double) -> Double
 @_extern(c) func hypot(_ x: Double, _ y: Double) -> Double
 @_extern(c) func fmod(_ x: Double, _ y: Double) -> Double
-struct CharacterSet {
+struct CharacterSet: Equatable, Sendable {
+    // Which of the sets below, or none (-1).
     let _kind: Int
+    // Scalars by their numbers, in order, and other sets.
+    var _own: [UInt32] = []
+    var _parts: [CharacterSet] = []
+    var _inverted = false
+    init() {
+        _kind = -1
+    }
+    init(_kind: Int) {
+        self._kind = _kind
+    }
+    init(charactersIn string: String) {
+        _kind = -1
+        insert(charactersIn: string)
+    }
+    init(charactersIn range: ClosedRange<Unicode.Scalar>) {
+        _kind = -1
+        _own = Array(range.lowerBound.value...range.upperBound.value)
+    }
     static var whitespaces: CharacterSet {
         return CharacterSet(_kind: 0)
     }
@@ -2399,6 +2507,56 @@ struct CharacterSet {
     static var punctuationCharacters: CharacterSet {
         return CharacterSet(_kind: 6)
     }
+    static var uppercaseLetters: CharacterSet {
+        return CharacterSet(_kind: 7)
+    }
+    static var lowercaseLetters: CharacterSet {
+        return CharacterSet(_kind: 8)
+    }
+    var inverted: CharacterSet {
+        var out = CharacterSet()
+        out._parts = [self]
+        out._inverted = true
+        return out
+    }
+    func union(_ other: CharacterSet) -> CharacterSet {
+        var out = CharacterSet()
+        out._parts = [self, other]
+        return out
+    }
+    func intersection(_ other: CharacterSet) -> CharacterSet {
+        return inverted.union(other.inverted).inverted
+    }
+    func subtracting(_ other: CharacterSet) -> CharacterSet {
+        return inverted.union(other).inverted
+    }
+    mutating func formUnion(_ other: CharacterSet) {
+        self = union(other)
+    }
+    mutating func insert(charactersIn string: String) {
+        if _inverted {
+            self = union(CharacterSet(charactersIn: string))
+            return
+        }
+        for u in string.unicodeScalars {
+            var k = _own.count
+            while k > 0 && _own[k - 1] > u.value {
+                k -= 1
+            }
+            if k == 0 || _own[k - 1] != u.value {
+                _own.insert(u.value, at: k)
+            }
+        }
+    }
+    mutating func insert(_ scalar: Unicode.Scalar) {
+        insert(charactersIn: String(Character(scalar)))
+    }
+    mutating func remove(charactersIn string: String) {
+        self = subtracting(CharacterSet(charactersIn: string))
+    }
+    func contains(_ scalar: Unicode.Scalar) -> Bool {
+        return __has(Character(scalar))
+    }
     func __has(_ c: Character) -> Bool {
         switch _kind {
         case 0:
@@ -2413,9 +2571,36 @@ struct CharacterSet {
             return c.isLetter
         case 5:
             return c.isLetter || c.isNumber
-        default:
+        case 6:
             return c.isPunctuation
+        case 7:
+            return c.isUppercase
+        case 8:
+            return c.isLowercase
+        default:
+            break
         }
+        var all = true
+        for u in c.unicodeScalars {
+            var found = false
+            var low = 0
+            var high = _own.count
+            while low < high && !found {
+                let middle = (low + high) / 2
+                if _own[middle] == u.value {
+                    found = true
+                } else if _own[middle] < u.value {
+                    low = middle + 1
+                } else {
+                    high = middle
+                }
+            }
+            all = all && found
+        }
+        for part in _parts {
+            all = all || part.__has(c)
+        }
+        return all != _inverted
     }
 }
 // `capitalized`: each word's first character uppercased and the rest
@@ -2428,10 +2613,10 @@ func __tsStrCapitalized(_ s: String) -> String {
             out.append(c)
             start = true
         } else if start {
-            out += c.uppercased()
+            out += __Text_uppercased(String(c))
             start = false
         } else {
-            out += c.lowercased()
+            out += __Text_lowercased(String(c))
         }
     }
     return out
@@ -2475,6 +2660,22 @@ func __tsStrComponents(_ s: String, separatedBy separator: String) -> [String] {
     }
     out.append(current)
     return out
+}
+extension String {
+    func components(separatedBy separators: CharacterSet) -> [String] {
+        var out: [String] = []
+        var current = ""
+        for c in self {
+            if separators.__has(c) {
+                out.append(current)
+                current = ""
+            } else {
+                current.append(c)
+            }
+        }
+        out.append(current)
+        return out
+    }
 }
 struct __FoundationError: Error {
     let path: String
@@ -2688,7 +2889,7 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     let own = declared_names(&program.items);
     let mut sources = vec![PRELUDE, MEMBERS, LITERALS];
     if foundation {
-        sources.extend([FOUNDATION, FORMAT, FOUNDATION_DATA]);
+        sources.extend([FOUNDATION, FOUNDATION_TEXT, FORMAT, FOUNDATION_DATA]);
     }
     if uses_codable(program) {
         sources.push(JSON);
@@ -2705,6 +2906,9 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
             sources.push(BUFFERS);
         }
     }
+    if conforms_to_numbers(program) {
+        sources.push(ARITHMETIC);
+    }
     if program.more {
         sources.push(MORE);
     }
@@ -2717,6 +2921,21 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     for src in sources {
         add_library(program, &own, src);
     }
+}
+
+/// Whether a type of `program` conforms to one of the library's protocols
+/// for numbers in `ARITHMETIC`.
+fn conforms_to_numbers(program: &Program) -> bool {
+    let named = |all: &[(String, crate::diag::Span)]| {
+        all.iter().any(|c| ["AdditiveArithmetic", "Numeric", "SignedNumeric"].contains(&c.0.as_str()))
+    };
+    program.items.iter().any(|i| match i {
+        Item::Struct(s) => named(&s.conforms),
+        Item::Enum(e) => named(&e.conforms),
+        Item::Extension(e) => named(&e.conforms),
+        Item::Protocol(p) => named(&p.parents),
+        _ => false,
+    })
 }
 
 /// Whether `program` uses the library's `Codable`, and nothing of its own with
@@ -2855,11 +3074,13 @@ pub(super) fn sources() -> String {
         ("prelude", PRELUDE),
         ("members", MEMBERS),
         ("literals", LITERALS),
+        ("arithmetic", ARITHMETIC),
         ("collections", COLLECTIONS),
         ("more", MORE),
         ("moreCollections", MORE_COLLECTIONS),
         ("buffers", BUFFERS),
         ("foundation", FOUNDATION),
+        ("foundationText", FOUNDATION_TEXT),
         ("format", FORMAT),
         ("json", JSON),
         ("foundationData", FOUNDATION_DATA),
@@ -2867,6 +3088,8 @@ pub(super) fn sources() -> String {
         ("volatile", VOLATILE),
         ("synchronization", SYNCHRONIZATION),
         ("concurrency", super::concurrency::PRELUDE),
+        ("taskLocals", super::concurrency::TASK_LOCALS),
+        ("asyncSequences", super::concurrency::PIPES),
         ("inlineArray", &inline_array("$N")),
         ("lowering", include_str!("../../selfhost/support.swift")),
         ("runtime", include_str!("../../selfhost/support.tir")),

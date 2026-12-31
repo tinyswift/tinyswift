@@ -165,7 +165,8 @@ struct OperatorTable {
     var builders = BuilderTable()
     // The associated types that protocols name in their headers, which are
     // looked for in all files, too: what `P<Int>` is about.
-    var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"]]
+    var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"], "AsyncSequence": ["Element", "Failure"],
+        "AsyncIteratorProtocol": ["Element", "Failure"]]
 
     // The `typealias` declarations at the top level.
     var typeMacros: [String: TypeMacro] = [:]
@@ -756,6 +757,46 @@ func firstAny(_ tokens: [Token]) -> Int {
     return noPlace
 }
 
+// What is marked with a type that has the mark `@globalActor` belongs to the
+// main actor instead: the main thread does that work, too, one after the
+// other.
+func globalActors(_ files: [[Token]]) -> [[Token]] {
+    var actors: [String] = []
+    for tokens in files {
+        for i in 0..<tokens.count where identText(tokens[i]) == "@globalActor" {
+            var k = i
+            while k + 1 < tokens.count && !["struct", "enum", "class", "actor"].contains(word(tokens[k])) {
+                k += 1
+            }
+            if k + 1 < tokens.count {
+                actors.append("@" + word(tokens[k + 1]))
+            }
+        }
+    }
+    if actors.isEmpty {
+        return files
+    }
+    var out: [[Token]] = []
+    for tokens in files {
+        var kept: [Token] = []
+        var newline = false
+        for t in tokens {
+            let n = identText(t)
+            if n == "@globalActor" {
+                newline = newline || t.newlineBefore
+                continue
+            }
+            kept.append(
+                Token(
+                    tok: actors.contains(n) ? .ident("@MainActor") : t.tok, newlineBefore: newline || t.newlineBefore,
+                    spaceBefore: t.spaceBefore, at: t.at, end: t.end))
+            newline = false
+        }
+        out.append(kept)
+    }
+    return out
+}
+
 // The tokens of a program's files without the declarations of operators
 // and precedence groups, and what those say.
 // Also names the types declared inside functions (see localtypes.swift).
@@ -765,6 +806,7 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
     for tokens in all {
         kept.append(unmarkBranches(table.unavailable.drop(tokens)))
     }
+    kept = globalActors(kept)
     kept = try expandPacks(kept)
     let (files, localTypes) = try renameLocalTypes(kept)
     table.localTypes = localTypes

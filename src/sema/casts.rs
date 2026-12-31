@@ -37,7 +37,17 @@ impl Checker {
         let held = from.optional_inner().unwrap_or(from);
         let is_any = matches!(held, Type::Existential(_));
         if is_any && held == from {
-            return None;
+            // In generic code, `to` may be a type that no such value has.
+            let never = !self.type_params.is_empty()
+                && !matches!(to, Type::Existential(_))
+                && to.optional_inner().is_none()
+                && !from.existential_protos().is_some_and(|ps| ps.is_empty())
+                && !self.erasable(to, from);
+            return never.then(|| {
+                let value = checked(std::mem::replace(value, Expr::new(ExprKind::Nil, span)), from);
+                let value = Box::new(as_any(value));
+                Expr::new(ExprKind::Cast { value, kind, ty: ty.clone(), target: Type::Unknown }, span)
+            });
         }
         if let (Type::Class(a), Type::Class(b)) = (held, to)
             && (self.is_subclass(a, b) || self.is_subclass(b, a) || self.type_params.is_empty())

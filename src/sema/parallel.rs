@@ -241,6 +241,8 @@ fn holds_task(cx: &Checker, id: StructId) -> bool {
     matches!(
         name,
         "__Coroutine"
+            | "__Children"
+            | "__CancelHandler"
             | "__TaskBox"
             | "__OutcomeBox"
             | "__AsyncLet"
@@ -446,8 +448,10 @@ pub(super) fn mark_tasks(
             _ => {}
         }
     }
-    // (With several threads, random numbers don't come from this one.)
-    variables.retain(|v| !constants.contains(v) && !lazy.contains(v) && !v.starts_with("__Random."));
+    // (With several threads, random numbers don't come from this one. The
+    // task-local values outside any task are only for the main thread.)
+    let library = |v: &str| v.starts_with("__Random.") || v == "__TopLocals.__values";
+    variables.retain(|v| !constants.contains(v) && !lazy.contains(v) && !library(v));
     if lazy.len() + variables.len() > crate::parallel::MAX_STATICS {
         return false;
     }

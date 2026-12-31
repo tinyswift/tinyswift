@@ -36,12 +36,14 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet as Set};
 
 /// The functions of `crate::coro` and the scheduler's for them.
-const SCHEDULER: [(&str, &str); 10] = [
+const SCHEDULER: [(&str, &str); 12] = [
     ("ts_co_spawn", "rt:_tsCoSpawn"),
     ("ts_co_wake", "rt:_tsCoWake"),
     ("ts_par_mutex_lock", "rt:_tsCoHold"),
     ("ts_par_mutex_unlock", "rt:_tsCoUnhold"),
     ("ts_co_park", "rt:_tsCoPark"),
+    ("ts_co_park_for", "rt:_tsCoParkFor"),
+    ("ts_co_current", "rt:_tsCoRunning"),
     ("ts_co_yield", "rt:_tsCoYield"),
     ("ts_co_sleep", "rt:_tsCoSleep"),
     ("ts_co_run", "rt:_tsCoRun"),
@@ -53,7 +55,8 @@ const POLL: &str = "ts_co_poll";
 /// Makes room for the state of a function that is being suspended.
 pub(super) const SAVE: &str = "rt:_tsCoSave";
 /// Those that suspend the running task.
-pub(super) const WAITING: [&str; 5] = ["rt:_tsCoPark", "rt:_tsCoYield", "rt:_tsCoSleep", "rt:_tsCoRun", "rt:_tsCoPoll"];
+pub(super) const WAITING: [&str; 6] =
+    ["rt:_tsCoPark", "rt:_tsCoParkFor", "rt:_tsCoYield", "rt:_tsCoSleep", "rt:_tsCoRun", "rt:_tsCoPoll"];
 
 /// What runs the program, and so how it waits when no task can go on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
