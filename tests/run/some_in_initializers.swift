@@ -5,7 +5,7 @@ struct Words {
 
     init(_ text: some StringProtocol) {
         let parts = text.split(separator: " ")
-        words = parts.map(String.init)
+        words = parts.map { String($0) }
     }
 
     init?(first count: Int, of all: some Sequence<String>) {

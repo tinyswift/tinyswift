@@ -24,4 +24,4 @@ min a b c
 dget a b
 closure call f a b in
 ternary c a
-[2, 10, 0] ["k": 10, "z": 5] 2 1
+[2, 10, 0] 10 5 2 2 1
