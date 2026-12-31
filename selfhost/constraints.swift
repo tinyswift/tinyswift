@@ -16,6 +16,12 @@ let numberProtocols = [
     "UnsignedInteger", "FloatingPoint", "BinaryFloatingPoint", "Strideable",
 ]
 
+// Those that the library declares only for programs that extend one.
+let integerProtocols = [
+    "BinaryInteger", "FixedWidthInteger", "SignedInteger", "UnsignedInteger", "FloatingPoint", "BinaryFloatingPoint",
+    "Strideable",
+]
+
 // In place of the protocols of a placeholder: it may have any member type.
 let anyMember = "?"
 
@@ -237,21 +243,7 @@ extension Checker {
         if !numberProtocols.contains(p) || (isProtocolName(p) && givenProtocols[p] == nil) || !isNumeric(t) {
             return false
         }
-        let info = intInfo(t)
-        switch p {
-        case "SignedNumeric":
-            return info == nil || info!.1
-        case "__Integer", "BinaryInteger", "FixedWidthInteger":
-            return info != nil
-        case "SignedInteger":
-            return info != nil && info!.1
-        case "UnsignedInteger":
-            return info != nil && !info!.1
-        case "FloatingPoint", "BinaryFloatingPoint":
-            return info == nil
-        default:
-            return true
-        }
+        return isNumber(display(t), p)
     }
 
     // `ext` with the type arguments of `extension Box<Int>` turned into

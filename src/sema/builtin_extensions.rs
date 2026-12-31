@@ -192,6 +192,11 @@ pub(super) fn conforms_already(name: &str, p: &str) -> bool {
         "Collection" | "BidirectionalCollection" | "RangeReplaceableCollection" => matches!(name, "String" | "Array"),
         "RandomAccessCollection" | "MutableCollection" => name == "Array",
         "StringProtocol" => name == "String",
+        "ExpressibleByIntegerLiteral" => Type::numeric_by_name(name).is_some(),
+        "ExpressibleByFloatLiteral" => matches!(name, "Float" | "Double"),
+        _ if constraints::NUMBER_PROTOCOLS.contains(&p) => {
+            Type::numeric_by_name(name).is_some_and(|t| constraints::is_number(t, p))
+        }
         _ => false,
     }
 }
@@ -412,7 +417,9 @@ impl Checker {
 
     /// The getter of the property `field` that an extension adds to `t`.
     pub(super) fn extension_getter(&mut self, t: Type, field: &str, at: Span) -> Result<Option<FuncSig>> {
-        if stdlib::is_library(at) && t.dict_types().is_none() {
+        // (`regex_builder.swift` makes regular expressions of text.)
+        let of_regex = matches!(field, "regex" | "__part");
+        if stdlib::is_library(at) && t.dict_types().is_none() && !of_regex {
             return Ok(None);
         }
         self.instantiate_extended(t)?;
@@ -487,11 +494,20 @@ impl Checker {
                 None => self.generic_candidates(&key).iter().any(|c| {
                     let f = &c.decl;
                     // (A regular expression, not a text.)
-                    let named = |p: &Param| matches!(&p.ty.kind, TypeRefKind::Generic(n, _) if n == "Regex");
+                    let component = |n: &String| {
+                        f.generics.iter().any(|g| g.name == *n && g.constraints.iter().any(|c| c.0 == "RegexComponent"))
+                    };
+                    let named = |p: &Param| match &p.ty.kind {
+                        TypeRefKind::Generic(n, _) => n == "Regex",
+                        TypeRefKind::Name(n) => component(n),
+                        _ => false,
+                    };
                     if let Some((_, a)) = f.params.iter().zip(&trial).find(|(p, _)| named(p)) {
-                        return self
-                            .expr(&mut a.value.clone(), None)
-                            .is_ok_and(|t| t.to_string().starts_with("Regex<"));
+                        let Ok(t) = self.expr(&mut a.value.clone(), None) else { return false };
+                        return t.to_string().starts_with("Regex<")
+                            || matches!(t, Type::Struct(_))
+                                && !self.is_substring(t)
+                                && self.conforms_to(t, "RegexComponent");
                     }
                     let closure = |a: &Arg| matches!(a.value.kind, ExprKind::Closure(_));
                     !f.params.iter().zip(&trial).any(|(p, a)| closure(a) && p.ty.is_data())

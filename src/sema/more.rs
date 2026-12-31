@@ -7,11 +7,12 @@ use super::*;
 use crate::lexer::{StrPart, Tok, Token};
 
 const ANY_HASHABLE: &str = "AnyHashable";
-const NAMES: [&str; 28] = [
+const NAMES: [&str; 29] = [
     ANY_HASHABLE,
     "TextOutputStream",
     "MemoryLayout",
     "Identifiable",
+    "LosslessStringConvertible",
     "ObjectIdentifier",
     "isKnownUniquelyReferenced",
     "AnyIterator",
@@ -50,6 +51,39 @@ pub(super) const DECIMAL_NAMES: [&str; 5] =
 
 /// Foundation's URLs (`urls.swift`).
 pub(super) const URL_NAMES: [&str; 3] = ["URL", "URLComponents", "URLQueryItem"];
+
+/// Queues of jobs (`dispatch.swift`).
+const DISPATCH_NAMES: [&str; 13] = [
+    "DispatchQueue",
+    "DispatchGroup",
+    "DispatchSemaphore",
+    "DispatchWorkItem",
+    "DispatchWorkItemFlags",
+    "DispatchTime",
+    "DispatchWallTime",
+    "DispatchTimeInterval",
+    "DispatchTimeoutResult",
+    "DispatchQoS",
+    "DispatchPredicate",
+    "dispatchMain",
+    "dispatchPrecondition",
+];
+
+/// Foundation's threads and locks (`threads.swift`).
+const THREAD_NAMES: [&str; 12] = [
+    "Thread",
+    "QualityOfService",
+    "NSLocking",
+    "NSRecursiveLock",
+    "NSCondition",
+    "RunLoop",
+    "Operation",
+    "BlockOperation",
+    "OperationQueue",
+    "detachNewThread",
+    "sleep",
+    "usleep",
+];
 
 /// What names a regular expression (`regex.swift`); its literals do, too.
 pub(super) const REGEX_NAMES: [&str; 3] = ["Regex", "RegexComponent", "AnyRegexOutput"];
@@ -102,6 +136,17 @@ pub(crate) fn uses_data(tokens: &[Token]) -> bool {
 pub(crate) fn uses_formats(tokens: &[Token]) -> (bool, bool, bool) {
     let named = |names: &[&str]| tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(n) if names.contains(&n.as_str())));
     (named(&DATE_NAMES), named(&DECIMAL_NAMES), named(&URL_NAMES))
+}
+
+/// Whether `tokens` name something of Dispatch, and one of the threads and
+/// locks of Foundation. (`Task.sleep` is something else.)
+pub(crate) fn uses_queues(tokens: &[Token]) -> (bool, bool) {
+    let named = |names: &[&str]| {
+        tokens.iter().enumerate().any(|(i, t)| {
+            matches!(&t.tok, Tok::Ident(n) if names.contains(&n.as_str())) && !(i > 0 && tokens[i - 1].tok == Tok::Dot)
+        })
+    };
+    (named(&DISPATCH_NAMES), named(&THREAD_NAMES))
 }
 
 /// Whether `tokens` name what shows the parts of values, other than a `dump`

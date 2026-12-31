@@ -2162,6 +2162,28 @@ impl Checker {
     /// `(1...9).contains(x)` for an `x` of another type than `Int`: the
     /// bounds are of that type.
     pub(super) fn literal_bounds(&mut self, recv: &mut Expr, name: &str, whole: &[Arg]) {
+        // `[.left, .right].contains(side)`: the elements are what `side` is.
+        if let (ExprKind::ArrayLit(all), [Arg { label, value }]) = (&recv.kind, whole)
+            && matches!((name, label.as_deref()), ("contains", None) | ("firstIndex" | "lastIndex", Some("of")))
+            && !all.is_empty()
+            && all.iter().all(is_implicit_member)
+            && !matches!(value.kind, ExprKind::Closure(_))
+        {
+            let boxed = self.boxed.clone();
+            let t = self.expr(&mut value.clone(), None);
+            self.boxed = boxed;
+            if let Ok(t) = t
+                && !has_unknown(t)
+                && t != Type::Nil
+            {
+                let span = recv.span;
+                let literal = Box::new(std::mem::replace(recv, Expr::new(ExprKind::Nil, span)));
+                let ty = self.written(Type::array(t), span);
+                let kind = ExprKind::Cast { value: literal, kind: CastKind::As, ty, target: Type::Unknown };
+                *recv = Expr::new(kind, span);
+            }
+            return;
+        }
         let [Arg { label: None, value }] = whole else { return };
         if name != "contains" || !is_literal_range(recv) || !plain_expr(value) {
             return;

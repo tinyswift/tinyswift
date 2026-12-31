@@ -640,17 +640,30 @@ func __c{n}({own}) {effects}{result}{{
         let [at] = named[..] else { return Ok(None) };
         if !takes(&decl.params[at].ty)
             || decl.params.iter().any(|p| p.variadic || p.autoclosure)
-            || !matches!(decl.kind, FuncKind::Normal | FuncKind::Static)
+            || (decl.kind == FuncKind::Init && !self.opens_init)
+            || !matches!(decl.kind, FuncKind::Normal | FuncKind::Static | FuncKind::Init)
         {
             return Ok(None);
         }
         let mut names = outer.clone();
         names.extend(bound.iter().map(|(k, v)| (k.clone(), *v)));
+        if let Some((id, _)) = owner {
+            // (An instance of a subclass may be asked for.)
+            let of_self = decl.ret.as_ref().is_some_and(|t| standins::mentions(t, "Self"));
+            if of_self && self.struct_info(id).is_class && decl.name != FAILABLE {
+                return Ok(None);
+            }
+            names.insert("Self".into(), self.struct_info(id).self_type(id));
+        }
         // (`[S.Element]` of an `any Collection<Int>` is an `[Int]`.)
         let known: Vec<(String, TypeRef)> =
             self.written_bounds(any).into_iter().map(|(a, t)| (format!("{open}.{a}"), t)).collect();
         let result = decl.ret.as_ref().map(|t| standins::replaced(t, &known));
         let ret = match &result {
+            None if decl.kind == FuncKind::Init => {
+                let id = owner.expect("an initializer has a type").0;
+                self.struct_info(id).self_type(id)
+            }
             None => Type::Void,
             Some(t) => match &t.kind {
                 TypeRefKind::Name(n) if n == open => any,
@@ -687,10 +700,11 @@ func __c{n}({own}) {effects}{result}{{
             format!("{label}{}{value}", if p.inout { "&" } else { "" })
         });
         let args = args.collect::<Vec<_>>().join(", ");
-        let on = match owner {
-            Some(_) if method => "__a0.",
-            Some(_) => "__S.",
-            None => "",
+        let called = match owner {
+            _ if decl.kind == FuncKind::Init => "__S",
+            Some(_) if method => "__a0.__callee",
+            Some(_) => "__S.__callee",
+            None => "__callee",
         };
         let mut types: Vec<String> = bound.iter().map(|(k, t)| format!("{k}: {t}")).collect();
         types.sort();
@@ -703,7 +717,7 @@ func __c{n}({own}) {effects}{result}{{
             ret,
             throws,
             is_async: decl.is_async,
-            body: format!("{on}__callee({args})"),
+            body: format!("{called}({args})"),
             callee: decl.name.clone(),
             owner: owner.map(|o| (o, method)),
         };
@@ -808,6 +822,11 @@ func __c{n}({own}) {effects}{result}{{
                 return Ok(some);
             }
         }
+        if let Some(all) = self.cast_elements(&value, t, any) {
+            *e = all;
+            self.expr(e, Some(some))?;
+            return self.convert(e, some).map(|()| some);
+        }
         let alike = t.array_elem().is_some() == any.array_elem().is_some();
         if t.is_collection() && any.is_collection() && alike || same_shape(t, any) {
             let message = format!("casting to '{any}' is not supported yet when the value may be of type '{t}'");
@@ -815,6 +834,37 @@ func __c{n}({own}) {effects}{result}{{
         }
         e.ty = some;
         Ok(some)
+    }
+
+    /// The elements of the array or dictionary `value`, a `t`, as those of a
+    /// `want`; `nil` if one of them isn't.
+    fn cast_elements(&mut self, value: &Expr, t: Type, want: Type) -> Option<Expr> {
+        let span = value.span;
+        let (name, parts) = match (t.array_elem(), want.array_elem(), t.dict_types(), want.dict_types()) {
+            (Some(x), Some(y), ..) => ("__tsCastAll", vec![(x, y)]),
+            (_, _, Some((k, v)), Some((l, w))) => ("__tsCastEntries", vec![(k, l), (v, w)]),
+            _ => return None,
+        };
+        let mut args = vec![Arg { label: None, value: checked(value.clone(), t) }];
+        for (x, y) in parts {
+            let cast = |cx: &Self, value: Expr, kind: CastKind, to: Type| {
+                let (value, ty) = (Box::new(value), cx.written(to, span));
+                Expr::new(ExprKind::Cast { value, kind, ty, target: Type::Unknown }, span)
+            };
+            let one = Expr::new(ExprKind::Name("$0".into()), span);
+            let value = if x == y || self.upcastable(x, y) || self.erasable(x, y) {
+                cast(self, one, CastKind::As, y)
+            } else {
+                let any = cast(self, one, CastKind::As, Type::existential(Vec::new()));
+                let any = Expr::new(ExprKind::Paren(Box::new(any)), span);
+                cast(self, any, CastKind::AsOptional, y)
+            };
+            let mut closure = Closure::of(value);
+            closure.used_params = 1;
+            args.push(Arg { label: None, value: Expr::new(ExprKind::Closure(Box::new(closure)), span) });
+        }
+        let callee = Callee::Name(name.into(), span);
+        Some(Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span))
     }
 
     /// `x.d`, checked, for a `weak var d: (any P)?`: calls the function of

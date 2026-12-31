@@ -177,7 +177,25 @@ func isBuilderMark(_ t: Token) -> Bool {
 
 // Takes the marks of result builders out of `files`. Gives the builders and
 // what they are for.
-func findBuilders(_ files: inout [[Token]]) throws -> BuilderTable {
+func findBuilders(_ all: inout [[Token]]) throws -> BuilderTable {
+    if !all.contains(where: { importsRegexBuilder($0) }) {
+        return try findBuilders(in: &all)
+    }
+    // Those of the library, for as long as this takes.
+    // (The parameters are told apart by where they are.)
+    var library: [Token] = []
+    for t in quotedTokens(regexBuilders, noPlace, noPlace) + [Token(tok: .eof, newlineBefore: true, spaceBefore: true, at: 0, end: 0)] {
+        let at = 1_000_000_000_000 + library.count
+        library.append(Token(tok: t.tok, newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: at, end: at))
+    }
+    var files = all + [library]
+    let table = try findBuilders(in: &files)
+    files.removeLast()
+    all = files
+    return table
+}
+
+func findBuilders(in files: inout [[Token]]) throws -> BuilderTable {
     var table = BuilderTable()
     var marks: [[Bool]] = []
     var any = false

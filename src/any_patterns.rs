@@ -56,18 +56,20 @@ fn end(tokens: &[Token], from: usize, stop: impl Fn(&Token) -> bool) -> Option<u
 
 /// Rewrites the patterns of this kind in `tokens`.
 pub fn expand(tokens: &mut Vec<Token>) {
+    // An `Any` that holds an optional (`x as Any`) matches what that holds.
+    let of_optionals = tokens.windows(2).any(|t| word(t.first()) == "as" && word(t.get(1)) == "Any");
     let mut k = 0;
     while k + 3 < tokens.len() {
         let is_catch = word(tokens.get(k)) == "catch";
         if is_catch || tokens[k].tok == Tok::Case {
-            expand_one(tokens, k + 1, if is_catch { Tok::LBrace } else { Tok::Colon });
+            expand_one(tokens, k + 1, if is_catch { Tok::LBrace } else { Tok::Colon }, of_optionals);
         }
         k += 1;
     }
 }
 
-fn expand_one(tokens: &mut Vec<Token>, start: usize, body: Tok) -> Option<()> {
-    // `let s as any P` or `is any P`
+fn expand_one(tokens: &mut Vec<Token>, start: usize, body: Tok, of_optionals: bool) -> Option<()> {
+    // `let s as any P` or `is any P`, and the same with `[T]`
     let binds = matches!(tokens[start].tok, Tok::Let | Tok::Var);
     let ty = if binds && word(tokens.get(start + 2)) == "as" {
         start + 3
@@ -76,10 +78,16 @@ fn expand_one(tokens: &mut Vec<Token>, start: usize, body: Tok) -> Option<()> {
     } else {
         return None;
     };
-    if word(tokens.get(ty)) != "any" {
+    // (An `Any` that holds a `[Int]` matches `[Any]`, too.)
+    let is_collection = tokens.get(ty).is_some_and(|t| t.tok == Tok::LBracket);
+    if word(tokens.get(ty)) != "any" && !is_collection && !(of_optionals && body == Tok::Colon) {
         return None;
     }
     let ty_end = end(tokens, ty, |t| t.tok == body || matches!(t.tok, Tok::Where | Tok::Comma | Tok::Assign))?;
+    let is_name = |t: &Token| matches!(t.tok, Tok::Ident(_) | Tok::Dot);
+    if word(tokens.get(ty)) != "any" && !is_collection && !tokens[ty..ty_end].iter().all(is_name) {
+        return None;
+    }
     let guarded = tokens[ty_end].tok == Tok::Where;
     let done = if guarded { end(tokens, ty_end + 1, |t| t.tok == body)? } else { ty_end };
     if tokens[done].tok != body {

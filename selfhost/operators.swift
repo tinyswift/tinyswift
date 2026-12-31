@@ -803,8 +803,10 @@ func globalActors(_ files: [[Token]]) -> [[Token]] {
 func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
     var table = OperatorTable()
     var kept: [[Token]] = []
+    let buildsRegexes = all.contains { importsRegexBuilder($0) }
     for tokens in all {
-        kept.append(unmarkBranches(table.unavailable.drop(try expandRegexes(tokens))))
+        let expanded = try expandRegexes(buildsRegexes ? builderCalls(tokens) : tokens)
+        kept.append(unmarkBranches(table.unavailable.drop(expanded)))
     }
     kept = globalActors(kept)
     kept = try expandPacks(kept)
@@ -843,6 +845,7 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
     for f in 0..<out.count {
         expandAnyPatterns(&out[f])
     }
+    expandLibraryAliases(&out)
     table.builders = try findBuilders(&out)
     return (out, table)
 }

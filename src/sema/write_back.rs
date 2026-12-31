@@ -16,6 +16,14 @@ pub(super) struct WriteBack {
     pub(super) after: Vec<Stmt>,
 }
 
+impl WriteBack {
+    /// Makes `s` the statement `first`, which `s` follows.
+    fn before_rest(&mut self, s: &mut Stmt, first: Stmt, span: Span) {
+        let rest = std::mem::replace(s, first);
+        self.after.insert(0, Stmt { span, ..rest });
+    }
+}
+
 impl Checker {
     /// Notes that the value `e`, given by a getter, is changed in place, if
     /// there is a setter to give the new value to.
@@ -82,7 +90,15 @@ impl Checker {
                 | StmtKind::VarDecl { init: Some(_), .. }
         );
         if !simple || !self.any_setter {
-            return self.checked_stmt(s);
+            if !self.any_setter {
+                return self.checked_stmt(s);
+            }
+            let apart = self.condition_apart(s);
+            // (The blocks in `s` have their own.)
+            let after = std::mem::take(&mut self.write_back.after);
+            let r = if apart { self.write_back_stmt(s) } else { self.checked_stmt(s) };
+            self.write_back.after.extend(after);
+            return r;
         }
         let unchecked = s.clone();
         let scopes = self.scopes.len();
@@ -94,9 +110,89 @@ impl Checker {
         self.scopes.truncate(scopes);
         *s = unchecked;
         match self.rewritten(s, at)? {
-            true => self.stmt(s),
+            true => {
+                let after = std::mem::take(&mut self.write_back.after);
+                let r = self.stmt(s);
+                self.write_back.after.extend(after);
+                r
+            }
             false => Err(error),
         }
+    }
+
+    /// `if s.items.remove(1) != nil { ... }`: works the condition out in a
+    /// statement of its own, if it changes such a value. `s` becomes that
+    /// statement, and what follows it is noted.
+    fn condition_apart(&mut self, s: &mut Stmt) -> bool {
+        let span = s.span;
+        let changes = |cx: &mut Self, c: &Cond| {
+            let (Cond::Expr(value) | Cond::Let { value, .. } | Cond::Case { value, .. }) = c;
+            changes_part(value) && cx.gives_back(value)
+        };
+        match &mut s.kind {
+            StmtKind::While { conds, body } => {
+                if !conds.iter().any(|c| changes_part(c.value())) {
+                    return false;
+                }
+                // (With the names that the ones before bind, if there are any.)
+                if !changes(self, &conds[0]) && conds.len() == 1 {
+                    return false;
+                }
+                let stop = Block { stmts: vec![Stmt { kind: StmtKind::Break(None), span }] };
+                let always = Cond::Expr(Expr::new(ExprKind::Bool(true), span));
+                let conds = std::mem::replace(conds, vec![always]);
+                let guard = Stmt { kind: StmtKind::Guard { conds, els: stop }, span };
+                let rest = Stmt { kind: StmtKind::Block(std::mem::replace(body, Block { stmts: vec![] })), span };
+                body.stmts = vec![guard, rest];
+                // (That is no longer such a condition.)
+                false
+            }
+            StmtKind::If { conds, .. } | StmtKind::Guard { conds, .. } => {
+                if changes(self, &conds[0]) {
+                    let name = self.condition_variable(conds[0].value_mut());
+                    self.write_back.before_rest(s, name, span);
+                    return true;
+                }
+                // Later ones need what the first ones bind.
+                let Some(k) = (1..conds.len()).find(|k| changes_part(conds[*k].value())) else { return false };
+                match &mut s.kind {
+                    StmtKind::If { conds, then, els: None } => {
+                        let conds = conds.split_off(k);
+                        let then_block = std::mem::replace(then, Block { stmts: vec![] });
+                        then.stmts = vec![Stmt { kind: StmtKind::If { conds, then: then_block, els: None }, span }];
+                    }
+                    StmtKind::Guard { conds, els } => {
+                        let rest = StmtKind::Guard { conds: conds.split_off(k), els: els.clone() };
+                        self.write_back.after.insert(0, Stmt { kind: rest, span });
+                    }
+                    _ => {}
+                }
+                false
+            }
+            StmtKind::Switch { subject, .. } if changes_part(subject) && self.gives_back(subject) => {
+                let name = self.condition_variable(subject);
+                self.write_back.before_rest(s, name, span);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `e` is wrong only because it changes such a value.
+    fn gives_back(&mut self, e: &Expr) -> bool {
+        let scopes = self.scopes.len();
+        let outer = self.write_back.found.take();
+        let wrong = self.expr(&mut e.clone(), None).is_err();
+        self.scopes.truncate(scopes);
+        wrong & self.write_back.found.replace(outer).is_some()
+    }
+
+    /// Replaces the condition `e` with a variable; gives its declaration.
+    fn condition_variable(&mut self, e: &mut Expr) -> Stmt {
+        self.counter += 1;
+        let (name, span) = (format!("condition {}", self.counter), e.span);
+        let value = std::mem::replace(e, Expr::new(ExprKind::Name(name.clone()), span));
+        variable(false, name, Some(value), span)
     }
 
     /// Puts the calls in `e` into a variable of their own, with the `try`
@@ -366,6 +462,20 @@ fn is_constant(e: &Expr) -> bool {
         ExprKind::Name(_) | ExprKind::SelfRef | ExprKind::Call { .. } => false,
         _ => definite::children(e).into_iter().all(is_constant),
     }
+}
+
+/// Whether `e` calls a method of a part of something, which may change it.
+fn changes_part(e: &Expr) -> bool {
+    let part = |e: &Expr| {
+        let e = match &e.without_parens().kind {
+            ExprKind::ForceUnwrap(x) | ExprKind::BindOptional(x) => x.without_parens(),
+            _ => e.without_parens(),
+        };
+        matches!(e.kind, ExprKind::Member(..) | ExprKind::Subscript(..) | ExprKind::Name(_))
+    };
+    matches!(&e.kind, ExprKind::Call { callee: Callee::Method(recv, ..), .. } if part(recv))
+        || matches!(e.kind, ExprKind::InOut(_))
+        || definite::children(e).into_iter().any(changes_part)
 }
 
 fn mentions(e: &Expr, variable: &str) -> bool {

@@ -93,6 +93,14 @@ extension Checker {
             case .array(let all) where !all.isEmpty && isGeneric(n):
                 let given = [Arg(label: "arrayLiteral", value: all[0])] + all[1...].map { unlabeled($0) }
                 value = Expr.call(.name(n), given).placed(like: e)
+            // `let ages: KeyValuePairs = ["Ann": 30]`
+            case .dict(let keys, let values) where n != "Dictionary" && !keys.isEmpty && isGeneric(n):
+                var given: [Arg] = []
+                for (i, k) in keys.enumerated() {
+                    let pair = Expr.tuple(["", ""], [k, values[i]]).placed(like: k)
+                    given.append(Arg(label: i == 0 ? "dictionaryLiteral" : "", value: pair))
+                }
+                value = Expr.call(.name(n), given).placed(like: e)
             default:
                 break
             }

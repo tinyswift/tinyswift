@@ -987,6 +987,18 @@ pub enum Cond {
     },
 }
 
+impl Cond {
+    pub fn value(&self) -> &Expr {
+        let (Cond::Expr(value) | Cond::Let { value, .. } | Cond::Case { value, .. }) = self;
+        value
+    }
+
+    pub fn value_mut(&mut self) -> &mut Expr {
+        let (Cond::Expr(value) | Cond::Let { value, .. } | Cond::Case { value, .. }) = self;
+        value
+    }
+}
+
 /// `catch pattern where guard { body }`.
 #[derive(Clone, Debug)]
 pub struct CatchClause {
@@ -1588,8 +1600,13 @@ pub struct Program {
     pub urls: bool,
     /// Whether it needs `mirror.swift`.
     pub mirrors: bool,
+    /// It names something of Dispatch, or a thread or lock of Foundation.
+    pub dispatch: bool,
+    pub threads: bool,
     /// Whether it needs `regex.swift`.
     pub regex: bool,
+    /// Whether it needs `regex_builder.swift`.
+    pub regex_builder: bool,
     /// Whether it needs `async_sequences.swift`.
     pub async_sequences: bool,
     /// Whether it needs `task_locals.swift`.

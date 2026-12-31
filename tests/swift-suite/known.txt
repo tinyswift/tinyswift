@@ -102,6 +102,7 @@ test/Constraints/variadic_generic_constraints.swift:67  # accepts: packs that ne
 test/Constraints/variadic_generic_constraints.swift:74  # accepts: packs that need the same shape
 test/Generics/concrete_same_type_versus_anyobject.swift:22  # accepts: no type for 'U' can satisfy both 'U : AnyObject' and 'U == S' in an extension
 test/Generics/conditional_conformances.swift:288  # accepts: 'P5' requires that 'T' conform to 'P1'
+test/Generics/conditional_conformances.swift:492  # accepts: a member whose condition on `Self.Stride` is not known to hold in an extension
 test/Generics/constrained_type_witnesses.swift:15  # accepts: type 'S1<T>' does not conform to protocol 'P'
 test/Generics/constrained_type_witnesses.swift:24  # accepts: type 'S2<T>' does not conform to protocol 'P'
 test/Generics/constrained_type_witnesses.swift:74  # accepts: type 'S8' does not conform to protocol 'P'
@@ -155,6 +156,7 @@ test/SILGen/borrowing_switch_multiple_patterns.swift:9  # accepts what Swift say
 test/SILGen/c_function_pointers.swift:105  # accepts: a C function pointer cannot be formed from a closure that captures dynamic Self type
 test/SILGen/c_function_pointers.swift:23  # accepts: cannot be formed from a closure that captures generic parameters
 test/SILGen/c_function_pointers.swift:3  # accepts: a C function pointer cannot be formed from a closure that captures context (an ordinary closure here)
+test/SILGen/c_function_pointers.swift:81  # accepts: C function pointer signature '(Any) -> Int' is not compatible (an ordinary closure here)
 test/SILGen/diagnose_duplicate_functions.swift:18  # accepts: multiple definitions of symbol 'bar'
 test/SILGen/diagnose_duplicate_functions.swift:8  # accepts: multiple definitions of symbol 'foo'
 test/SILGen/diagnose_impossible_variadics.swift:6  # accepts: a function whose parameters are a pack as a value of a generic type (here one copy exists for each number of elements)

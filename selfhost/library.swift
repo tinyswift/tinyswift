@@ -297,10 +297,23 @@ func arrayLibraryMethod(_ name: String, _ labels: String, _ count: Int) -> Strin
     }
 }
 
-// Whether a type in `items` conforms to one of the library's protocols for
-// numbers in its section `arithmetic`.
-func conformsToNumbers(_ items: [Item]) -> Bool {
-    let names = ["AdditiveArithmetic", "Numeric", "SignedNumeric"]
+// Whether `items` extend or refine one of the protocols `names`.
+func extends(_ items: [Item], oneOf names: [String]) -> Bool {
+    return items.contains { item in
+        switch item {
+        case .extensionDecl(let d):
+            return names.contains(d.name)
+        case .protocolDecl(let d):
+            return d.parents.contains { names.contains($0) }
+        default:
+            return false
+        }
+    }
+}
+
+// Whether a type in `items` conforms to one of the protocols `names`, or an
+// extension or another protocol is about one.
+func conforms(_ items: [Item], toOneOf names: [String]) -> Bool {
     return items.contains { item in
         switch item {
         case .typeDecl(let d):
@@ -308,7 +321,7 @@ func conformsToNumbers(_ items: [Item]) -> Bool {
         case .enumDecl(let d):
             return d.conforms.contains { names.contains($0) }
         case .extensionDecl(let d):
-            return d.conforms.contains { names.contains($0) }
+            return names.contains(d.name) || d.conforms.contains { names.contains($0) }
         case .protocolDecl(let d):
             return d.parents.contains { names.contains($0) }
         default:
@@ -423,6 +436,10 @@ extension Checker {
                 own[p.name] = true
             }
         }
+        // (Its global variables are joined with those of the library, and
+        // checked as its own.)
+        let ownGlobals = own[globalsEnum] != nil
+        own[globalsEnum] = nil
         var names = ["prelude", "members", "literals"]
         if keepBodies {
             names.append("lowering")
@@ -468,20 +485,40 @@ extension Checker {
                 }
             }
         }
-        if decimals || conformsToNumbers(source.items) {
+        let numbers = extends(source.items, oneOf: integerProtocols)
+            && !numberProtocols.contains(where: { own[$0] != nil })
+        let strides = numbers || (own["Strideable"] == nil && conforms(source.items, toOneOf: ["Strideable"]))
+        let simple = ["AdditiveArithmetic", "Numeric", "SignedNumeric"]
+        if decimals || strides || conforms(source.items, toOneOf: simple) {
             names.append("arithmetic")
+        }
+        if strides {
+            names.append("strideable")
+        }
+        if numbers {
+            names.append("numberProtocols")
         }
         if source.more {
             names.append("more")
         }
         if source.regex && !regexNames.contains(where: { own[$0] != nil }) {
             names.append("regex")
+            if source.imports.contains("RegexBuilder") {
+                names.append("regex_builder")
+            }
         }
         if source.mirrors && own["Mirror"] == nil && own["CustomReflectable"] == nil {
             names.append("mirror")
         }
         if source.imports.contains("_Volatile") {
             names.append("volatile")
+        }
+        let threads = foundation && source.threads
+        if threads || (source.dispatch && (foundation || source.imports.contains("Dispatch"))) {
+            names.append("dispatch")
+        }
+        if threads {
+            names.append("threads")
         }
         if source.imports.contains("Synchronization") {
             names.append("synchronization")
@@ -533,7 +570,7 @@ extension Checker {
                 }
                 continue
             }
-            if !name.isEmpty {
+            if !name.isEmpty && !(name == globalsEnum && ownGlobals) {
                 libraryTypes[name.hasPrefix("__InlineArray") ? "InlineArray" : name] = true
             }
             types.append(item)
@@ -908,6 +945,18 @@ extension Checker {
     // `(1...9).contains(x)` for an `x` of another type than `Int`: the range
     // with bounds of that type, or nil.
     mutating func literalBounds(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String]) -> Expr? {
+        // `[.left, .right].contains(side)`: the elements are what `side` is.
+        if case .array(let all) = recv.kind, name == "contains" && labels == [""] || (name == "firstIndex" || name == "lastIndex") && labels == ["of"],
+            !all.isEmpty, all.allSatisfy({ isImplicitMember($0) })
+        {
+            if case .closure = args[0].value.kind {
+                return nil
+            }
+            guard let t = try? expr(args[0].value, nil), !hasUnknown(t), !same(t, .null) else {
+                return nil
+            }
+            return Expr(kind: .cast(recv, "as", written(.array(t)).placed(recv.at, end: recv.end))).placed(like: recv)
+        }
         if name != "contains" || labels != [""] || !isLiteralRange(recv) || !plainExpr(args[0].value) {
             return nil
         }
@@ -1859,6 +1908,9 @@ extension Checker {
                         message: "expected \(count) elements in inline array literal, but got \(elems.count)")
                 }
             }
+            // (Not the call that the literal is an argument of.)
+            callDepth += 1
+            defer { callDepth -= 1 }
             return try staticCall(n, "__fromArrayLiteral", [unlabeled(.array(elems))], [""])
         }
         return nil

@@ -81,9 +81,23 @@ extension Checker {
         return t
     }
 
-    // `text += "x"` on a `Substring`, or of one to a string, as a call.
+    func isSlice(_ t: Ty) -> Bool {
+        guard case .named(let n) = t else {
+            return false
+        }
+        return n.hasPrefix("ArraySlice<")
+    }
+
+    // `let all: [Int] = xs[1...] + ys`: an operand that is a slice becomes
+    // an array.
+    func arrayOfSlice(_ e: Expr, _ t: Ty) -> Expr {
+        return isSlice(t) ? Expr.call(.name("Array"), [unlabeled(e)]).placed(like: e) : e
+    }
+
+    // `text += "x"` on a `Substring`, or of one to a string, or `+=` on an
+    // `ArraySlice`, as a call.
     mutating func textAssignment(_ target: Expr, _ op: String, _ value: Expr) -> Expr? {
-        guard op == "+=", structs["Substring"] != nil, let t = try? expr(target, nil) else {
+        guard op == "+=", let t = try? expr(target, nil) else {
             return nil
         }
         var value = value
@@ -92,7 +106,7 @@ extension Checker {
                 return nil
             }
             value = substringText(value)
-        } else if !isSubstring(t) {
+        } else if !isSubstring(t) && !isSlice(t) {
             return nil
         }
         return Expr.call(.method(target, "append"), [Arg(label: "contentsOf", value: value)])

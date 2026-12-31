@@ -92,6 +92,57 @@ struct ArraySlice<Element>: Sequence, CustomStringConvertible {
         __base.append(contentsOf: xs)
         endIndex += xs.count
     }
+    mutating func append<S: Sequence>(contentsOf xs: S) where S.Element == Element {
+        for x in xs {
+            append(x)
+        }
+    }
+    mutating func __replace(_ from: Int, _ to: Int, _ new: [Element]) {
+        precondition(from >= startIndex && to <= endIndex, "Index out of bounds")
+        __own()
+        __base.replaceSubrange(from..<to, with: new)
+        endIndex += new.count - (to - from)
+    }
+    mutating func replaceSubrange(_ bounds: Range<Int>, with new: [Element]) {
+        __replace(bounds.lowerBound, bounds.upperBound, new)
+    }
+    mutating func insert(_ x: Element, at i: Int) {
+        __replace(i, i, [x])
+    }
+    mutating func insert(contentsOf xs: [Element], at i: Int) {
+        __replace(i, i, xs)
+    }
+    mutating func remove(at i: Int) -> Element {
+        let x = self[i]
+        __replace(i, i + 1, [])
+        return x
+    }
+    mutating func removeSubrange(_ bounds: Range<Int>) {
+        __replace(bounds.lowerBound, bounds.upperBound, [])
+    }
+    mutating func removeSubrange(_ bounds: ClosedRange<Int>) {
+        __replace(bounds.lowerBound, bounds.upperBound + 1, [])
+    }
+    mutating func removeAll(keepingCapacity: Bool = false) {
+        self = ArraySlice<Element>()
+    }
+    mutating func removeAll(where shouldBeRemoved: (Element) throws -> Bool) rethrows {
+        let xs = try __items().filter { try !shouldBeRemoved($0) }
+        __replace(startIndex, endIndex, xs)
+    }
+    static func + (a: ArraySlice<Element>, b: ArraySlice<Element>) -> ArraySlice<Element> {
+        var all = a
+        all.append(contentsOf: b.__items())
+        return all
+    }
+    static func + (a: ArraySlice<Element>, b: [Element]) -> ArraySlice<Element> {
+        var all = a
+        all.append(contentsOf: b)
+        return all
+    }
+    static func + (a: [Element], b: ArraySlice<Element>) -> [Element] {
+        return a + b.__items()
+    }
     mutating func popFirst() -> Element? {
         if isEmpty {
             return nil
@@ -752,6 +803,16 @@ func __Array_joined<T>(_ xs: [[T]]) -> [T] {
     var out: [T] = []
     for x in xs {
         out.append(contentsOf: x)
+    }
+    return out
+}
+// (Of other sequences than arrays: `[0..<2, 5..<7].joined()`.)
+func __Array_joined<S: Sequence>(_ xs: [S]) -> [S.Element] {
+    var out: [S.Element] = []
+    for x in xs {
+        for y in x {
+            out.append(y)
+        }
     }
     return out
 }

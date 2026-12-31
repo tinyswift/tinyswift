@@ -54,6 +54,11 @@ pub(super) fn magnitude(t: Type) -> Type {
     }
 }
 
+/// The `Stride` of the number type `t`.
+pub(super) fn stride(t: Type) -> Type {
+    if t.is_integer() { Type::Int } else { t }
+}
+
 /// Whether the library protocol `p` asks for a `Magnitude`.
 pub(super) fn has_magnitude(p: &str) -> bool {
     matches!(
@@ -67,6 +72,11 @@ pub(super) fn has_magnitude(p: &str) -> bool {
             | "FloatingPoint"
             | "BinaryFloatingPoint"
     )
+}
+
+/// Whether the library protocol `p` asks for a `Stride`.
+pub(super) fn has_stride(p: &str) -> bool {
+    p == "Strideable" || has_magnitude(p) && !matches!(p, "Numeric" | "SignedNumeric")
 }
 
 impl Checker {
@@ -94,6 +104,9 @@ impl Checker {
         if member == "Magnitude" && base.is_numeric() {
             return Ok(magnitude(base));
         }
+        if member == "Stride" && base.is_numeric() {
+            return Ok(stride(base));
+        }
         let named = |n: &str| TypeRefKind::Name(n.into());
         let known = |kind| TypeRef { kind, span };
         if let Some(e) = base.array_elem() {
@@ -113,6 +126,9 @@ impl Checker {
                 }
                 _ => {}
             }
+        }
+        if let Some(t) = self.regex_type(base, member)? {
+            return Ok(t);
         }
         self.instantiate_extended(base)?;
         let owner = self.member_owner(base);
@@ -143,6 +159,12 @@ impl Checker {
 
     /// The type that `id` binds to the associated type (or alias) `member`.
     pub(super) fn assoc_binding(&mut self, id: StructId, member: &str) -> Result<Option<Type>> {
+        let own = self.nominal_type(id);
+        match member {
+            "Magnitude" if own.is_numeric() => return Ok(Some(magnitude(own))),
+            "Stride" if own.is_numeric() => return Ok(Some(stride(own))),
+            _ => {}
+        }
         let alias = format!("{}.{member}", self.struct_info(id).name);
         if let Some(t) = self.aliases.get(&alias) {
             return Ok(Some(*t));

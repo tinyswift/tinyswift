@@ -429,6 +429,17 @@ pub fn find(tokens: &mut Vec<Token>) -> Result<HashMap<String, Wrapper>> {
 
 /// Reads the members of `wrapper` in the braces that open at `open`; the
 /// stored ones go to `stored` as parameters.
+/// The type of a value that is only the token `t`.
+fn literal_type(t: &Tok) -> Option<&'static str> {
+    match t {
+        Tok::True | Tok::False => Some("Bool"),
+        Tok::Int(_) => Some("Int"),
+        Tok::Float(_) => Some("Double"),
+        Tok::Str(_) => Some("String"),
+        _ => None,
+    }
+}
+
 fn members(tokens: &[Token], open: usize, in_class: bool, wrapper: &mut Wrapper, stored: &mut Vec<(String, bool)>) {
     let end = close(tokens, open);
     let mut i = open + 1;
@@ -462,7 +473,19 @@ fn members(tokens: &[Token], open: usize, in_class: bool, wrapper: &mut Wrapper,
                     value.ty = tokens[from..k].to_vec();
                 }
                 let given = is(tokens.get(k), &Tok::Assign);
-                value.settable = t.tok == Tok::Var;
+                // `var projectedValue = false`
+                if given
+                    && value.ty.is_empty()
+                    && let Some(kind) = tokens.get(k + 1).and_then(|t| literal_type(&t.tok))
+                    && (k + 2 >= end || tokens[k + 2].newline_before || matches!(tokens[k + 2].tok, Tok::Semi))
+                {
+                    value.ty = quote(kind, tokens[k + 1].span);
+                }
+                let own_setter = i >= 4
+                    && is(tokens.get(i - 1), &Tok::RParen)
+                    && word(tokens.get(i - 2)) == "set"
+                    && matches!(word(tokens.get(i - 4)), "private" | "fileprivate");
+                value.settable = t.tok == Tok::Var && !own_setter;
                 let mut computed = false;
                 if is(tokens.get(k), &Tok::LBrace) {
                     let last = close(tokens, k);

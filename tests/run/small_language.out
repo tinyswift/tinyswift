@@ -1,0 +1,9 @@
+syntax 3: unexpected '<eof>'
+unknown y
+error type("+", "1", "a")
+syntax 7: missing '}'
+error notCallable(3)
+fib 610
+6.5
+5 4
+n=1.5

@@ -825,7 +825,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 67] = [
+const CHECKER: [&str; 71] = [
     "lexer.swift",
     "localtypes.swift",
     "fallthrough.swift",
@@ -834,6 +834,10 @@ const CHECKER: [&str; 67] = [
     "wrappers.swift",
     "rawvalues.swift",
     "regex.swift",
+    "regextypes.swift",
+    "protocolstatics.swift",
+    "functionvalues.swift",
+    "genericdefaults.swift",
     "anypatterns.swift",
     "places.swift",
     "builders.swift",
@@ -1048,7 +1052,7 @@ fn access_check(exe: &Path, library: &Path, dir: &Path) {
     for (file, program) in programs {
         let mut check = Command::new(env!("CARGO_BIN_EXE_tinyswift"));
         check.args(["check", "--diagnostics=json"]);
-        let mut port = Command::new(exe);
+        let mut port = deep(exe);
         port.arg(library).arg("--module");
         if file == "uses.swift" {
             write("App/Sources/main.swift", &program);

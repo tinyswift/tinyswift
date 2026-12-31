@@ -17,7 +17,7 @@
 
 use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{StrPart, Tok, Token};
-use crate::wrappers::quote;
+use crate::wrappers::{close_angle, quote};
 
 /// Where the literal at `at` in `src` ends, or none if there is none: `/.../`,
 /// `#/.../#`. Also how many `#` it has.
@@ -352,8 +352,137 @@ fn expression(pattern: &str, lines: bool, at: Span) -> Result<Vec<Token>> {
     Ok(out)
 }
 
+/// The builders of the RegexBuilder library and what takes them, for
+/// `parser/builders.rs`. (The functions are in `sema/regex_builder.swift`.)
+pub const BUILDERS: &str = "
+@resultBuilder enum RegexComponentBuilder {
+    static func buildBlock() {}
+    static func buildPartialBlock(first: R) {}
+    static func buildPartialBlock(accumulated: R, next: S) {}
+}
+@resultBuilder enum AlternationBuilder {
+    static func buildPartialBlock(first: R) {}
+    static func buildPartialBlock(accumulated: R, next: S) {}
+}
+protocol RegexComponent {
+    @RegexComponentBuilder var regex: R { get }
+}
+func __RegexOf(@RegexComponentBuilder _ content: () -> R) {}
+func OneOrMore(_ behavior: B, @RegexComponentBuilder _ content: () -> R) {}
+func OneOrMore(@RegexComponentBuilder _ content: () -> R) {}
+func ZeroOrMore(_ behavior: B, @RegexComponentBuilder _ content: () -> R) {}
+func ZeroOrMore(@RegexComponentBuilder _ content: () -> R) {}
+func Optionally(_ behavior: B, @RegexComponentBuilder _ content: () -> R) {}
+func Optionally(@RegexComponentBuilder _ content: () -> R) {}
+func Repeat(count: Int, @RegexComponentBuilder _ content: () -> R) {}
+func Repeat(_ counts: C, @RegexComponentBuilder _ content: () -> R) {}
+func Repeat(_ counts: C, _ behavior: B, @RegexComponentBuilder _ content: () -> R) {}
+func ChoiceOf(@AlternationBuilder _ content: () -> R) {}
+func Local(@RegexComponentBuilder _ content: () -> R) {}
+func Lookahead(@RegexComponentBuilder _ content: () -> R) {}
+func NegativeLookahead(@RegexComponentBuilder _ content: () -> R) {}
+func Capture(@RegexComponentBuilder _ content: () -> R) {}
+func Capture(as reference: F, @RegexComponentBuilder _ content: () -> R) {}
+func Capture(@RegexComponentBuilder _ content: () -> R, transform: (W) -> V) {}
+func Capture(as reference: F, @RegexComponentBuilder _ content: () -> R, transform: (W) -> V) {}
+func TryCapture(@RegexComponentBuilder _ content: () -> R, transform: (W) -> V) {}
+func TryCapture(as reference: F, @RegexComponentBuilder _ content: () -> R, transform: (W) -> V) {}
+";
+
+/// What takes characters, where `"a"..."z"` stands for those.
+const CLASS_TAKERS: [&str; 11] = [
+    "CharacterClass",
+    "One",
+    "OneOrMore",
+    "ZeroOrMore",
+    "Optionally",
+    "Repeat",
+    "Capture",
+    "union",
+    "intersection",
+    "subtracting",
+    "symmetricDifference",
+];
+
+/// What takes a closure that gives its parts.
+pub const CONTENT_TAKERS: [&str; 12] = [
+    "__RegexOf",
+    "OneOrMore",
+    "ZeroOrMore",
+    "Optionally",
+    "Repeat",
+    "ChoiceOf",
+    "Local",
+    "Lookahead",
+    "NegativeLookahead",
+    "Capture",
+    "TryCapture",
+    "One",
+];
+
+/// Whether the program imports RegexBuilder.
+pub fn imports_builder(tokens: &[Token]) -> bool {
+    let is = |t: &Token, word: &str| matches!(&t.tok, Tok::Ident(n) if n == word);
+    tokens.windows(2).any(|w| is(&w[0], "import") && is(&w[1], "RegexBuilder"))
+}
+
+/// Makes `CharacterClass.__range("a", "z")` of `"a"..."z"` where one is
+/// wanted, and `__RegexOf { ... }` of `Regex { ... }`.
+fn builder_calls(tokens: Vec<Token>) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    // The names before the parentheses around.
+    let mut around: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        match &t.tok {
+            Tok::LParen | Tok::LBrace | Tok::LBracket => {
+                let before = i.checked_sub(1).map(|k| &tokens[k].tok);
+                around.push(matches!(before, Some(Tok::Ident(n)) if CLASS_TAKERS.contains(&n.as_str())));
+            }
+            Tok::RParen | Tok::RBrace | Tok::RBracket => _ = around.pop(),
+            Tok::Str(_)
+                if around.last() == Some(&true)
+                    && matches!(tokens[i - 1].tok, Tok::LParen | Tok::Comma)
+                    && let [dots, to, end, ..] = &tokens[i + 1..]
+                    && dots.tok == Tok::Closed
+                    && matches!(to.tok, Tok::Str(_))
+                    && matches!(end.tok, Tok::RParen | Tok::Comma) =>
+            {
+                let mut call = quote("CharacterClass.__range(,)", t.span.to(to.span));
+                call.insert(5, to.clone());
+                call.insert(4, t.clone());
+                (call[0].newline_before, call[0].space_before) = (t.newline_before, t.space_before);
+                out.append(&mut call);
+                i += 3;
+                continue;
+            }
+            Tok::Ident(n) if n == "Regex" && i > 0 => {
+                let end = match &tokens[i + 1].tok {
+                    Tok::Lt if !tokens[i + 1].space_before => close_angle(&tokens, i + 1),
+                    _ => i,
+                };
+                let opens = tokens.get(end + 1).is_some_and(|t| t.tok == Tok::LBrace && !t.newline_before);
+                // (Not `var regex: Regex<Substring> { ... }` or `-> Regex<...> {`.)
+                if opens && !matches!(tokens[i - 1].tok, Tok::Colon | Tok::Arrow | Tok::Dot) {
+                    let mut name = t.clone();
+                    name.tok = Tok::Ident("__RegexOf".into());
+                    out.push(name);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    out
+}
+
 /// Replaces the literals in `tokens`.
 pub fn expand(tokens: Vec<Token>) -> Result<Vec<Token>> {
+    let tokens = if imports_builder(&tokens) { builder_calls(tokens) } else { tokens };
     let mut out = Vec::with_capacity(tokens.len());
     for mut t in tokens {
         match &mut t.tok {

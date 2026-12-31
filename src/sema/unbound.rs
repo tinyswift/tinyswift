@@ -110,6 +110,20 @@ impl Checker {
                     let callee = Callee::Name(n.clone(), inner.span);
                     e.kind = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
                 }
+                // `let ages: KeyValuePairs = ["Ann": 30]`
+                ExprKind::DictLit(all)
+                    if n != "Dictionary" && !all.is_empty() && self.generic_types.contains_key(n) =>
+                {
+                    let pair = |(k, v): (Expr, Expr)| {
+                        let span = k.span;
+                        let value = Expr::new(ExprKind::Tuple(vec![(None, k), (None, v)]), span);
+                        Arg { label: None, value }
+                    };
+                    let mut args: Vec<Arg> = std::mem::take(all).into_iter().map(pair).collect();
+                    args[0].label = Some("dictionaryLiteral".into());
+                    let callee = Callee::Name(n.clone(), inner.span);
+                    e.kind = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
+                }
                 _ => {}
             }
         }

@@ -1,0 +1,12 @@
+Optional(3) Optional(2) Optional(2) true
+2 true true
+7
+true nil
+[1, 2] 3
+true true
+true ["x", "y"] true
+2 3
+[3] true
+dictionary 2
+[int 1, string b, [string c, string d], object]
+2

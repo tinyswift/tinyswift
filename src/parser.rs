@@ -36,13 +36,16 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     crate::raw_values::expand(&mut tokens)?;
     let wrappers = wrappers::find(&mut tokens)?;
     crate::any_patterns::expand(&mut tokens);
+    crate::library_aliases::expand(&mut tokens);
     let builders = builders::find(&mut tokens)?;
     let any = find_any(&tokens);
     let codable = tokens.iter().any(|t| crate::sema::CODABLE.contains(&word_of(t)));
     let (more, more_collections, buffers) = crate::sema::more::uses(&tokens);
     let (dates, decimals, urls) = crate::sema::more::uses_formats(&tokens);
-    let regex = crate::sema::more::uses_regex(&tokens);
+    let regex_builder = crate::regex::imports_builder(&tokens);
+    let regex = regex_builder || crate::sema::more::uses_regex(&tokens);
     let mirrors = crate::sema::more::uses_mirrors(&tokens);
+    let queues = crate::sema::more::uses_queues(&tokens);
     let (more, more_collections) = (more || mirrors, more_collections || mirrors);
     let task_locals = wrappers::uses_task_locals(&tokens);
     let async_sequences = tokens.iter().any(|t| crate::sema::ASYNC_SEQUENCES.contains(&word_of(t)));
@@ -142,7 +145,9 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     program.dates = dates;
     program.urls = urls;
     program.regex = regex;
+    program.regex_builder = regex_builder;
     program.mirrors = mirrors;
+    (program.dispatch, program.threads) = queues;
     program.decimals = decimals;
     program.async_sequences = async_sequences;
     program.task_locals = task_locals;
@@ -635,7 +640,7 @@ fn main_actor_marks(tokens: &[Token]) -> (Vec<usize>, bool) {
 
 /// The parts of Foundation tinyswift provides, Swift's memory-mapped
 /// registers and `Mutex` (see sema/stdlib.rs).
-pub const LIBRARY_MODULES: [&str; 3] = ["Foundation", "_Volatile", "Synchronization"];
+pub const LIBRARY_MODULES: [&str; 5] = ["Foundation", "_Volatile", "Synchronization", "Dispatch", "RegexBuilder"];
 
 /// Modifiers the parser drops: they are about code that can be replaced
 /// while the program runs, constants, and how `self` is passed.
@@ -1281,8 +1286,8 @@ impl Parser {
     fn ident(&mut self, what: &str) -> Result<(String, Span)> {
         match self.peek().clone() {
             // `try` is a keyword, not a name (the lexer keeps it an identifier
-            // because it is also an operator prefix).
-            Tok::Ident(n) if n == "try" => {
+            // because it is also an operator prefix), unless it has backquotes.
+            Tok::Ident(n) if n == "try" && self.span().end - self.span().start == n.len() => {
                 Err(Diagnostic::error(self.span(), "keyword 'try' cannot be used as an identifier here"))
             }
             Tok::Ident(n) if !n.starts_with('@') => Ok((n, self.bump().span)),
@@ -1747,7 +1752,10 @@ impl Parser {
             decimals: false,
             urls: false,
             regex: false,
+            regex_builder: false,
             mirrors: false,
+            dispatch: false,
+            threads: false,
             library_len: 0,
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
             final_classes: std::mem::take(&mut self.final_classes),
@@ -3750,12 +3758,13 @@ impl Parser {
         let start = self.expect(&Tok::Switch, "")?;
         let subject = self.trailing(false, Self::expr)?;
         self.expect(&Tok::LBrace, "after 'switch' subject")?;
-        let mut cases = Vec::new();
+        let (mut cases, mut all_tests) = (Vec::new(), Vec::new());
         self.switch_depth += 1;
         while *self.peek() != Tok::RBrace {
             let cstart = self.span();
             let mut patterns = Vec::new();
             let mut guard = None;
+            let mut tests: Vec<(usize, Expr)> = Vec::new();
             // `@unknown default`: there are no cases to come that it could
             // warn about.
             let unknown = self.at_unknown_case();
@@ -3780,12 +3789,19 @@ impl Parser {
                                 "'@unknown' is only supported for catch-all cases (\"case _\")",
                             ));
                         }
+                        // `where` is about the pattern before it.
+                        if self.eat(&Tok::Where) {
+                            let test = self.expr()?;
+                            if self.eat(&Tok::Comma) {
+                                tests.push((patterns.len(), test));
+                                continue;
+                            }
+                            guard = Some(test);
+                            break;
+                        }
                         if !self.eat(&Tok::Comma) {
                             break;
                         }
-                    }
-                    if self.eat(&Tok::Where) {
-                        guard = Some(self.expr()?);
                     }
                 }
                 Tok::Eof => return Err(Diagnostic::error(self.span(), "expected '}' at end of 'switch'")),
@@ -3822,6 +3838,7 @@ impl Parser {
                 return Err(Diagnostic::error(cstart, text));
             }
             cases.push(SwitchCase { patterns, guard, body: Block { stmts }, span: cstart.to(colon) });
+            all_tests.push(tests);
         }
         self.switch_depth -= 1;
         self.bump();
@@ -3832,6 +3849,19 @@ impl Parser {
             ));
         }
         crate::fallthrough::expand(&mut cases, &self.toks[..self.pos])?;
+        // `case .a(let x) where x > 1, .b(let x) where x > 5:` is two cases.
+        if all_tests.iter().any(|t| !t.is_empty()) {
+            let whole = std::mem::take(&mut cases);
+            for (mut case, tests) in whole.into_iter().zip(all_tests) {
+                let mut from = 0;
+                for (to, test) in tests {
+                    let patterns = case.patterns.drain(..to - from).collect();
+                    cases.push(SwitchCase { patterns, guard: Some(test), body: case.body.clone(), span: case.span });
+                    from = to;
+                }
+                cases.push(case);
+            }
+        }
         Ok(Stmt { kind: StmtKind::Switch { subject, cases }, span: start.to(self.prev_span()) })
     }
 
@@ -6172,12 +6202,16 @@ impl Parser {
         let body = match self.peek() {
             Tok::Custom(Fix::Infix, op) => operator_call(op.clone(), param("$0"), Some(param("$1"))),
             Tok::Custom(fix, op) => operator_call(fix.function(op), param("$0"), None),
+            // (`-` can be of one value, too: see `negation` in sema.)
+            Tok::Bang => Expr::new(ExprKind::Unary(UnOp::Not, Box::new(param("$0"))), span),
+            Tok::Tilde => Expr::new(ExprKind::Unary(UnOp::BitNot, Box::new(param("$0"))), span),
             t => {
                 let (op, _) = Self::binop_info(t)?;
                 Expr::new(ExprKind::Binary(op, Box::new(param("$0")), Box::new(param("$1"))), span)
             }
         };
-        let used_params = if matches!(self.peek(), Tok::Custom(Fix::Prefix | Fix::Postfix, _)) { 1 } else { 2 };
+        let one = matches!(self.peek(), Tok::Custom(Fix::Prefix | Fix::Postfix, _) | Tok::Bang | Tok::Tilde);
+        let used_params = if one { 1 } else { 2 };
         self.bump();
         let c = Closure {
             params: Vec::new(),
@@ -7361,7 +7395,12 @@ fn is_steady(e: &Expr) -> bool {
 /// `let s = value as? any P`.
 fn asked(pattern: Pattern, value: Expr) -> Cond {
     if let PatternKind::Cast(inner, ty, _) = &pattern.kind
-        && matches!(&ty.kind, TypeRefKind::Existential(all, _) if !all.is_empty())
+        && match &ty.kind {
+            TypeRefKind::Existential(all, _) => !all.is_empty(),
+            // (An `Any` that holds a `[Int]` matches `[Any]`, too.)
+            TypeRefKind::Array(_) | TypeRefKind::Dict(..) => true,
+            _ => false,
+        }
     {
         let span = value.span;
         let cast = |kind| {

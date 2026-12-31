@@ -459,6 +459,11 @@ extension ArraySlice: RandomAccessCollection {
     typealias SubSequence = ArraySlice<Element>
 }
 extension ArraySlice: MutableCollection {}
+extension ArraySlice: RangeReplaceableCollection {
+    mutating func replaceSubrange<C: Collection>(_ bounds: Range<Int>, with newElements: C) where C.Element == Element {
+        __replace(bounds.lowerBound, bounds.upperBound, Array(newElements))
+    }
+}
 extension Substring: StringProtocol, RangeReplaceableCollection {
     typealias SubSequence = Substring
     typealias Indices = [String.Index]

@@ -10,7 +10,7 @@ use super::*;
 
 /// Protocols of Swift's number types. They can be used in constraints;
 /// only the built-in number types conform to them.
-const NUMBER_PROTOCOLS: [&str; 11] = [
+pub(super) const NUMBER_PROTOCOLS: [&str; 11] = [
     "AdditiveArithmetic",
     "Numeric",
     "SignedNumeric",
@@ -172,17 +172,24 @@ impl Checker {
         if !NUMBER_PROTOCOLS.contains(&p) || self.is_protocol_name(p) && !self.is_library_protocol(p) {
             return false;
         }
-        let signed = t.int_info().map(|(_, signed)| signed);
-        match p {
-            "SignedNumeric" => t.is_numeric() && signed != Some(false),
-            INTEGER | "BinaryInteger" | "FixedWidthInteger" => t.is_integer(),
-            "SignedInteger" => signed == Some(true),
-            "UnsignedInteger" => signed == Some(false),
-            "FloatingPoint" | "BinaryFloatingPoint" => t.is_numeric() && !t.is_integer(),
-            _ => t.is_numeric(),
-        }
+        is_number(t, p)
     }
+}
 
+/// Whether the number type `t` conforms to Swift's number protocol `p`.
+pub(super) fn is_number(t: Type, p: &str) -> bool {
+    let signed = t.int_info().map(|(_, signed)| signed);
+    match p {
+        "SignedNumeric" => t.is_numeric() && signed != Some(false),
+        INTEGER | "BinaryInteger" | "FixedWidthInteger" => t.is_integer(),
+        "SignedInteger" => signed == Some(true),
+        "UnsignedInteger" => signed == Some(false),
+        "FloatingPoint" | "BinaryFloatingPoint" => t.is_numeric() && !t.is_integer(),
+        _ => t.is_numeric(),
+    }
+}
+
+impl Checker {
     /// Turns the type arguments of `extension Box<Int>` into requirements,
     /// checks that the names in the extension's requirements are there, and
     /// gives them to its members.

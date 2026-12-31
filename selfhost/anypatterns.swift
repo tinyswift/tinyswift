@@ -38,18 +38,23 @@ func patternEnd(_ tokens: [Token], _ from: Int, _ stop: [String]) -> Int? {
 
 // Rewrites the patterns of this kind in `tokens`.
 func expandAnyPatterns(_ tokens: inout [Token]) {
+    // An `Any` that holds an optional (`x as Any`) matches what that holds.
+    var ofOptionals = false
+    for i in tokens.indices.dropLast() where wordText(tokens, i) == "as" && wordText(tokens, i + 1) == "Any" {
+        ofOptionals = true
+    }
     var k = 0
     while k + 3 < tokens.count {
         let isCatch = identText(tokens[k]) == "catch"
         if isCatch || isPunctToken(tokens[k], "case") {
-            expandAnyPattern(&tokens, k + 1, isCatch ? "{" : ":")
+            expandAnyPattern(&tokens, k + 1, isCatch ? "{" : ":", ofOptionals)
         }
         k += 1
     }
 }
 
-func expandAnyPattern(_ tokens: inout [Token], _ start: Int, _ body: String) {
-    // `let s as any P` or `is any P`
+func expandAnyPattern(_ tokens: inout [Token], _ start: Int, _ body: String, _ ofOptionals: Bool) {
+    // `let s as any P` or `is any P`, and the same with `[T]`
     let binds = isPunctToken(tokens[start], "let") || isPunctToken(tokens[start], "var")
     var from = start + 1
     if binds && wordText(tokens, start + 2) == "as" {
@@ -57,8 +62,16 @@ func expandAnyPattern(_ tokens: inout [Token], _ start: Int, _ body: String) {
     } else if wordText(tokens, start) != "is" {
         return
     }
-    guard wordText(tokens, from) == "any", let typeEnd = patternEnd(tokens, from, [body, "where", ",", "="]) else {
+    // (An `Any` that holds a `[Int]` matches `[Any]`, too.)
+    let isCollection = from < tokens.count && isPunctToken(tokens[from], "[")
+    let isPlain = isCollection || wordText(tokens, from) == "any"
+    guard isPlain || (ofOptionals && body == ":"), let typeEnd = patternEnd(tokens, from, [body, "where", ",", "="]) else {
         return
+    }
+    if !isPlain {
+        for k in from..<typeEnd where wordText(tokens, k).isEmpty && !isPunctToken(tokens[k], ".") {
+            return
+        }
     }
     let guarded = isPunctToken(tokens[typeEnd], "where")
     var done = typeEnd
@@ -99,4 +112,61 @@ func expandAnyPattern(_ tokens: inout [Token], _ start: Int, _ body: String) {
     let first = out[0]
     out[0] = Token(tok: first.tok, newlineBefore: false, spaceBefore: true, at: first.at, end: first.end)
     tokens = Array(tokens[..<start]) + out + Array(tokens[(done + 1)...])
+}
+
+// Whether `e` is the variable of a rewritten pattern.
+func isNamePattern(_ e: Expr) -> Bool {
+    if case .name("$c") = e.kind {
+        return true
+    }
+    return false
+}
+
+// The library's other names for built-in types.
+let libraryAliases = [
+    ("TimeInterval", "Double"), ("IntegerLiteralType", "Int"), ("FloatLiteralType", "Double"),
+    ("BooleanLiteralType", "Bool"), ("StringLiteralType", "String"),
+]
+
+// Whether `files` have the word `word`; after one of `before`, if there are
+// any.
+func hasWord(_ files: [[Token]], _ word: String, _ before: [String]) -> Bool {
+    for tokens in files {
+        for i in tokens.indices where identText(tokens[i]) == word {
+            if before.isEmpty {
+                return true
+            }
+            if i > 0 && before.contains(where: { identText(tokens[i - 1]) == $0 || isPunctToken(tokens[i - 1], $0) }) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// `TimeInterval(5)`, `IntegerLiteralType.max`: these names become those of
+// the types. As src/library_aliases.rs.
+func expandLibraryAliases(_ files: inout [[Token]]) {
+    let declaring = ["struct", "enum", "func", "class", "actor", "protocol", "typealias", "associatedtype"]
+    for (alias, name) in libraryAliases {
+        if !hasWord(files, alias, []) || hasWord(files, alias, declaring)
+            || (alias == "TimeInterval" && !hasWord(files, "Foundation", []))
+        {
+            continue
+        }
+        for f in files.indices {
+            for i in files[f].indices.dropLast() where identText(files[f][i]) == alias {
+                let next = files[f][i + 1]
+                // (`TimeInterval` is an alias in the library's source, too.)
+                let isCalled = !next.newlineBefore && (isPunctToken(next, "(") || isPunctToken(next, "."))
+                if (alias == "TimeInterval" && !isCalled) || (i > 0 && isPunctToken(files[f][i - 1], "."))
+                {
+                    continue
+                }
+                let t = files[f][i]
+                files[f][i] = Token(
+                    tok: .ident(name), newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: t.at, end: t.end)
+            }
+        }
+    }
 }

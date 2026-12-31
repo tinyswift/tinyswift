@@ -22,7 +22,7 @@ use super::Parser;
 use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{Tok, Token};
-use crate::wrappers::{close, close_angle, split};
+use crate::wrappers::{close, close_angle, quote, split};
 use std::collections::{HashMap, HashSet};
 
 /// A type marked `@resultBuilder`.
@@ -190,6 +190,13 @@ fn methods(tokens: &[Token], body: &Body, out: &mut Builder) {
 /// and what they are for.
 pub fn find(tokens: &mut Vec<Token>) -> Result<Builders> {
     let mut found = Builders::default();
+    // Those of the library, for as long as this takes.
+    let own = tokens.len() - 1;
+    if crate::regex::imports_builder(tokens) {
+        let end = tokens[own].span;
+        tokens.splice(own..own, quote(crate::regex::BUILDERS, end));
+    }
+    let library = own..tokens.len() - 1;
     let marked = |t: &Token| word(Some(t)) == "@resultBuilder" || word(Some(t)) == "@_functionBuilder";
     let mut marks: Vec<usize> = (0..tokens.len()).filter(|i| marked(&tokens[*i])).collect();
     if marks.is_empty() {
@@ -255,8 +262,10 @@ pub fn find(tokens: &mut Vec<Token>) -> Result<Builders> {
     }
     let takers = attributes(tokens, &all, &mut found, &mut marks)?;
     calls(tokens, &takers, &mut found);
+    marks.extend(library);
     // The marks are done with.
     marks.sort_unstable();
+    marks.dedup();
     let mut newline = false;
     let mut k = 0;
     tokens.retain_mut(|t| {

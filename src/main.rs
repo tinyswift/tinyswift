@@ -1164,12 +1164,19 @@ fn run_backend(opts: &Opts, file: &SourceFile, mut m: tinyswift::ir::Module) -> 
 /// Prints what a program printed in the interpreter and how it ended.
 fn interpreted(out: &str, result: Result<u64, tinyswift::ir::interp::Trap>) -> ExitCode {
     print!("{out}");
+    let report = |live: u64| {
+        if std::env::var_os("TINYSWIFT_DEBUG_ARC").is_some() {
+            eprintln!("tinyswift: {live} live objects at exit");
+        }
+    };
     match result {
         Ok(live) => {
-            if std::env::var_os("TINYSWIFT_DEBUG_ARC").is_some() {
-                eprintln!("tinyswift: {live} live objects at exit");
-            }
+            report(live);
             ExitCode::SUCCESS
+        }
+        Err(trap) if let Some((status, live)) = trap.exit_status() => {
+            report(live);
+            ExitCode::from(status as u8)
         }
         Err(tinyswift::ir::interp::Trap(msg)) => {
             use std::io::Write;

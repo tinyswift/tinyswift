@@ -1034,6 +1034,14 @@ impl<'a> FnGen<'a> {
                 let c = name[2..].split('#').next().unwrap_or_default();
                 let x = self.local[args[0].0 as usize];
                 match c {
+                    "exit" => {
+                        self.code.call(RT_FLUSH).get(x);
+                        if import_valtype(self.ty(args[0]), false).1.is_some() {
+                            self.code.op(op::I32_WRAP_I64);
+                        }
+                        self.code.call(PROC_EXIT);
+                        return Ok(());
+                    }
                     "ts_ptr_from_raw" | "ts_ptr_to_raw" => {
                         self.code.get(x);
                     }
