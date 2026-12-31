@@ -56,20 +56,53 @@ func conformsAlready(_ n: String, _ p: String) -> Bool {
         return n == "Array"
     case "StringProtocol":
         return n == "String"
+    case "ExpressibleByIntegerLiteral":
+        return numericByName(n) != nil
+    case "ExpressibleByFloatLiteral":
+        return n == "Float" || n == "Double"
     default:
+        return numberProtocols.contains(p) && isNumber(n, p)
+    }
+}
+
+// Whether the built-in type called `n` is a number that conforms to
+// Swift's number protocol `p`.
+func isNumber(_ n: String, _ p: String) -> Bool {
+    guard let t = numericByName(n) else {
         return false
     }
+    let info = intInfo(t)
+    switch p {
+    case "SignedNumeric":
+        return info == nil || info!.1
+    case "__Integer", "BinaryInteger", "FixedWidthInteger":
+        return info != nil
+    case "SignedInteger":
+        return info != nil && info!.1
+    case "UnsignedInteger":
+        return info != nil && !info!.1
+    case "FloatingPoint", "BinaryFloatingPoint":
+        return info == nil
+    default:
+        return true
+    }
+}
+
+// Whether built-in types conform to `p` where the library declares it.
+func inLibrary(_ p: String) -> Bool {
+    return collectionProtocols.contains(p) || numberProtocols.contains(p) || p == "ExpressibleByIntegerLiteral"
+        || p == "ExpressibleByFloatLiteral"
 }
 
 extension Checker {
     // Whether the built-in type called `n` conforms to the library's `p`.
     func hasConformance(_ n: String, _ p: String) -> Bool {
-        return conformsAlready(n, p) && (!collectionProtocols.contains(p) || givenProtocols[p] != nil)
+        return conformsAlready(n, p) && (!inLibrary(p) || givenProtocols[p] != nil)
     }
 
     // Whether extensions of the protocol `p` give members to built-in types.
     func givesMembers(_ p: String) -> Bool {
-        return extendedProtocols.contains(p) || (collectionProtocols.contains(p) && givenProtocols[p] != nil)
+        return extendedProtocols.contains(p) || (inLibrary(p) && givenProtocols[p] != nil)
     }
 }
 
@@ -609,7 +642,9 @@ extension Checker {
     // The getter of the property `field` that an extension adds to `t`.
     mutating func extensionGetter(_ t: Ty, _ field: String) throws -> Sig? {
         let ofIndex = extended && isDictionary(t) && (field == "startIndex" || field == "endIndex")
-        if !usesExtensions && !ofIndex {
+        // (`regex_builder.swift` makes regular expressions of text.)
+        let ofRegex = extended && (field == "regex" || field == "__part")
+        if !usesExtensions && !ofIndex && !ofRegex {
             return nil
         }
         try instantiateExtended(t)
@@ -653,6 +688,23 @@ extension Checker {
             || (genericMethods[n] ?? []).contains(where: { $0.decl.name == name && $0.decl.kind != "static" })
     }
 
+    // Whether `t`, the type of a parameter of `f`, is for regular expressions.
+    func takesRegex(_ f: FuncDecl, _ t: TypeRef) -> Bool {
+        switch t.kind {
+        case .generic(let n, _): return n == "Regex"
+        case .name(let n): return f.generics.contains { $0.name == n && $0.constraints.contains("RegexComponent") }
+        default: return false
+        }
+    }
+
+    // Whether a `t` is a regular expression, and not a text.
+    func isRegex(_ t: Ty) -> Bool {
+        guard case .named(let n) = t else {
+            return false
+        }
+        return n.hasPrefix("Regex<") || (!isSubstring(t) && conformsTo(n, "RegexComponent"))
+    }
+
     // Checks `x.f(...)` where an extension of `x`'s built-in type declares
     // a method `f` for these arguments, or returns nil.
     mutating func extensionCall(
@@ -684,8 +736,8 @@ extension Checker {
             var fits = false
             for g in generic {
                 // (A regular expression, not a text.)
-                if case .generic("Regex", _)? = g.decl.params.first?.type.kind {
-                    if let a = args.first, let given = try? expr(a.value, nil), display(given).hasPrefix("Regex<") {
+                if let p = g.decl.params.first, takesRegex(g.decl, p.type) {
+                    if let a = args.first, let given = try? expr(a.value, nil), isRegex(given) {
                         fits = true
                     }
                     continue

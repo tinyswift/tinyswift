@@ -4,7 +4,7 @@
 //! `__tsReadLine`, `__tsReadFile`, ...) that every backend implements. A
 //! program's own declaration of one of these names wins.
 
-use crate::ast::{Arg, CallTarget, Callee, Expr, ExprKind, Item, Program};
+use crate::ast::{Arg, CallTarget, Callee, Expr, ExprKind, FILE_GLOBALS, FuncDecl, Item, Program};
 use crate::diag::{Diagnostic, Result};
 
 /// Slices, and the members of built-in types that `library_members` finds.
@@ -22,6 +22,10 @@ const LITERALS: &str = include_str!("literals.swift");
 
 /// `Collection` and what refines it.
 const ARITHMETIC: &str = include_str!("arithmetic.swift");
+const STRIDEABLE: &str = include_str!("strideable.swift");
+const DISPATCH: &str = include_str!("dispatch.swift");
+const THREADS: &str = include_str!("threads.swift");
+const NUMBERS: &str = include_str!("number_protocols.swift");
 const COLLECTIONS: &str = include_str!("collections.swift");
 const MORE: &str = include_str!("more.swift");
 const MORE_COLLECTIONS: &str = include_str!("more_collections.swift");
@@ -609,6 +613,38 @@ func __tsFlatMap<T, U>(_ xs: [T], _ transform: (T) throws -> [U]) rethrows -> [U
     var out: [U] = []
     for x in xs {
         out.append(contentsOf: try transform(x))
+    }
+    return out
+}
+func __tsFlatMap<T, S: Sequence>(_ xs: [T], _ transform: (T) throws -> S) rethrows -> [S.Element] {
+    var out: [S.Element] = []
+    for x in xs {
+        for y in try transform(x) {
+            out.append(y)
+        }
+    }
+    return out
+}
+// `x as? [Any]` of an `x` that holds an array or dictionary of another type.
+func __tsCastAll<T, U>(_ xs: [T], _ cast: (T) -> U?) -> [U]? {
+    var out: [U] = []
+    for x in xs {
+        guard let y = cast(x) else {
+            return nil
+        }
+        out.append(y)
+    }
+    return out
+}
+func __tsCastEntries<K: Hashable, V, L: Hashable, W>(
+    _ entries: [K: V], _ key: (K) -> L?, _ value: (V) -> W?
+) -> [L: W]? {
+    var out: [L: W] = [:]
+    for (k, v) in entries {
+        guard let l = key(k), let w = value(v) else {
+            return nil
+        }
+        out[l] = w
     }
     return out
 }
@@ -1546,6 +1582,37 @@ extension Range: Sequence where Bound: __Integer {
     func max() -> Bound? {
         return last
     }
+    func min(by comesFirst: (Bound, Bound) throws -> Bool) rethrows -> Bound? {
+        return try Array(self).min(by: comesFirst)
+    }
+    func max(by comesFirst: (Bound, Bound) throws -> Bool) rethrows -> Bound? {
+        return try Array(self).max(by: comesFirst)
+    }
+    func count(where test: (Bound) throws -> Bool) rethrows -> Int {
+        var n = 0
+        for x in self where try test(x) {
+            n += 1
+        }
+        return n
+    }
+    func firstIndex(of x: Bound) -> Bound? {
+        return contains(x) ? x : nil
+    }
+    func lastIndex(of x: Bound) -> Bound? {
+        return contains(x) ? x : nil
+    }
+    func firstIndex(where test: (Bound) throws -> Bool) rethrows -> Bound? {
+        for x in self where try test(x) {
+            return x
+        }
+        return nil
+    }
+    func lastIndex(where test: (Bound) throws -> Bool) rethrows -> Bound? {
+        for x in Array(self).reversed() where try test(x) {
+            return x
+        }
+        return nil
+    }
     func prefix(_ n: Int) -> Range<Bound> {
         precondition(n >= 0, "Can't take a prefix of negative length from a collection")
         return __tsRange(lowerBound, n < count ? lowerBound + Bound(n) : upperBound)
@@ -1707,6 +1774,37 @@ extension ClosedRange: Sequence where Bound: __Integer {
     }
     func max() -> Bound? {
         return last
+    }
+    func min(by comesFirst: (Bound, Bound) throws -> Bool) rethrows -> Bound? {
+        return try Array(self).min(by: comesFirst)
+    }
+    func max(by comesFirst: (Bound, Bound) throws -> Bool) rethrows -> Bound? {
+        return try Array(self).max(by: comesFirst)
+    }
+    func count(where test: (Bound) throws -> Bool) rethrows -> Int {
+        var n = 0
+        for x in self where try test(x) {
+            n += 1
+        }
+        return n
+    }
+    func firstIndex(of x: Bound) -> Bound? {
+        return contains(x) ? x : nil
+    }
+    func lastIndex(of x: Bound) -> Bound? {
+        return contains(x) ? x : nil
+    }
+    func firstIndex(where test: (Bound) throws -> Bool) rethrows -> Bound? {
+        for x in self where try test(x) {
+            return x
+        }
+        return nil
+    }
+    func lastIndex(where test: (Bound) throws -> Bool) rethrows -> Bound? {
+        for x in Array(self).reversed() where try test(x) {
+            return x
+        }
+        return nil
     }
     func prefix(_ n: Int) -> Range<Bound> {
         precondition(n >= 0, "Can't take a prefix of negative length from a collection")
@@ -2931,6 +3029,13 @@ func __tsParseDate(_ text: String) -> Date? {
 }
 @_extern(c) func getenv(_ name: UnsafePointer<Int8>) -> UnsafePointer<Int8>?
 @_extern(c) func getpid() -> Int32
+@_extern(c, "exit") func __tsExit(_ status: Int32)
+var EXIT_SUCCESS: Int32 { return 0 }
+var EXIT_FAILURE: Int32 { return 1 }
+func exit(_ status: Int32) -> Never {
+    __tsExit(status)
+    fatalError()
+}
 // The variables of the environment, by name. (A dictionary in Foundation.)
 struct __Environment {
     subscript(name: String) -> String? {
@@ -2983,14 +3088,35 @@ struct ProcessInfo {
     }
 }
 final class NSLock {
-    var __lock = 0
+    var _held = false
     var name: String? = nil
     init() {}
     func lock() {
-        __tsMutexLock(self)
+        __tsLockWhen(self, { !self._held })
+        _held = true
+        __tsCoUnlock(self)
+    }
+    func `try`() -> Bool {
+        __tsCoLock(self)
+        let free = !_held
+        _held = true
+        __tsCoUnlock(self)
+        return free
+    }
+    func lock(before limit: Date) -> Bool {
+        while !self.try() {
+            if limit.timeIntervalSinceNow <= 0 {
+                return false
+            }
+            __tsSpin(1_000_000)
+        }
+        return true
     }
     func unlock() {
-        __tsMutexUnlock(self)
+        __tsCoLock(self)
+        _held = false
+        __tsCoWake(self)
+        __tsCoUnlock(self)
     }
     func withLock<R>(_ body: () throws -> R) rethrows -> R {
         lock()
@@ -3026,6 +3152,7 @@ const DATA_BUFFERS: &str = include_str!("data_buffers.swift");
 /// Foundation's types for dates and for decimal numbers.
 const MIRROR: &str = include_str!("mirror.swift");
 const REGEX: &str = include_str!("regex.swift");
+const REGEX_BUILDER: &str = include_str!("regex_builder.swift");
 const DATES: &str = include_str!("dates.swift");
 const URLS: &str = include_str!("urls.swift");
 const URLS_JSON: &str = include_str!("urls_json.swift");
@@ -3375,17 +3502,36 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
             sources.push(DATA_BUFFERS);
         }
     }
-    if decimals || conforms_to_numbers(program) {
+    let integers = &super::constraints::NUMBER_PROTOCOLS[3..];
+    let numbers = extends(program, integers) && !super::constraints::NUMBER_PROTOCOLS.iter().any(|p| own.contains(*p));
+    let strides = numbers || conforms_to(program, &["Strideable"]) && !own.contains("Strideable");
+    if decimals || strides || conforms_to(program, &["AdditiveArithmetic", "Numeric", "SignedNumeric"]) {
         sources.push(ARITHMETIC);
+    }
+    if strides {
+        sources.push(STRIDEABLE);
+    }
+    if numbers {
+        sources.push(NUMBERS);
     }
     if program.more {
         sources.push(MORE);
     }
     if program.regex && !super::more::REGEX_NAMES.iter().any(|n| own.contains(*n)) {
         sources.push(REGEX);
+        if program.regex_builder {
+            sources.push(REGEX_BUILDER);
+        }
     }
     if program.mirrors && !own.contains("Mirror") && !own.contains("CustomReflectable") {
         sources.push(MIRROR);
+    }
+    let threads = foundation && program.threads;
+    if threads || program.dispatch && (foundation || imports("Dispatch")) {
+        sources.push(DISPATCH);
+    }
+    if threads {
+        sources.push(THREADS);
     }
     if volatile {
         sources.push(VOLATILE);
@@ -3398,16 +3544,23 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     }
 }
 
-/// Whether a type of `program` conforms to one of the library's protocols
-/// for numbers in `ARITHMETIC`.
-fn conforms_to_numbers(program: &Program) -> bool {
-    let named = |all: &[(String, crate::diag::Span)]| {
-        all.iter().any(|c| ["AdditiveArithmetic", "Numeric", "SignedNumeric"].contains(&c.0.as_str()))
-    };
+/// Whether `program` extends or refines one of `protocols`.
+fn extends(program: &Program, protocols: &[&str]) -> bool {
+    program.items.iter().any(|i| match i {
+        Item::Extension(e) => protocols.contains(&e.target.as_str()),
+        Item::Protocol(p) => p.parents.iter().any(|c| protocols.contains(&c.0.as_str())),
+        _ => false,
+    })
+}
+
+/// Whether a type of `program` conforms to one of `protocols`, or an
+/// extension or another protocol is about one.
+fn conforms_to(program: &Program, protocols: &[&str]) -> bool {
+    let named = |all: &[(String, crate::diag::Span)]| all.iter().any(|c| protocols.contains(&c.0.as_str()));
     program.items.iter().any(|i| match i {
         Item::Struct(s) => named(&s.conforms),
         Item::Enum(e) => named(&e.conforms),
-        Item::Extension(e) => named(&e.conforms),
+        Item::Extension(e) => named(&e.conforms) || protocols.contains(&e.target.as_str()),
         Item::Protocol(p) => named(&p.parents),
         _ => false,
     })
@@ -3464,9 +3617,21 @@ pub(super) fn add_library(program: &mut Program, own: &std::collections::HashSet
     }
     program.library_len += src.len() + 1;
     let lib = crate::parser::parse(tokens).expect("the standard library parses");
+    program.unchecked_sendable.extend(lib.unchecked_sendable);
+    // Its computed global variables join those of the program.
+    let mut items = lib.items;
+    let globals = |i: &Item| matches!(i, Item::Enum(e) if e.name == FILE_GLOBALS);
+    if let Some(k) = items.iter().position(globals)
+        && let Some(Item::Enum(all)) = program.items.iter_mut().find(|i| globals(i))
+        && let Item::Enum(more) = items.remove(k)
+    {
+        let new = |f: &FuncDecl| !all.methods.iter().any(|m| m.name == f.name);
+        let methods: Vec<FuncDecl> = more.methods.into_iter().filter(new).collect();
+        all.methods.extend(methods);
+    }
     // Protocols the program declares, and those that refine them.
     let mut replaced = std::collections::HashSet::new();
-    program.items.extend(lib.items.into_iter().filter(|i| match i {
+    program.items.extend(items.into_iter().filter(|i| match i {
         Item::Protocol(p) => {
             let gone = own.contains(&p.name) || p.parents.iter().any(|(n, _)| replaced.contains(n));
             if gone {
@@ -3553,6 +3718,10 @@ pub(super) fn sources() -> String {
         ("members", MEMBERS),
         ("literals", LITERALS),
         ("arithmetic", ARITHMETIC),
+        ("strideable", STRIDEABLE),
+        ("numberProtocols", NUMBERS),
+        ("dispatch", DISPATCH),
+        ("threads", THREADS),
         ("collections", COLLECTIONS),
         ("more", MORE),
         ("moreCollections", MORE_COLLECTIONS),
@@ -3571,6 +3740,7 @@ pub(super) fn sources() -> String {
         ("decimals", DECIMALS),
         ("decimalsJSON", DECIMALS_JSON),
         ("regex", REGEX),
+        ("regex_builder", REGEX_BUILDER),
         ("mirror", MIRROR),
         ("volatile", VOLATILE),
         ("synchronization", SYNCHRONIZATION),
@@ -3610,6 +3780,8 @@ pub(super) fn library_names() -> &'static std::collections::HashMap<String, bool
             let tokens = crate::lexer::lex(src).expect("the standard library lexes");
             for item in crate::parser::parse(tokens).expect("the standard library parses").items {
                 let name = match &item {
+                    // (A program has its own, for its global variables.)
+                    Item::Enum(e) if e.name == FILE_GLOBALS => continue,
                     Item::Protocol(p) => &p.name,
                     Item::TypeAlias { name, .. } => name,
                     other => match item_name(other) {

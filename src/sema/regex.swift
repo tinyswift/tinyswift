@@ -5,34 +5,75 @@
 protocol RegexComponent<RegexOutput> {
     associatedtype RegexOutput
     var regex: Regex<RegexOutput> { get }
+    var __part: __RegexPart<RegexOutput> { get }
+}
+extension RegexComponent {
+    var __part: __RegexPart<RegexOutput> { regex.__part }
+}
+// A regular expression that can be part of another one.
+struct __RegexPart<Output>: RegexComponent {
+    // What the groups are called; the first one is the whole.
+    let names: [String]
+    // The flags that it has, whatever those of what it is in, and those that
+    // it does not have.
+    var on = 0
+    var off = 0
+    let make: (Int) -> __RegexNode
+    let output: (__RegexGroups) throws -> Output
+    init(names: [String], make: @escaping (Int) -> __RegexNode, output: @escaping (__RegexGroups) throws -> Output) {
+        self.names = names
+        self.make = make
+        self.output = output
+    }
+    init(pattern: String, flags: Int, output: @escaping (__RegexGroups) throws -> Output) throws {
+        var reader = __RegexReader(pattern, flags)
+        let node = try reader.tree()
+        names = reader.names
+        on = flags
+        self.output = output
+        make = { now in
+            if now == flags {
+                return node
+            }
+            var again = __RegexReader(pattern, now)
+            return try! again.tree()
+        }
+    }
+    var regex: Regex<Output> { Regex<Output>(__part: self) }
+    var __part: __RegexPart<Output> { self }
+    func with(_ flag: Int, _ isOn: Bool) -> __RegexPart<Output> {
+        var part = self
+        part.on = isOn ? on | flag : on & ~flag
+        part.off = isOn ? off & ~flag : off | flag
+        return part
+    }
+    // Its tree in one with these flags.
+    func tree(_ flags: Int) -> __RegexNode {
+        return make((flags & ~off) | on)
+    }
 }
 struct Regex<Output>: RegexComponent {
-    let __pattern: String
-    let __flags: Int
+    let __part: __RegexPart<Output>
     let __program: __RegexProgram
-    let __output: (__RegexGroups) -> Output
     struct Match {
         let range: Range<__StringIndex>
         let output: Output
         let __groups: __RegexGroups
     }
+    init(__part: __RegexPart<Output>) {
+        self.__part = __part
+        __program = __RegexProgram(__part.names, __part.tree(0))
+    }
     init(__pattern: String, __flags: Int, __output: @escaping (__RegexGroups) -> Output) {
-        self.__pattern = __pattern
-        self.__flags = __flags
-        self.__output = __output
-        var reader = __RegexReader(__pattern, __flags)
         do {
-            __program = try reader.program()
+            self.init(__part: try __RegexPart<Output>(pattern: __pattern, flags: __flags, output: __output))
         } catch {
             fatalError("Invalid regular expression /\(__pattern)/: \(error)")
         }
     }
-    init(__copy: Regex<Output>, __flags: Int) {
-        self.init(__pattern: __copy.__pattern, __flags: __flags, __output: __copy.__output)
-    }
     var regex: Regex<Output> { self }
     func __with(_ flag: Int, _ on: Bool) -> Regex<Output> {
-        return Regex<Output>(__copy: self, __flags: on ? __flags | flag : __flags & ~flag)
+        return Regex<Output>(__part: __part.with(flag, on))
     }
     func ignoresCase(_ ignoresCase: Bool = true) -> Regex<Output> {
         return __with(1, ignoresCase)
@@ -52,22 +93,30 @@ struct Regex<Output>: RegexComponent {
     func asciiOnlyWhitespace(_ useASCII: Bool = true) -> Regex<Output> {
         return __with(64, useASCII)
     }
-    func __match(_ text: Substring, _ way: Int) -> Regex<Output>.Match? {
+    func __tried(_ text: Substring, _ way: Int) throws -> Regex<Output>.Match? {
         let subject = __RegexSubject(text)
-        guard let found = __program.find(subject, 0, way) else {
+        guard let found = try __program.find(subject, 0, way) else {
             return nil
         }
-        return __made(subject, found)
+        return try __made(subject, found)
     }
-    func __made(_ subject: __RegexSubject, _ slots: [Int]) -> Regex<Output>.Match {
-        let groups = __RegexGroups(__subject: subject, __slots: slots, __names: __program.names)
-        return Regex<Output>.Match(range: groups.range(0)!, output: __output(groups), __groups: groups)
+    func __match(_ text: Substring, _ way: Int) -> Regex<Output>.Match? {
+        do {
+            return try __tried(text, way)
+        } catch {
+            return nil
+        }
+    }
+    func __made(_ subject: __RegexSubject, _ slots: [Int]) throws -> Regex<Output>.Match {
+        let groups = __RegexGroups(
+            __subject: subject, __slots: slots, __names: __program.names, __named: __program.named, __first: 0)
+        return Regex<Output>.Match(range: groups.range(0)!, output: try __part.output(groups), __groups: groups)
     }
     // Where it matches in `text`, one after the other.
     func __all(_ subject: __RegexSubject, _ most: Int = Int.max) -> [[Int]] {
         var out: [[Int]] = []
         var at = 0
-        while out.count < most, let found = __program.find(subject, at, 0) {
+        while out.count < most, let found = try? __program.find(subject, at, 0) {
             out.append(found)
             at = found[1]
             if found[0] == found[1] {
@@ -80,29 +129,29 @@ struct Regex<Output>: RegexComponent {
         return out
     }
     func firstMatch(in text: String) throws -> Regex<Output>.Match? {
-        return __match(Substring(text), 0)
+        return try __tried(Substring(text), 0)
     }
     func firstMatch(in text: Substring) throws -> Regex<Output>.Match? {
-        return __match(text, 0)
+        return try __tried(text, 0)
     }
     func wholeMatch(in text: String) throws -> Regex<Output>.Match? {
-        return __match(Substring(text), 2)
+        return try __tried(Substring(text), 2)
     }
     func wholeMatch(in text: Substring) throws -> Regex<Output>.Match? {
-        return __match(text, 2)
+        return try __tried(text, 2)
     }
     func prefixMatch(in text: String) throws -> Regex<Output>.Match? {
-        return __match(Substring(text), 1)
+        return try __tried(Substring(text), 1)
     }
     func prefixMatch(in text: Substring) throws -> Regex<Output>.Match? {
-        return __match(text, 1)
+        return try __tried(text, 1)
     }
 }
 extension Regex where Output == AnyRegexOutput {
     init(_ pattern: String) throws {
-        var reader = __RegexReader(pattern, 0)
-        _ = try reader.program()
-        self.init(__pattern: pattern, __flags: 0, __output: { groups in AnyRegexOutput(__groups: groups) })
+        self.init(
+            __part: try __RegexPart<AnyRegexOutput>(
+                pattern: pattern, flags: 0, output: { groups in AnyRegexOutput(__groups: groups) }))
     }
 }
 // What the groups of a match are, when only the running program knows.
@@ -181,17 +230,29 @@ struct __RegexGroups {
     let __subject: __RegexSubject
     let __slots: [Int]
     let __names: [String]
+    // The groups that references name.
+    let __named: [Int: Int]
+    // The group that is the first one here: in what is part of another
+    // regular expression.
+    let __first: Int
     subscript(k: Int) -> Substring? {
-        if __slots[2 * k + 1] < 0 {
+        let slot = 2 * (__first + k)
+        if __slots[slot + 1] < 0 {
             return nil
         }
-        return __subject.slice(__slots[2 * k], __slots[2 * k + 1])
+        return __subject.slice(__slots[slot], __slots[slot + 1])
     }
     func range(_ k: Int) -> Range<__StringIndex>? {
-        if __slots[2 * k + 1] < 0 {
+        let slot = 2 * (__first + k)
+        if __slots[slot + 1] < 0 {
             return nil
         }
-        return __subject.range(__slots[2 * k], __slots[2 * k + 1])
+        return __subject.range(__slots[slot], __slots[slot + 1])
+    }
+    // The groups of a part, of which the group `k` is the whole.
+    func inside(_ k: Int, _ names: [String]) -> __RegexGroups {
+        return __RegexGroups(
+            __subject: __subject, __slots: __slots, __names: names, __named: __named, __first: __first + k)
     }
 }
 // Characters: `[a-z\d]`. The kinds are those of `__RegexSet.isOf`.
@@ -291,7 +352,10 @@ final class __RegexSet {
 // `a`; 2 `text`; 3 any character; 4 `set`; 5 all of `parts`, one after the
 // other; 6 one of `parts`; 7 `parts[0]` from `a` to `b` times (-1: any
 // number), 8 the group `a`; 9 an assertion; 10 what the group `a` had; 11
-// what follows is `parts[0]`; 12 it is not; 13 `parts[0]`, decided once.
+// what follows is `parts[0]`; 12 it is not; 13 `parts[0]`, decided once; 14
+// `parts[0]`, the groups of which count from `a`; 15 `parts[0]`, if `check`
+// takes it; 16 what the group had that the reference `a` names; 17 what
+// `custom` takes.
 final class __RegexNode {
     let kind: Int
     var a = 0
@@ -302,6 +366,10 @@ final class __RegexNode {
     var text: Character = " "
     var set: __RegexSet? = nil
     var parts: [__RegexNode] = []
+    // Of 8: the reference that names the group, or 0.
+    var name = 0
+    var check: ((__RegexGroups) throws -> Bool)? = nil
+    var custom: ((__RegexSubject, Int) throws -> Int?)? = nil
     init(_ kind: Int, _ parts: [__RegexNode] = []) {
         self.kind = kind
         self.parts = parts
@@ -314,7 +382,7 @@ final class __RegexNode {
         case 5: return parts.allSatisfy { $0.canBeEmpty }
         case 6: return parts.contains { $0.canBeEmpty }
         case 7: return a == 0 || parts[0].canBeEmpty
-        case 8, 13: return parts[0].canBeEmpty
+        case 8, 13, 14, 15: return parts[0].canBeEmpty
         default: return true
         }
     }
@@ -351,7 +419,7 @@ struct __RegexReader {
         i = k
         return true
     }
-    mutating func program() throws -> __RegexProgram {
+    mutating func tree() throws -> __RegexNode {
         let all = try alternatives()
         if i < pattern.count {
             throw error("closing ')' does not balance any groups openings")
@@ -365,11 +433,7 @@ struct __RegexReader {
         if most >= names.count {
             throw error("invalid backreference; group \(most) does not exist")
         }
-        let out = __RegexProgram(names)
-        out.compile(all)
-        out.emit(0)
-        out.finish()
-        return out
+        return all
     }
     mutating func alternatives() throws -> __RegexNode {
         let before = flags
@@ -894,6 +958,10 @@ struct __RegexReader {
 // 13: forget the ways since slot `a` was set
 // 14: like 13, and back to the place
 // 15: like 13, and it did not match
+// 16: the group from slot `b` is from the place in slot `a` to here
+// 17: like 12, and go on at `b` if what follows does not match
+// 18: ask `checks[a]`              19: what `customs[a]` takes
+// 20: a reference that names no group
 // (Slots 2k and 2k + 1 are the start and the end of the group k.)
 final class __RegexProgram {
     var steps: [Int] = []
@@ -903,9 +971,28 @@ final class __RegexProgram {
     var slots: Int
     // The ASCII character that a match starts with, or -1.
     var start = -1
-    init(_ names: [String]) {
+    // The groups that references name, and where the program says that it
+    // needs one of them.
+    var named: [Int: Int] = [:]
+    var references: [Int] = []
+    var checks: [(__RegexGroups) throws -> Bool] = []
+    var customs: [(__RegexSubject, Int) throws -> Int?] = []
+    // What the numbers of the groups count from.
+    var first = 0
+    init(_ names: [String], _ node: __RegexNode) {
         self.names = names
         slots = names.count * 2
+        compile(node)
+        emit(0)
+        for at in references {
+            // (A part can name what another one captures.)
+            guard let k = named[steps[at + 1]] else {
+                steps[at] = 20
+                continue
+            }
+            steps[at + 1] = k
+        }
+        finish()
     }
     var next: Int { steps.count }
     func emit(_ step: Int, _ a: Int = 0, _ b: Int = 0) {
@@ -972,9 +1059,12 @@ final class __RegexProgram {
             slots += 1
             emit(7, slot)
             compile(node.parts[0])
-            emit(16, slot, 2 * node.a)
+            emit(16, slot, 2 * (first + node.a))
+            if node.name != 0 {
+                named[node.name] = first + node.a
+            }
         case 9: emit(8, node.a)
-        case 10: emit(9, node.a, ignores)
+        case 10: emit(9, first + node.a, ignores)
         case 11: once(node.parts[0], 14)
         case 12:
             let slot = slots
@@ -985,6 +1075,21 @@ final class __RegexProgram {
             emit(15, slot)
             steps[split + 2] = next
         case 13: once(node.parts[0], 13)
+        case 14:
+            let before = first
+            first += node.a
+            compile(node.parts[0])
+            first = before
+        case 15:
+            compile(node.parts[0])
+            emit(18, checks.count, first)
+            checks.append(node.check!)
+        case 16:
+            references.append(next)
+            emit(9, node.a, ignores)
+        case 17:
+            emit(19, customs.count)
+            customs.append(node.custom!)
         default: break
         }
     }
@@ -1080,6 +1185,7 @@ final class __RegexProgram {
         case 5: return isWordBoundary(x, i)
         case 6: return !isWordBoundary(x, i)
         case 7: return i == n || (isNewline(i) && x.after(i) == n)
+        case 9: return true
         default: return i == from
         }
     }
@@ -1129,7 +1235,7 @@ final class __RegexProgram {
     }
     // The slots of the first match from `at` on. (`way`: 1 only at `at`, 2
     // and up to the end.)
-    func find(_ x: __RegexSubject, _ at: Int, _ way: Int) -> [Int]? {
+    func find(_ x: __RegexSubject, _ at: Int, _ way: Int) throws -> [Int]? {
         var i = at
         let n = x.bytes.count
         while true {
@@ -1141,7 +1247,7 @@ final class __RegexProgram {
                     return nil
                 }
             }
-            if let found = run(x, i, way == 2, at) {
+            if let found = try run(x, i, way == 2, at) {
                 return found
             }
             if way != 0 || i >= n {
@@ -1150,7 +1256,7 @@ final class __RegexProgram {
             i = x.after(i)
         }
     }
-    func run(_ x: __RegexSubject, _ from: Int, _ whole: Bool, _ first: Int) -> [Int]? {
+    func run(_ x: __RegexSubject, _ from: Int, _ whole: Bool, _ first: Int) throws -> [Int]? {
         var slot = [Int](repeating: -1, count: slots)
         // The ways left to try, and what to put back, three numbers each: a
         // step, a place and the first of the places before it that will do,
@@ -1268,6 +1374,17 @@ final class __RegexProgram {
                 set(b, slot[a])
                 set(b + 1, i)
                 s += 3
+            case 18:
+                let groups = __RegexGroups(
+                    __subject: x, __slots: slot, __names: names, __named: named, __first: b)
+                failed = try !checks[a](groups)
+                s += 3
+            case 19:
+                i = try customs[a](x, i) ?? -1
+                failed = i < 0
+                s += 3
+            case 20:
+                fatalError("a reference is used that captures nothing")
             default:
                 // 17: go on; and at `b` if that does not match.
                 set(a, ways.count)
@@ -1314,7 +1431,7 @@ extension Substring {
     }
     func matches<Output>(of r: Regex<Output>) -> [Regex<Output>.Match] {
         let subject = __RegexSubject(self)
-        return r.__all(subject).map { r.__made(subject, $0) }
+        return r.__all(subject).compactMap { try? r.__made(subject, $0) }
     }
     func ranges<Output>(of r: Regex<Output>) -> [Range<__StringIndex>] {
         let subject = __RegexSubject(self)
@@ -1362,8 +1479,11 @@ extension Substring {
         var out = ""
         var at = 0
         for m in r.__all(subject, most) {
+            guard let made = try? r.__made(subject, m) else {
+                break
+            }
             out += String(subject.slice(at, m[0]))
-            out += try new(r.__made(subject, m))
+            out += try new(made)
             at = m[1]
         }
         out += String(subject.slice(at, subject.bytes.count))

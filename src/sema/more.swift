@@ -139,6 +139,10 @@ func isKnownUniquelyReferenced<T: AnyObject>(_ object: inout T?) -> Bool {
     return __tsReferences(bits) == 1
 }
 // What has an identity of its own: an object, if it does not say another.
+protocol LosslessStringConvertible: CustomStringConvertible {
+    init?(_ description: String)
+}
+
 protocol Identifiable<ID> {
     associatedtype ID: Hashable
     var id: ID { get }

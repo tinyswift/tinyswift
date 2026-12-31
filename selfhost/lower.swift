@@ -845,6 +845,9 @@ final class Lower {
         if let how = c.pathConversion(v.ty, want) {
             return try lower(.member(held(v), how), want)
         }
+        if c.fittingFunction(v.ty, want) {
+            return try lower(c.fittedFunction(held(v), v.ty), want)
+        }
         if !c.implicitNames.isEmpty, let inner = optionalInner(v.ty), !c.convertible(v.ty, want) {
             // Of something declared `T!`.
             check(isSome(v), "Unexpectedly found nil while unwrapping an Optional value")
@@ -1159,6 +1162,7 @@ final class Lower {
         var finals: [Int] = []
         var this: Val? = nil
         var returnsSelf = false
+        c.staticCtx = c.staticOf(b.owner)
         if let o = b.owner {
             if isStatic {
                 c.staticCtx = o

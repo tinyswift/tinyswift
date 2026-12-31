@@ -4024,7 +4024,10 @@ impl<'a> FnBuilder<'a> {
                 let (exit, ps) = self.join_block(&tys);
                 self.chains.push((exit, tys.clone()));
                 if let Some(bound) = bound_before_arguments(inner) {
+                    // (Its accesses are those of `inner`, which comes again.)
+                    let noted = self.accesses.len();
                     let v = self.expr(bound)?;
+                    self.accesses.truncate(noted);
                     self.release(&v);
                 }
                 let v = self.expr(inner)?;

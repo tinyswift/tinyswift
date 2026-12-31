@@ -19,6 +19,18 @@ pub enum Val {
 #[derive(Debug, PartialEq)]
 pub struct Trap(pub String);
 
+/// Stands before the status in the message of a program that called `exit`.
+const EXIT: &str = "\0exit ";
+
+impl Trap {
+    /// The status of a program that called `exit`, and how many heap blocks
+    /// were still allocated then.
+    pub fn exit_status(&self) -> Option<(i32, u64)> {
+        let (status, live) = self.0.strip_prefix(EXIT)?.split_once(' ')?;
+        Some((status.parse().ok()?, live.parse().ok()?))
+    }
+}
+
 /// Runs the module's `main` (linked with the runtime library), appending
 /// its output to `out`. Returns how many heap blocks are still allocated
 /// at the end.
@@ -94,9 +106,7 @@ pub fn run_with<'a>(m: &'a Module, out: &'a mut String, steps: u64, process: Pro
         it.globals.insert(g.clone(), zero(*t));
     }
     it.call("main", vec![])?;
-    let at = super::rt::LIVE_BLOCKS as usize;
-    let live = &it.memory[at..at + 8];
-    Ok(u64::from_le_bytes(live.try_into().unwrap()))
+    Ok(it.live())
 }
 
 /// Class references are compared as unsigned addresses.
@@ -390,6 +400,12 @@ pub fn format_float(v: f64, is_float: bool) -> String {
 }
 
 impl Interp<'_> {
+    /// How many heap blocks are allocated.
+    fn live(&self) -> u64 {
+        let at = super::rt::LIVE_BLOCKS as usize;
+        u64::from_le_bytes(self.memory[at..at + 8].try_into().unwrap())
+    }
+
     fn value_types(&mut self, f: &Function) -> Vec<Type> {
         if let Some(t) = self.types.get(&f.name) {
             return t.clone();
@@ -417,6 +433,9 @@ impl Interp<'_> {
                 )));
             }
             let c = c.split('#').next().unwrap_or(c);
+            if let ("exit", Some(Val::Int(status))) = (c, args.first()) {
+                return Err(Trap(format!("{EXIT}{status} {}", self.live())));
+            }
             return c_call(c, &args)
                 .map(|v| vec![v])
                 .ok_or_else(|| Trap(format!("Fatal error: the tinyIR interpreter cannot call the C function '{c}'")));

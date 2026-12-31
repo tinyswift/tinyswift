@@ -156,7 +156,7 @@ extension Lower {
         let around = c.enter(e0)
         defer { c.access.place = around }
         var e = try prepared(e0)
-        if let t = withoutOptionals(expected), let chain = c.implicitChain(e, t) {
+        if let t = withoutOptionals(expected), let chain = c.conformingStatic(e, t) ?? c.implicitChain(e, t) {
             e = chain
         }
         switch e.kind {
@@ -682,7 +682,7 @@ extension Lower {
 
     func member(_ base: Expr, _ field: String, _ t: Ty) throws -> Val {
         if case .name(let n) = base.kind {
-            if !c.isVariable(n), let nt = c.numberNamed(n), !c.hasStatic(n, field) {
+            if !c.isVariable(n), let nt = c.numberNamed(n), !c.hasStatic(swiftTypeName(nt), field) {
                 return Val(id: op(irType(t), "const " + numericConstant(nt, field)), ty: t)
             }
             if n == "super" && !c.isVariable(n) {
@@ -1380,7 +1380,7 @@ extension Lower {
     // ---- closures --------------------------------------------------------
 
     func closure(_ x: Closure, _ t: Ty) throws -> Val {
-        var x = x
+        var x = negation(x, t)
         let keeps = !passing
         passing = false
         let task = nextTask

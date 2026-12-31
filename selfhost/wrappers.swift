@@ -6,6 +6,22 @@
 // and a property `$x` for `_x.projectedValue` if there is one. An initializer
 // that gives `x` its first value starts `_x` with it. As src/wrappers.rs.
 
+// The type of a value that is only the token `t`.
+func literalKind(_ t: Token) -> String? {
+    switch t.tok {
+    case .punct("true"), .punct("false"):
+        return "Bool"
+    case .int:
+        return "Int"
+    case .float:
+        return "Double"
+    case .str:
+        return "String"
+    default:
+        return nil
+    }
+}
+
 // `wrappedValue` or `projectedValue` of a wrapper.
 struct WrapperValue {
     var found = false
@@ -545,7 +561,15 @@ func wrapperMembers(_ tokens: [Token], _ open: Int, _ inClass: Bool, _ wrapper: 
                 value.type = Array(tokens[from..<k])
             }
             let given = isPunctIn(tokens, k, "=")
-            value.settable = !isLet
+            // `var projectedValue = false`
+            if given, value.type.isEmpty, k + 2 >= end || tokens[k + 2].newlineBefore || isPunctToken(tokens[k + 2], ";") {
+                if let kind = literalKind(tokens[k + 1]) {
+                    value.type = [renamed(tokens[k + 1], .ident(kind))]
+                }
+            }
+            let ownSetter = i >= 4 && isPunctIn(tokens, i - 1, ")") && wordText(tokens, i - 2) == "set"
+                && (wordText(tokens, i - 4) == "private" || wordText(tokens, i - 4) == "fileprivate")
+            value.settable = !isLet && !ownSetter
             var computed = false
             if isPunctIn(tokens, k, "{") {
                 let last = closingBracket(tokens, k)

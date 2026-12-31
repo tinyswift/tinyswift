@@ -67,4 +67,24 @@ impl Checker {
         strip_checked(whole);
         Ok(())
     }
+    pub(super) fn is_slice(&self, t: Type) -> bool {
+        matches!(t, Type::Struct(id) if self.struct_info(id).name.starts_with("ArraySlice<"))
+    }
+
+    /// `let all: [Int] = xs[1...] + ys`: makes the operands that are slices
+    /// arrays.
+    pub(super) fn slices_as_arrays(&mut self, l: &mut Expr, r: &mut Expr) -> Result<()> {
+        for x in [l, r] {
+            if !self.is_slice(x.ty) {
+                continue;
+            }
+            let (span, ty) = (x.span, x.ty);
+            let value = opening::checked(std::mem::replace(x, Expr::new(ExprKind::Nil, span)), ty);
+            let args = vec![Arg { label: None, value }];
+            *x = Expr::new(library_members::library_call("Array".into(), args, span), span);
+            self.expr(x, None)?;
+            strip_checked(x);
+        }
+        Ok(())
+    }
 }

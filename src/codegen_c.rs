@@ -408,6 +408,8 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         g.out.push_str("}\n\n");
     }
 
+    // The program and the library may declare a C function differently.
+    let mut declared: HashMap<String, Vec<String>> = HashMap::new();
     for f in &funcs {
         let sig = &checked.funcs[&f.symbol];
         if let Some(cname) = &sig.extern_c {
@@ -425,9 +427,16 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
             let args: Vec<String> = f.params.iter().map(|p| var(&p.name)).collect();
             let ret = if sig.ret == Type::Void { "" } else { "return " };
+            let kinds = declared.entry(cname.clone()).or_default();
+            let kind = format!("{}({ps})", c_type(sig.ret));
+            let nth = kinds.iter().position(|k| *k == kind).unwrap_or_else(|| {
+                kinds.push(kind);
+                kinds.len() - 1
+            });
+            let own = if nth == 0 { format!("ts_c_{cname}") } else { format!("ts_c_{cname}__{nth}") };
             writeln!(
                 g.out,
-                "extern {} ts_c_{cname}({ps}) __asm__(TS_SYM(\"{cname}\"));\n{} {{ {ret}ts_c_{cname}({}); }}\n",
+                "extern {} {own}({ps}) __asm__(TS_SYM(\"{cname}\"));\n{} {{ {ret}{own}({}); }}\n",
                 c_type(sig.ret),
                 g.proto(f, sig),
                 args.join(", ")
@@ -1274,6 +1283,7 @@ impl<'a> Gen<'a> {
             self.in_mutating,
             std::mem::take(&mut self.handlers),
             self.throws_ret.take(),
+            std::mem::take(&mut self.accesses),
         );
         (self.indent, self.top_level, self.in_init, self.in_mutating) = (1, false, false, false);
         if c.throws {
@@ -1316,6 +1326,7 @@ impl<'a> Gen<'a> {
             self.in_mutating,
             self.handlers,
             self.throws_ret,
+            self.accesses,
         ) = saved;
 
         // The value: the code pointer plus a new environment.
@@ -2173,7 +2184,10 @@ impl<'a> Gen<'a> {
                 self.indent += 1;
                 self.opt_labels.push(label.clone());
                 if let Some(bound) = bound_before_arguments(inner) {
+                    // (Its accesses are those of `inner`, which comes again.)
+                    let noted = self.accesses.len();
                     self.expr(bound);
+                    self.accesses.truncate(noted);
                 }
                 let v = self.expr(inner);
                 self.opt_labels.pop();

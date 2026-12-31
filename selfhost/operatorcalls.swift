@@ -256,7 +256,12 @@ extension Checker {
         switch e.kind {
         case .unary(let op, let x):
             let name = "prefix " + op
-            if !hasOperator(name) || isLiteral(x) {
+            // (`-(3)` for an `Expr` that literals can be is its operator.)
+            var own = false
+            if case .paren = x.kind, let t = withoutOptionals(expected), !isNumeric(t) {
+                own = true
+            }
+            if !hasOperator(name) || (isLiteral(x) && !own) {
                 return nil
             }
             if try operatorFor(name, [try operand(x)], expected) == nil {
@@ -335,11 +340,27 @@ extension Checker {
         return Expr.call(.name(op), [unlabeled(target), unlabeled(value)]).placed(target.at, target.at, end: value.end)
     }
 
+    // Notes the generic operators of the library's protocols, which its types
+    // get only when they are used.
+    mutating func findLibraryOperators(_ items: [Item]) {
+        for item in items {
+            guard case .extensionDecl(let d) = item else {
+                continue
+            }
+            for m in d.body.methods where m.nameAt == noPlace && !m.generics.isEmpty && isOperator(m.name) {
+                operatorNames[m.name] = true
+            }
+        }
+    }
+
     // The rules for where an operator function may be, and what it takes.
     mutating func operatorDecl(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
         // (The library's generic ones are those of `RangeReplaceableCollection`,
-        // and those that it gives a type of the program are of `Numeric`.)
-        let isGiven = f.nameAt == noPlace && owner.map({ conforms(selfTypeOf($0), "AdditiveArithmetic") }) == true
+        // and those that it gives a type of the program are of `Numeric`.
+        // Times also take seconds and intervals.)
+        let isTime = owner == "DispatchTime" || owner == "DispatchWallTime"
+        let isGiven = f.nameAt == noPlace
+            && (isTime || owner.map({ conforms(selfTypeOf($0), "AdditiveArithmetic") }) == true)
         if !isOperator(f.name) || (f.nameAt == noPlace && f.generics.isEmpty && !isGiven) {
             return
         }

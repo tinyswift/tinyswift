@@ -37,6 +37,13 @@ pub(crate) const COLLECTIONS: [&str; 6] = [
     "StringProtocol",
 ];
 
+/// Whether built-in types conform to `p` where the library declares it.
+fn in_library(p: &str) -> bool {
+    COLLECTIONS.contains(&p)
+        || constraints::NUMBER_PROTOCOLS.contains(&p)
+        || matches!(p, "ExpressibleByIntegerLiteral" | "ExpressibleByFloatLiteral")
+}
+
 /// What enums with raw values conform to.
 const RAW: &str = "RawRepresentable";
 
@@ -467,7 +474,12 @@ impl Checker {
             let mut givers = all.clone();
             let mut own: Vec<String> = Vec::new();
             if self.extended_builtins.contains(name) {
-                own = EXTENDED_PROTOCOLS.iter().chain(&COLLECTIONS).map(|p| p.to_string()).collect();
+                own = EXTENDED_PROTOCOLS
+                    .iter()
+                    .chain(&COLLECTIONS)
+                    .chain(&constraints::NUMBER_PROTOCOLS)
+                    .map(|p| p.to_string())
+                    .collect();
                 own.retain(|p| self.gives_members(p) && builtin_extensions::conforms_already(name, p));
                 givers.extend(own.iter().cloned());
             }
@@ -557,12 +569,12 @@ impl Checker {
 
     /// Whether the built-in type `name` conforms to the library's `p`.
     pub(super) fn conforms_already(&self, name: &str, p: &str) -> bool {
-        builtin_extensions::conforms_already(name, p) && (!COLLECTIONS.contains(&p) || self.is_library_protocol(p))
+        builtin_extensions::conforms_already(name, p) && (!in_library(p) || self.is_library_protocol(p))
     }
 
     /// Whether extensions of `p` give members to built-in types.
     fn gives_members(&self, p: &str) -> bool {
-        EXTENDED_PROTOCOLS.contains(&p) || COLLECTIONS.contains(&p) && self.is_library_protocol(p)
+        EXTENDED_PROTOCOLS.contains(&p) || in_library(p) && self.is_library_protocol(p)
     }
 
     pub(super) fn is_protocol_name(&self, n: &str) -> bool {
@@ -625,7 +637,7 @@ impl Checker {
         let info = self.struct_info(id);
         let builtin = info.builtin.map(|_| info.type_args.as_ref().map_or(&info.name, |(n, _)| n).clone());
         for p in &all {
-            if builtin.as_ref().is_some_and(|n| COLLECTIONS.contains(&p.as_str()) && self.conforms_already(n, p)) {
+            if builtin.as_ref().is_some_and(|n| in_library(p) && self.conforms_already(n, p)) {
                 continue;
             }
             if BUILTIN_PROTOCOLS.contains(&p.as_str()) {
@@ -1087,6 +1099,10 @@ impl Checker {
                         self.is_library_protocol(p)
                             && (t.array_elem().is_some() && p != "StringProtocol"
                                 || t == Type::String && builtin_extensions::conforms_already("String", p))
+                    }
+                    "LosslessStringConvertible" => {
+                        self.is_library_protocol(p)
+                            && (t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Bool))
                     }
                     "Comparable" => t.is_numeric() || matches!(t, Type::String | Type::Character),
                     "CustomStringConvertible" => {

@@ -228,7 +228,7 @@ struct Condition {
                 let small = ["wasm32", "arm", "armv7", "armv7em", "riscv32"].contains(conditions.arch)
                 v = arg == (small ? "_32" : "_64")
             case "canImport":
-                v = arg == "Foundation" || arg == "_Volatile" || arg == "Synchronization"
+                v = arg == "Foundation" || arg == "_Volatile" || arg == "Synchronization" || arg == "Dispatch" || arg == "RegexBuilder"
                     || conditions.modules.contains(arg)
             default:
                 break

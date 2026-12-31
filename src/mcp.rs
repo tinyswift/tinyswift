@@ -264,6 +264,9 @@ fn run(file: &SourceFile, checked: &crate::sema::Checked, module: &str, steps: u
     let sep = if out.is_empty() || out.ends_with('\n') { "" } else { "\n" };
     match result {
         Ok(_) => (format!("{out}{sep}[exit status 0]"), false),
+        Err(trap) if let Some((status, _)) = trap.exit_status() => {
+            (format!("{out}{sep}[exit status {}]", status as u8), status != 0)
+        }
         Err(ir::interp::Trap(msg)) => (format!("{out}{sep}{msg}\n[exit status 134]"), true),
     }
 }

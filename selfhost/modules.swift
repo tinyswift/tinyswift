@@ -213,7 +213,8 @@ func libraryNames(_ library: Library) -> [String: Bool] {
     for (part, items) in library.parts where part != "lowering" {
         for item in items {
             let name = declaredName(item)
-            if !name.isEmpty {
+            // (A program has its own `globalsEnum`, for its global variables.)
+            if !name.isEmpty && name != globalsEnum {
                 if case .function = item {
                     out[name] = true
                 } else {

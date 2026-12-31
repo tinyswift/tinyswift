@@ -1,0 +1,6 @@
+1 + 2 * 3 = 7.00
+2 ^ 3 ^ 2 = 512.00
+sqrt(16) * (x - 1) = 12.00
+1 + -> unexpected end
+foo(2) -> no function foo
+2 2 -> unexpected num(2.0)

@@ -1,0 +1,19 @@
+my.name@example.com|my.name|example.com
+credit 5 2025 -
+debit 13 2024 rent
+no match
+x1 Optional("1") nil
+y nil Optional("y")
+z nil nil
+tea 43 tea:42;tea
+12abef
+12abEF
+["str", "ngth ", "n ", "r"]
+a-b_c
+2
+Ab Bcd Ab Bcd B cd
+["b", "d"]
+ababab true true
+swift 6 2
+12
+failed

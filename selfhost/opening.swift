@@ -560,7 +560,7 @@ extension Checker {
             }
             at = k
         }
-        if at < 0 || g.params.contains(where: { $0.variadic || $0.autoclosure }) || (g.kind != "normal" && g.kind != "static") {
+        if at < 0 || g.params.contains(where: { $0.variadic || $0.autoclosure }) || (g.kind != "normal" && g.kind != "static" && !(g.kind == "init" && opensInit)) {
             return nil
         }
         let saved = (typeParams, genericsOK, resolveSelf)
@@ -571,7 +571,9 @@ extension Checker {
         var ret = Ty.void
         // (`[S.Element]` of an `any Collection<Int>` is an `[Int]`.)
         let known = writtenBounds(any).map { (open + "." + $0.0, $0.1) }
-        if let r = g.ret.map({ replacedNames($0, known) }) {
+        if g.kind == "init" {
+            ret = selfTypeOf(owner!)
+        } else if let r = g.ret.map({ replacedNames($0, known) }) {
             var found = false
             switch r.kind {
             case .name(let n):
@@ -631,9 +633,9 @@ extension Checker {
             let label = p.label.map { $0.isEmpty ? "" : $0 + ": " } ?? ""
             args.append("\(label)\(p.isInout ? "&" : "")\(k == at ? "__c" : "__a\(first + k)")")
         }
-        let on = owner == nil ? "" : doing.isMethod ? "__a0." : "__S."
+        let on = g.kind == "init" ? "__S" : owner == nil ? "__callee" : doing.isMethod ? "__a0.__callee" : "__S.__callee"
         doing.callee = g.name
-        doing.body = "\(on)__callee(\(args.joined(separator: ", ")))"
+        doing.body = "\(on)(\(args.joined(separator: ", ")))"
         var types: [String] = []
         for (k, t) in bound {
             types.append("\(k): \(display(t))")
@@ -728,6 +730,9 @@ extension Checker {
                 return try replaced(other, some)
             }
         }
+        if let all = castElements(value, t, any) {
+            return try replaced(Expr(kind: .cast(all, "as", .name("__R"))), some)
+        }
         if (isCollection(t) && isCollection(any) && isArray(t) == isArray(any)) || sameShape(t, any) {
             throw CheckError(
                 message:
@@ -735,6 +740,35 @@ extension Checker {
                 at: erased.opened[n].at, end: erased.opened[n].end)
         }
         return try replaced(Expr(kind: .cast(Expr(kind: .null), "as", .name("__R"))), some)
+    }
+
+    // The elements of the array or dictionary `value`, a `t`, as those of a
+    // `want`; `nil` if one of them isn't.
+    func castElements(_ value: Expr, _ t: Ty, _ want: Ty) -> Expr? {
+        var name = "__tsCastAll"
+        var parts: [(Ty, Ty)] = []
+        switch (t, want) {
+        case (.array(let x), .array(let y)):
+            parts = [(x, y)]
+        case (.dict(let k, let v), .dict(let l, let w)):
+            name = "__tsCastEntries"
+            parts = [(k, l), (v, w)]
+        default:
+            return nil
+        }
+        var args = [unlabeled(value)]
+        for (x, y) in parts {
+            let one = Expr.name("$0").placed(like: value)
+            var cast = Expr(kind: .cast(one, "as", written(y))).placed(like: value)
+            if !same(x, y) && !upcastable(x, y) && !erasable(x, y) {
+                let any = Expr(kind: .cast(one, "as", written(.existential([])))).placed(like: value)
+                cast = Expr(kind: .cast(.paren(any), "as?", written(y))).placed(like: value)
+            }
+            var c = Closure(params: [], implicitParams: true, ret: nil, body: [Stmt(kind: .expr(cast), at: value.at, end: value.end)])
+            c.usedParams = 1
+            args.append(unlabeled(Expr.closure(c).placed(like: value)))
+        }
+        return Expr.call(.name(name), args).placed(like: value)
     }
 }
 

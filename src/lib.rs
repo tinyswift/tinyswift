@@ -14,6 +14,7 @@ pub mod ir;
 pub mod json;
 pub mod lexer;
 pub mod library;
+pub mod library_aliases;
 pub mod llvm;
 pub mod local_types;
 pub mod lsp;

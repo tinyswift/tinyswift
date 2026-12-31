@@ -378,7 +378,16 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   one (`firstMatch(of:)`, `matches(of:)`, `replacing`, `split`, ...). The
   literals become plain code before parsing (`src/regex.rs`), and what
   matches them is Swift for both compilers (`src/sema/regex.swift`).
-  Not yet: `RegexBuilder`, looking behind.
+  Not yet: looking behind.
+* ✅ Static members of protocols where `Self` is known (`show(.warning)` for a
+  generic parameter, `any P` or `some P`), also generic ones.
+* ✅ `RegexBuilder`: `Regex { ... }` with `Capture`, `TryCapture`, `OneOrMore`,
+  `ChoiceOf`, `Reference`, `CharacterClass`, `Anchor` and the rest
+  (`src/sema/regex_builder.swift`). Not yet: `CustomConsumingRegexComponent`.
+* ✅ `DispatchQueue`, `DispatchGroup`, `DispatchSemaphore`, `Thread` and the
+  locks. Jobs are tasks that take turns on one thread: they never run at the
+  same moment, and one that waits in a loop for another
+  (`while !done {}`) waits forever.
 * ✅ `Mirror` and `dump`: the parts of any value, `CustomReflectable`,
   `descendant`, superclasses. The compiler writes them for the types that a
   program shows, so nothing is paid by others.

@@ -531,7 +531,7 @@ struct Stmt {
 // `case pattern = value`; for `case let s as any P = value`, the condition
 // `let s = value as? any P`.
 func asked(_ pattern: Pattern, _ value: Expr) -> Cond {
-    if case .cast(let inner, let type) = pattern.kind, case .existential(let all) = type.kind, !all.isEmpty {
+    if case .cast(let inner, let type) = pattern.kind, isAskedFor(type) {
         switch inner.kind {
         case .wildcard:
             return .expr(Expr.cast(value, "is", type).placed(value.at, end: value.end))
@@ -544,9 +544,22 @@ func asked(_ pattern: Pattern, _ value: Expr) -> Cond {
     return .match(pattern, value)
 }
 
+// Whether `asked` changes a pattern for the type `t`.
+func isAskedFor(_ t: TypeRef) -> Bool {
+    switch t.kind {
+    case .existential(let all):
+        return !all.isEmpty
+    // (An `Any` that holds a `[Int]` matches `[Any]`, too.)
+    case .array, .dict:
+        return true
+    default:
+        return false
+    }
+}
+
 // Types that only the programs that name one get (see more.swift).
 let moreNames = [
-    "AnyHashable", "TextOutputStream", "MemoryLayout", "Identifiable", "ObjectIdentifier", "isKnownUniquelyReferenced", "AnyIterator", "AnySequence", "IteratorSequence",
+    "AnyHashable", "TextOutputStream", "MemoryLayout", "Identifiable", "LosslessStringConvertible", "ObjectIdentifier", "isKnownUniquelyReferenced", "AnyIterator", "AnySequence", "IteratorSequence",
     "UnfoldSequence", "UnfoldFirstSequence", "sequence", "numericCast", "withExtendedLifetime",
     "StringInterpolation", "DefaultStringInterpolation", "StringInterpolationProtocol",
     "RandomNumberGenerator", "SystemRandomNumberGenerator", "unsafeBitCast", "withoutActuallyEscaping",
@@ -592,6 +605,17 @@ let asyncSequenceNames = [
 ]
 // Foundation's URLs (src/sema/urls.swift).
 let urlNames = ["URL", "URLComponents", "URLQueryItem"]
+// Queues of jobs (src/sema/dispatch.swift).
+let dispatchNames = [
+    "DispatchQueue", "DispatchGroup", "DispatchSemaphore", "DispatchWorkItem", "DispatchWorkItemFlags",
+    "DispatchTime", "DispatchWallTime", "DispatchTimeInterval", "DispatchTimeoutResult", "DispatchQoS",
+    "DispatchPredicate", "dispatchMain", "dispatchPrecondition",
+]
+// Foundation's threads and locks (src/sema/threads.swift).
+let threadNames = [
+    "Thread", "QualityOfService", "NSLocking", "NSRecursiveLock", "NSCondition", "RunLoop", "Operation",
+    "BlockOperation", "OperationQueue", "detachNewThread", "sleep", "usleep",
+]
 // What gives or names a buffer pointer (src/sema/buffers.swift).
 let bufferNames = [
     "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "UnsafeRawBufferPointer", "UnsafeMutableRawBufferPointer",
@@ -903,6 +927,10 @@ struct File {
     var regex = false
     // Whether it needs `mirror.swift`.
     var mirrors = false
+    // Whether it names something of Dispatch, or a thread or lock of
+    // Foundation.
+    var dispatch = false
+    var threads = false
     // Whether it needs `async_sequences.swift` and `task_locals.swift`.
     var asyncSequences = false
     var taskLocals = false
@@ -1407,6 +1435,11 @@ func parseTokens(
                 file.more = true
                 file.moreCollections = true
             }
+            // (`Task.sleep` is something else.)
+            if i == 0 || !isPunctToken(tokens[i - 1], ".") {
+                file.dispatch = file.dispatch || dispatchNames.contains(word)
+                file.threads = file.threads || threadNames.contains(word)
+            }
             if bufferNames.contains(word) {
                 file.buffers = true
             }
@@ -1415,7 +1448,7 @@ func parseTokens(
             }
         }
         file.taskLocals = usesTaskLocals(tokens)
-        file.regex = usesRegex(tokens)
+        file.regex = usesRegex(tokens) || importsRegexBuilder(tokens)
         file.collections = file.collections || file.regex || file.moreCollections || file.buffers || (importsFoundation && namesData)
         return file
     } catch let e as ParseError {
@@ -2905,7 +2938,13 @@ struct Parser {
                 body = operatorCall(fix.function(op), body, nil)
                 usedParams = 1
             }
+        } else if isPunct("!") || isPunct("~") {
+            let op = isPunct("!") ? "!" : "~"
+            _ = bump()
+            body = .unary(op, body)
+            usedParams = 1
         } else if let op = binaryOperator() {
+            // (`-` can be of one value, too: see `negation` in checker.swift.)
             _ = bump()
             body = .binary(op, body, .name("$1"))
         } else {
@@ -3658,7 +3697,7 @@ struct Parser {
         if n.isEmpty || isAttribute() {
             throw ParseError(message: "expected \(what), found \(found())")
         }
-        if n == "try" {
+        if n == "try" && token().end - token().at == 3 {
             throw ParseError(message: "keyword 'try' cannot be used as an identifier here")
         }
         nameAt = here()
@@ -4670,7 +4709,9 @@ struct Parser {
         }
         _ = bump()
         let name = try identName("module name")
-        if name == "Foundation" || name == "_Volatile" || name == "Synchronization" {
+        if name == "Foundation" || name == "_Volatile" || name == "Synchronization" || name == "Dispatch"
+            || name == "RegexBuilder"
+        {
             imports.append(name)
         } else if modules.contains(name) {
             moduleImports.append(name)
@@ -7622,10 +7663,12 @@ struct Parser {
         jumps.inSwitch = true
         defer { jumps = saved }
         var cases: [SwitchCase] = []
+        var allTests: [[(Int, Expr)]] = []
         while !isPunct("}") {
             let place = here()
             var patterns: [Pattern] = []
             var guardExpr: Expr? = nil
+            var tests: [(Int, Expr)] = []
             // `@unknown default`: there are no cases to come that it could
             // warn about.
             let unknown = atUnknownCase()
@@ -7649,12 +7692,19 @@ struct Parser {
                                 message: "'@unknown' is only supported for catch-all cases (\"case _\")", at: start, end: first)
                         }
                     }
+                    // `where` is about the pattern before it.
+                    if eat("where") {
+                        let test = try expr()
+                        if eat(",") {
+                            tests.append((patterns.count, test))
+                            continue
+                        }
+                        guardExpr = test
+                        break
+                    }
                     if !eat(",") {
                         break
                     }
-                }
-                if eat("where") {
-                    guardExpr = try expr()
                 }
             } else {
                 if atEnd() {
@@ -7685,6 +7735,7 @@ struct Parser {
                     message: "'@unknown' can only be applied to the last case in a switch", at: place, end: mark)
             }
             cases.append(SwitchCase(patterns: patterns, guardExpr: guardExpr, body: stmts, at: place, end: end))
+            allTests.append(tests)
         }
         _ = bump()
         if cases.isEmpty {
@@ -7692,7 +7743,34 @@ struct Parser {
                 message: "'switch' statement body must have at least one 'case' or 'default' block", at: start)
         }
         var rest = Fallthrough(tokens: toks, end: pos)
-        return .switchStmt(subject, try rest.cases(cases))
+        cases = try rest.cases(cases)
+        for c in cases where c.patterns.count > 1 {
+            let before = boundKinds(c.patterns[0])
+            for p in c.patterns[1...] {
+                for (n, mutable) in boundKinds(p) where before.contains(where: { $0.0 == n && $0.1 != mutable }) {
+                    let (this, that) = mutable ? ("var", "let") : ("let", "var")
+                    throw ParseError(
+                        message: "'\(this)' pattern binding must match previous '\(that)' pattern binding", at: p.at, end: p.end)
+                }
+            }
+        }
+        // `case .a(let x) where x > 1, .b(let x) where x > 5:` is two cases.
+        if allTests.contains(where: { !$0.isEmpty }) {
+            let whole = cases
+            cases = []
+            for (c, tests) in zip(whole, allTests) {
+                var from = 0
+                for (to, test) in tests {
+                    cases.append(
+                        SwitchCase(patterns: Array(c.patterns[from..<to]), guardExpr: test, body: c.body, at: c.at, end: c.end))
+                    from = to
+                }
+                cases.append(
+                    SwitchCase(
+                        patterns: Array(c.patterns[from...]), guardExpr: c.guardExpr, body: c.body, at: c.at, end: c.end))
+            }
+        }
+        return .switchStmt(subject, cases)
     }
 
     // A pattern; `bind` is "let" or "var" inside one, where bare names
@@ -8419,4 +8497,22 @@ func unsafeFunctions(_ tokens: [Token]) -> [Int] {
         }
     }
     return out
+}
+
+// The names a pattern binds, and whether with `var`.
+func boundKinds(_ p: Pattern) -> [(String, Bool)] {
+    switch p.kind {
+    case .bind(let mutable, let n):
+        return [(n, mutable)]
+    case .enumCase(_, _, _, let subs), .tuple(let subs):
+        var out: [(String, Bool)] = []
+        for s in subs {
+            out += boundKinds(s)
+        }
+        return out
+    case .optionalSome(let sub), .cast(let sub, _):
+        return boundKinds(sub)
+    default:
+        return []
+    }
 }

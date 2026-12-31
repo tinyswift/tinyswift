@@ -353,6 +353,121 @@ func regexExpression(_ t: Token, _ pattern: String, _ lines: Bool) throws -> [To
     return out
 }
 
+// The builders of the RegexBuilder library and what takes them, for
+// builders.swift. (The functions are in src/sema/regex_builder.swift.)
+let regexBuilders = """
+    @resultBuilder enum RegexComponentBuilder {
+        static func buildBlock() {}
+        static func buildPartialBlock(first: R) {}
+        static func buildPartialBlock(accumulated: R, next: S) {}
+    }
+    @resultBuilder enum AlternationBuilder {
+        static func buildPartialBlock(first: R) {}
+        static func buildPartialBlock(accumulated: R, next: S) {}
+    }
+    protocol RegexComponent {
+        @RegexComponentBuilder var regex: R { get }
+    }
+    func __RegexOf(@RegexComponentBuilder _ content: () -> R) {}
+    func OneOrMore(_ behavior: B, @RegexComponentBuilder _ content: () -> R) {}
+    func OneOrMore(@RegexComponentBuilder _ content: () -> R) {}
+    func ZeroOrMore(_ behavior: B, @RegexComponentBuilder _ content: () -> R) {}
+    func ZeroOrMore(@RegexComponentBuilder _ content: () -> R) {}
+    func Optionally(_ behavior: B, @RegexComponentBuilder _ content: () -> R) {}
+    func Optionally(@RegexComponentBuilder _ content: () -> R) {}
+    func Repeat(count: Int, @RegexComponentBuilder _ content: () -> R) {}
+    func Repeat(_ counts: C, @RegexComponentBuilder _ content: () -> R) {}
+    func Repeat(_ counts: C, _ behavior: B, @RegexComponentBuilder _ content: () -> R) {}
+    func ChoiceOf(@AlternationBuilder _ content: () -> R) {}
+    func Local(@RegexComponentBuilder _ content: () -> R) {}
+    func Lookahead(@RegexComponentBuilder _ content: () -> R) {}
+    func NegativeLookahead(@RegexComponentBuilder _ content: () -> R) {}
+    func Capture(@RegexComponentBuilder _ content: () -> R) {}
+    func Capture(as reference: F, @RegexComponentBuilder _ content: () -> R) {}
+    func Capture(@RegexComponentBuilder _ content: () -> R, transform: (W) -> V) {}
+    func Capture(as reference: F, @RegexComponentBuilder _ content: () -> R, transform: (W) -> V) {}
+    func TryCapture(@RegexComponentBuilder _ content: () -> R, transform: (W) -> V) {}
+    func TryCapture(as reference: F, @RegexComponentBuilder _ content: () -> R, transform: (W) -> V) {}
+    """
+
+// What takes characters, where `"a"..."z"` stands for those.
+let classTakers = [
+    "CharacterClass", "One", "OneOrMore", "ZeroOrMore", "Optionally", "Repeat", "Capture", "union", "intersection",
+    "subtracting", "symmetricDifference",
+]
+
+// What takes a closure that gives its parts.
+let contentTakers = [
+    "__RegexOf", "OneOrMore", "ZeroOrMore", "Optionally", "Repeat", "ChoiceOf", "Local", "Lookahead",
+    "NegativeLookahead", "Capture", "TryCapture", "One",
+]
+
+// Whether a file imports RegexBuilder.
+func importsRegexBuilder(_ tokens: [Token]) -> Bool {
+    for i in tokens.indices.dropFirst() where identText(tokens[i]) == "RegexBuilder" {
+        if identText(tokens[i - 1]) == "import" {
+            return true
+        }
+    }
+    return false
+}
+
+func isText(_ t: Token) -> Bool {
+    if case .str = t.tok {
+        return true
+    }
+    return false
+}
+
+// Makes `CharacterClass.__range("a", "z")` of `"a"..."z"` where one is
+// wanted, and `__RegexOf { ... }` of `Regex { ... }`.
+func builderCalls(_ tokens: [Token]) -> [Token] {
+    var out: [Token] = []
+    // Whether the parentheses around are those of one of `classTakers`.
+    var around: [Bool] = []
+    var i = 0
+    while i < tokens.count {
+        let t = tokens[i]
+        if isPunctToken(t, "(") || isPunctToken(t, "{") || isPunctToken(t, "[") {
+            around.append(i > 0 && classTakers.contains(identText(tokens[i - 1])))
+        } else if isPunctToken(t, ")") || isPunctToken(t, "}") || isPunctToken(t, "]") {
+            _ = around.popLast()
+        } else if isText(t), around.last == true, isPunctToken(tokens[i - 1], "(") || isPunctToken(tokens[i - 1], ","),
+            isPunctIn(tokens, i + 1, "..."), i + 3 < tokens.count, isText(tokens[i + 2]),
+            isPunctToken(tokens[i + 3], ")") || isPunctToken(tokens[i + 3], ",")
+        {
+            var call = quotedTokens("CharacterClass.__range(,)", t.at, tokens[i + 2].end)
+            call.insert(tokens[i + 2], at: 5)
+            call.insert(t, at: 4)
+            call[0] = Token(
+                tok: call[0].tok, newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: t.at, end: call[0].end)
+            out += call
+            i += 3
+            continue
+        } else if i > 0 && identText(t) == "Regex" {
+            var end = i
+            if isPunctIn(tokens, i + 1, "<") && !tokens[i + 1].spaceBefore {
+                end = closingAngle(tokens, i + 1)
+            }
+            let before = tokens[i - 1]
+            // (Not `var regex: Regex<Substring> { ... }` or `-> Regex<...> {`.)
+            if isPunctIn(tokens, end + 1, "{") && !tokens[end + 1].newlineBefore
+                && !isPunctToken(before, ":") && !isPunctToken(before, "->") && !isPunctToken(before, ".")
+            {
+                out.append(
+                    Token(
+                        tok: .ident("__RegexOf"), newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: t.at,
+                        end: t.end))
+                i = end + 1
+                continue
+            }
+        }
+        out.append(t)
+        i += 1
+    }
+    return out
+}
+
 // `tokens` with expressions for the literals.
 func expandRegexes(_ tokens: [Token]) throws -> [Token] {
     if !hasRegex(tokens) {

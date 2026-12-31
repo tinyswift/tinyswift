@@ -24,6 +24,17 @@ impl Checker {
         self.operator_names.contains(name) && !stdlib::is_library(span)
     }
 
+    /// Notes the generic operators of the library's protocols, which its types
+    /// get only when they are used.
+    pub(super) fn find_library_operators(&mut self, program: &Program) {
+        for item in &program.items {
+            let Item::Extension(x) = item else { continue };
+            let library = x.methods.iter().filter(|m| stdlib::is_library(m.name_span) && !m.generics.is_empty());
+            let names = library.filter(|m| operators::is_operator(&m.name)).map(|m| m.name.clone());
+            self.operator_names.extend(names);
+        }
+    }
+
     /// Checks an operand that doesn't depend on the operator, so that trying
     /// several functions checks it once.
     fn operand(&mut self, e: &Expr) -> Result<Operand> {
@@ -295,7 +306,10 @@ impl Checker {
     pub(super) fn own_unary(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Option<Type>> {
         let ExprKind::Unary(op, inner) = &e.kind else { return Ok(None) };
         let name = unary_name(*op);
-        if is_literal_expr(inner) {
+        // (`-(3)` for an `Expr` that literals can be is its operator.)
+        let own =
+            matches!(inner.kind, ExprKind::Paren(_)) && expected.is_some_and(|t| !t.without_optionals().is_numeric());
+        if is_literal_expr(inner) && !own {
             return Ok(None);
         }
         let t = self.operand(inner)?;
@@ -337,9 +351,14 @@ impl Checker {
     /// The rules for where an operator function may be, and what it takes.
     pub(super) fn operator_decl(&mut self, f: &FuncDecl, sig: &FuncSig, owner: Option<StructId>) -> Result<()> {
         // (The library's generic ones are those of `RangeReplaceableCollection`,
-        // and those that it gives a type of the program are of `Numeric`.)
+        // and those that it gives a type of the program are of `Numeric`.
+        // Times also take seconds and intervals.)
         let library = stdlib::is_library(f.name_span);
-        let given = library && owner.is_some_and(|id| self.conforms_to(self.nominal_type(id), "AdditiveArithmetic"));
+        let given = library
+            && owner.is_some_and(|id| {
+                matches!(self.struct_info(id).name.as_str(), "DispatchTime" | "DispatchWallTime")
+                    || self.conforms_to(self.nominal_type(id), "AdditiveArithmetic")
+            });
         if !operators::is_operator(&f.name) || library && f.generics.is_empty() && !given {
             return Ok(());
         }
