@@ -582,6 +582,8 @@ func interpolatesMore(_ t: Token) -> Bool {
 let moreCollectionNames = ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement", "difference", "CollectionDifference"]
 // Foundation's types for dates and for decimal numbers (src/sema/dates.swift,
 // decimals.swift).
+// What shows the parts of values (`mirror.swift`).
+let mirrorNames = ["Mirror", "dump", "CustomReflectable"]
 let dateNames = ["TimeZone", "Calendar", "DateComponents", "DateFormatter", "Locale"]
 let decimalNames = ["Decimal", "NSNumber", "NSDecimalNumber", "NumberFormatter", "NSDecimalRound"]
 // The names that give or make asynchronous sequences.
@@ -897,6 +899,10 @@ struct File {
     var decimals = false
     // And `urls.swift`.
     var urls = false
+    // Whether it needs `regex.swift`.
+    var regex = false
+    // Whether it needs `mirror.swift`.
+    var mirrors = false
     // Whether it needs `async_sequences.swift` and `task_locals.swift`.
     var asyncSequences = false
     var taskLocals = false
@@ -1364,6 +1370,10 @@ func parseTokens(
         file.codable = tokens.contains { codableNames.contains(identText($0)) }
         var importsFoundation = false
         var namesData = false
+        var ownDump = false
+        for (i, t) in tokens.enumerated() where i > 0 && isPunctToken(tokens[i - 1], "func") && identText(t) == "dump" {
+            ownDump = true
+        }
         for (i, t) in tokens.enumerated() {
             let word = identText(t)
             if word == "Foundation" && i > 0 && identText(tokens[i - 1]) == "import" {
@@ -1392,6 +1402,11 @@ func parseTokens(
             if urlNames.contains(word) {
                 file.urls = true
             }
+            if mirrorNames.contains(word) && !(ownDump && word == "dump") {
+                file.mirrors = true
+                file.more = true
+                file.moreCollections = true
+            }
             if bufferNames.contains(word) {
                 file.buffers = true
             }
@@ -1400,7 +1415,8 @@ func parseTokens(
             }
         }
         file.taskLocals = usesTaskLocals(tokens)
-        file.collections = file.collections || file.moreCollections || file.buffers || (importsFoundation && namesData)
+        file.regex = usesRegex(tokens)
+        file.collections = file.collections || file.regex || file.moreCollections || file.buffers || (importsFoundation && namesData)
         return file
     } catch let e as ParseError {
         throw e.placed(parser.token())
@@ -1779,13 +1795,13 @@ struct Effects {
     }
 
     // Reports a setter, at `at`, that a getter with these effects cannot
-    // have beside it in what is named `name`.
-    func besideSetter(_ at: Int, _ name: String) throws {
+    // have beside it in `what`.
+    func besideSetter(_ at: Int, _ what: String) throws {
         if throwing || isAsync {
             throw ParseError(
                 message: "'set' accessor is not allowed on property with 'get' accessor that is 'async' or 'throws'", at: at)
         }
-        if isMutating && name != "subscript" {
+        if isMutating && what == "property" {
             throw ParseError(message: "a setter beside a 'mutating get' is not supported yet", at: at)
         }
     }
@@ -1806,6 +1822,8 @@ struct Effects {
         }
     }
 }
+// Starts the name of what stores a `lazy` property, as in Swift.
+let lazyPrefix = "$__lazy_storage_$_"
 // The function that sets a subscript which is not just a computed property
 // (see subscripts.swift).
 let subscriptSetter = "$set_subscript"
@@ -2623,7 +2641,7 @@ struct Parser {
             return "integer literal '\(integerLiteral(v) ?? 0)'"
         case .float(let v):
             return "floating-point literal '\(plainDecimal(v))'"
-        case .str:
+        case .str, .regex:
             return "string literal"
         case .punct(let p):
             return "'\(p)'"
@@ -2828,6 +2846,11 @@ struct Parser {
                 break
             }
             let opAt = here()
+            // `a/ b` and `a/` at the end of a line.
+            let next = toks[min(pos + 1, toks.count - 1)]
+            if !token().spaceBefore && !token().newlineBefore && (next.spaceBefore || endsRange()) {
+                throw ParseError(message: "'\(op)' is not a postfix unary operator", at: opAt)
+            }
             _ = bump()
             leftGroup = group
             let rhs = try binary(prec + 1)
@@ -3479,6 +3502,8 @@ struct Parser {
             return .name(name)
         case .punct(let p):
             return try primaryPunct(p)
+        case .regex:
+            throw ParseError(message: "expected expression, found regular expression", at: lastPlace(), end: lastEnd())
         case .custom(_, let op):
             throw ParseError(message: "expected expression, found '\(op)'", at: lastPlace(), end: lastEnd())
         case .eof:
@@ -5347,6 +5372,19 @@ struct Parser {
         f.generics = generics
     }
 
+    // Makes the accessor `f` of the property `x`, whose getter changes the
+    // value, that of the subscript `[$get_x: 0]`, for which all of this works.
+    // (`placedGetter` in effects.swift makes `v.x` that.)
+    func placeAccessor(_ f: inout FuncDecl) {
+        let int = TypeRef.name("Int").placed(f.nameAt, end: f.nameAt)
+        let index = FuncParam(
+            label: getterPrefix + f.name, name: "_", type: int, defaultValue: nil, isInout: false, convention: "",
+            at: f.nameAt)
+        f.params.insert(index, at: 0)
+        f.name = "subscript"
+        subscriptFunction(&f, false, false, [])
+    }
+
     // `lazy var name: T = value` in a function, as a hidden variable and one
     // with accessors: puts their tokens in its place.
     mutating func lazyVariable() throws {
@@ -5395,9 +5433,6 @@ struct Parser {
         _ = bump()
         let name = try identName("property name")
         let place = nameAt
-        if !inClass {
-            throw ParseError(message: "'lazy' properties are only supported in classes for now", at: start)
-        }
         let (at, atEnd) = (here(), token().end)
         let given = eat(":") ? try typeRef() : nil
         try expect("=", "to give the 'lazy' property its value")
@@ -5406,10 +5441,10 @@ struct Parser {
             throw ParseError(message: "a 'lazy' property needs a type annotation here", at: at, end: atEnd)
         }
         let end = lastEnd()
-        let slot = Expr.member(.selfRef, "$lazy_" + name).placed(start, end: end)
+        let slot = Expr.member(.selfRef, lazyPrefix + name).placed(start, end: end)
         let made = Expr.name("$lazyValue").placed(start, end: end)
         body.fields.append(
-            Field(mutable: true, ownership: "", name: "$lazy_" + name, type: TypeRef.optional(ty).placed(ty.at, end: ty.end),
+            Field(mutable: true, ownership: "", name: lazyPrefix + name, type: TypeRef.optional(ty).placed(ty.at, end: ty.end),
                 defaultValue: .null, at: start, end: end))
         let getter: [Stmt] = [
                 .ifStmt([.bind(false, "$lazyValue", slot, noPlace)], [.returnStmt(made)], nil),
@@ -5424,6 +5459,13 @@ struct Parser {
         var setter = accessorDecl(name, nil, [param], [store], "setter", start, place)
         setter.isMutating = true
         body.methods.append(setter)
+        if !inClass {
+            // Reading it changes the value.
+            let n = body.methods.count - 2
+            body.methods[n].isMutating = true
+            placeAccessor(&body.methods[n])
+            placeAccessor(&body.methods[n + 1])
+        }
     }
 
     // The `{ members }` of a struct, class, enum or extension.
@@ -5977,7 +6019,14 @@ struct Parser {
             }
             body.methods.append(accessorDecl(name, ty, index, g, isStatic ? "staticGetter" : "getter", start, place))
             body.methods[body.methods.count - 1].endAt = getterEnd
-            effects.put(&body.methods[body.methods.count - 1])
+            // (One that a setter can follow stays a getter.)
+            let inPlace = effects.isMutating && setter != nil && !isStatic && name != "subscript"
+            if inPlace {
+                body.methods[body.methods.count - 1].isMutating = true
+                placeAccessor(&body.methods[body.methods.count - 1])
+            } else {
+                effects.put(&body.methods[body.methods.count - 1])
+            }
             if let s = setter {
                 let param = FuncParam(
                     label: nil, name: setterName, type: ty, defaultValue: nil, isInout: false, convention: "",
@@ -5986,6 +6035,9 @@ struct Parser {
                     isStatic ? staticSetter + name : name, nil, index + [param], s, isStatic ? "static" : "setter", start, place)
                 f.endAt = setterEnd
                 f.isMutating = !isStatic && !nonmutating
+                if inPlace {
+                    placeAccessor(&f)
+                }
                 body.methods.append(f)
             }
         } else {
@@ -7325,7 +7377,12 @@ struct Parser {
             if eatUnit() {
                 s = .block([])
             } else {
-                let e = Stmt.expr(try expr()).placed(start, end: lastEnd())
+                var value = try expr()
+                // (`{ ... }` alone is no statement.)
+                if case .closure = value.kind {
+                    value = Expr.paren(value).placed(start, end: lastEnd())
+                }
+                let e = Stmt.expr(value).placed(start, end: lastEnd())
                 // In a block: it is no value of the body it is alone in.
                 s = .block([e])
             }
@@ -7771,7 +7828,7 @@ struct Parser {
                 }
             } else if depth == 1 && (p == "," || p == "_" || p == "let" || p == "var") {
                 return true
-            } else if p == ":" {
+            } else if depth <= 1 && p == ":" {
                 return false
             }
             k += 1

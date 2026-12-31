@@ -768,10 +768,10 @@ impl Checker {
             self.access.init_level(sig.decl, &sig.labels, self.struct_spans[id.0 as usize])
         } else {
             let mark = self.access.mark(sig.decl.start);
-            if sig.kind == FuncKind::Setter { mark.set } else { mark.level }
+            if sets(sig) { mark.set } else { mark.level }
         };
         let level = self.access.hidden(sig.decl.start, level, at)?;
-        let ok = sig.kind != FuncKind::Setter && self.required(id, sig.kind, &sig.name, &sig.labels, at);
+        let ok = !sets(sig) && self.required(id, sig.kind, &sig.name, &sig.labels, at);
         (!ok).then_some(level)
     }
 
@@ -819,12 +819,28 @@ impl Checker {
     }
 }
 
+/// Whether `sig` is a setter.
+fn sets(sig: &FuncSig) -> bool {
+    sig.kind == FuncKind::Setter || plain(&sig.name) == crate::parser::SUBSCRIPT_SETTER
+}
+
+/// The name of the member that `sig` is of.
+fn member(sig: &FuncSig) -> &str {
+    let label = sig.labels.first().and_then(|l| l.as_deref());
+    let subscript = if sets(sig) && sig.kind != FuncKind::Setter { "subscript" } else { &sig.name };
+    label.and_then(|l| l.strip_prefix(GETTER)).unwrap_or(subscript)
+}
+
 pub(super) fn setter_error(name: &str, span: Span, verb: &str) -> Diagnostic {
     let what = match verb {
         "assign to" => "cannot assign to property",
         "pass immutable" => "cannot pass immutable value as inout argument",
         _ => "cannot use mutating member on immutable value",
     };
+    if plain(name) == "subscript" {
+        let what = if verb == "assign to" { "cannot assign through subscript" } else { what };
+        return Diagnostic::error(span, format!("{what}: subscript setter is inaccessible"));
+    }
     Diagnostic::error(span, format!("{what}: '{}' setter is inaccessible", plain(name)))
 }
 
@@ -983,8 +999,8 @@ impl Uses<'_> {
         let Some(level) = self.cx.hidden_member(sig, span.start) else { return };
         match sig.kind {
             FuncKind::Init => self.initializer(sig.owner.unwrap().0, sig.decl.start, level, None, span),
-            FuncKind::Setter => self.found.push(setter_error(&sig.name, span, "assign to")),
-            _ => self.report(&sig.name, sig.decl.start, level, span),
+            _ if sets(sig) => self.found.push(setter_error(member(sig), span, "assign to")),
+            _ => self.report(member(sig), sig.decl.start, level, span),
         }
     }
 

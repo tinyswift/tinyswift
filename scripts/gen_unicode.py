@@ -102,13 +102,17 @@ def gcb(cp):
 def props(cp):
     cat = u.category(chr(cp))
     b = 0
-    if cat[0] == 'L':
+    c = chr(cp)
+    # Alphabetic, but for the marks that are.
+    if cat[0] == 'L' or cat == 'Nl' or 0x24B6 <= cp <= 0x24E9:
         b |= 1
-    if cat[0] == 'N':
+    if u.numeric(c, None) is not None:
         b |= 2
-    if cat == 'Lu' or cat == 'Lt':
+    # The property, or what changing the case says. (Titlecase letters, as
+    # U+01C5, are neither.)
+    if c.isupper() or c == c.upper() != c.lower():
         b |= 4
-    if cat == 'Ll':
+    if c.islower() or c == c.lower() != c.upper():
         b |= 8
     if cat[0] == 'P':
         b |= 16

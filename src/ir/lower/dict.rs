@@ -418,6 +418,10 @@ impl<'a> FnBuilder<'a> {
                 let mut at = 0;
                 for f in &self.cx.info(id).fields {
                     let n = self.cx.count(f.ty);
+                    if f.name.starts_with(crate::parser::LAZY) {
+                        at += n;
+                        continue;
+                    }
                     let x = self.hash_key(f.ty, &v[at..at + n], span)?;
                     h = self.emit_call("rt:_tsHashCombine", vec![h, x], &[Type::Int])[0];
                     at += n;

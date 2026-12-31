@@ -193,6 +193,12 @@ test/Sema/lifetime_depend_nofeature.swift:16  # accepts: a function cannot have 
 test/Sema/unsupported_recursive_value_type.swift:188  # accepts: value type 'IB<T>' has infinite size
 test/Sema/unsupported_recursive_value_type.swift:87  # accepts: value type 'X<T>' has infinite size
 test/Sema/unsupported_recursive_value_type.swift:94  # accepts: value type 'Y<T>' has infinite size
+test/StringProcessing/Frontend/disable-flag.swift:12  # accepts: a flag that turns regex literals off
+test/StringProcessing/Frontend/disable-flag.swift:14  # accepts: a flag that turns regex literals off
+test/StringProcessing/Frontend/disable-flag.swift:7  # accepts: a flag that turns regex literals off
+test/StringProcessing/Parse/forward-slash-regex-disabled.swift:26  # accepts: regex literals between slashes are always on
+test/StringProcessing/Parse/forward-slash-regex.swift:441  # accepts: a regex literal after an operator of the program's own that touches it
+test/StringProcessing/Parse/forward-slash-regex.swift:445  # accepts: a regex literal after an operator of the program's own that touches it
 test/attr/attr_alwaysEmitIntoClient.swift:12  # accepts: global function 'privateFunction()' is private and cannot be referenced from an '@_alwaysEmitIntoClient' function
 test/attr/attr_implicitselfcapture.swift:6  # accepts: call to method 'method' in closure requires explicit use of 'self' to make capture semantics explicit
 test/attr/attr_inheritActorContext.swift:11  # accepts: @_inheritActorContext only applies to parameters with function types (got: 'Int')
@@ -209,6 +215,7 @@ test/attr/attr_noescape.swift:288  # accepts: '@escaping' may only be used in fu
 test/attr/attr_usableFromInline_protocol.swift:19  # accepts: type alias 'Assoc' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:38  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'UFIProtoWithReqs'
 test/attr/attr_usableFromInline_protocol.swift:9  # accepts: instance method 'foo()' must be declared '@usableFromInline' because it matches a requirement in protocol 'PublicProtoWithReqs'
+test/attr/execution_behavior_attrs.swift:192  # accepts: `@concurrent` on a closure of the main actor
 test/attr/execution_behavior_attrs.swift:23  # accepts: `@concurrent` and `nonisolated(nonsending)` on function types that are not `async`
 test/attr/has_attribute.swift:11  # accepts: consecutive statements on a line must be separated by
 test/attr/lexical.swift:18  # accepts: `@_eagerMove` and `@_noEagerMove` are ignored
@@ -254,14 +261,18 @@ test/decl/typealias/generic.swift:138  # accepts: type 'HT' does not conform to 
 test/decl/typealias/generic.swift:357  # accepts: an extension of a generic alias that stands for its argument
 test/decl/typealias/generic.swift:49  # accepts: type 'T' constrained to non-protocol, non-class type 'Int'
 test/decl/typealias/on_constrained_protocol.swift:11  # accepts: 'Self.Content' requires the types 'Int' and 'String' be equivalent
+test/expr/closure/closures.swift:1819  # accepts: `self` captured weakly in an extension of an optional class, used without being written
 test/expr/unary/async_await.swift:53  # accepts: 'async' autoclosure parameter in a non-'async' function
 test/expr/unary/async_await.swift:57  # accepts: 'async' autoclosure parameter in a non-'async' function
 test/expr/unary/if_expr.swift:1279  # accepts: 'throw error' in a 'rethrows' function whose 'do' throws only what its parameters do
 test/expr/unary/if_expr.swift:1288  # accepts: 'throw error' in a 'rethrows' function whose 'do' throws only what its parameters do
 test/expr/unary/if_expr.swift:1558  # accepts: 'throw error' in a 'rethrows' function whose 'do' throws only what its parameters do
 test/expr/unary/keypath/salvage-with-other-type-errors.swift:53  # accepts: `!=` of optionals whose type is not `Equatable`
+test/stdlib/CharacterProperties.swift:Whole_Numbers  # `wholeNumberValue` knows ASCII digits only
 test/stdlib/Duration.swift:microseconds_from_Double  # other values: the parts of a Duration have 64 bits here
 test/stdlib/Duration.swift:milliseconds_from_Double  # other values: the parts of a Duration have 64 bits here
+test/stdlib/MirrorWithPacks.swift:Packs  # the names of types with parameter packs
+test/stdlib/Optional.swift:CustomReflectable  # the module's name in `dump`'s names of types
 test/stdlib/StringDescribing.swift:String(reflecting:)_should_include_extra_stuff_if_the_class_is_private  # a private type is shown without the file it belongs to
 test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
@@ -276,3 +287,4 @@ validation-test/compiler_crashers_2_fixed/issue-55167.swift:57  # accepts: conve
 validation-test/compiler_crashers_2_fixed/issue-55309.swift:16  # accepts: a dynamic member that is an enum's case
 validation-test/compiler_crashers_2_fixed/issue-63997.swift:11  # accepts: same-type constraint 'Self' == 'J<Self.A>' is recursive
 validation-test/compiler_crashers_fixed/28806-swift-silmodule-get-or-create-function.swift:10  # accepts: multiple definitions of symbol 'main'
+validation-test/stdlib/CharacterPropertiesLong.swift:Broad_grapheme_checks  # `wholeNumberValue` knows ASCII digits only

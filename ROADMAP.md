@@ -31,7 +31,7 @@ the toolchain.
 
 ### Non-goals (for now)
 
-* Objective-C interop, `@objc`, macros, reflection (`Mirror`).
+* Objective-C interop, `@objc`, macros.
 * Source compatibility with Apple frameworks (Foundation, SwiftUI).
 * Full ABI compatibility with `swiftc`-compiled libraries.
 
@@ -312,7 +312,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `@MainActor`, `nonisolated` actor members,
   `sending` parameters (no region checks yet), `try? f()` statements on
   calls with no result.
-* ✅ `lazy var` in classes; `String` `dropFirst`/`dropLast`/`prefix`/`suffix`
+* ✅ `lazy var`; `String` `dropFirst`/`dropLast`/`prefix`/`suffix`
   (as `String`s, where Swift has `Substring`s), `starts(with:)`,
   `replacing(_:with:)`, and with Foundation `trimmingCharacters(in:)`,
   `replacingOccurrences(of:with:)`, `components(separatedBy:)`.
@@ -345,7 +345,7 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ `weak` and `unowned` properties of structs. (A program that changes an
   `unowned let` is not rejected yet.)
 * ✅ Enums whose raw values are of any type that a literal can make
-  (`UInt8`, `Double`, `Character`, `Bool`, types of the program), default
+  (`UInt8`, `Double`, `Character`, types of the program), default
   values in the payloads of cases, `if let x: T = v`.
 * ✅ `case let s as any P where ...:` in `switch`, `catch` and `if case`.
 * ✅ `a? += b` changes what an optional holds. Arrays take a range that is a
@@ -373,6 +373,21 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   `unsafeBitCast` and `withoutActuallyEscaping`.
 * ✅ More of Foundation: `Decimal`, `NSDecimalNumber`, `NumberFormatter`,
   `Calendar`, `DateComponents` and `DateFormatter`, `ProcessInfo`, `NSLock`.
+* ✅ Regular expressions: `/(\w+)=(\d+)/` and `#/.../#` with typed and named
+  groups, `Regex(text)` at run time, and the methods of strings that take
+  one (`firstMatch(of:)`, `matches(of:)`, `replacing`, `split`, ...). The
+  literals become plain code before parsing (`src/regex.rs`), and what
+  matches them is Swift for both compilers (`src/sema/regex.swift`).
+  Not yet: `RegexBuilder`, looking behind.
+* ✅ `Mirror` and `dump`: the parts of any value, `CustomReflectable`,
+  `descendant`, superclasses. The compiler writes them for the types that a
+  program shows, so nothing is paid by others.
+* ✅ `lazy` properties of structs, and settable properties whose getter
+  changes the value (`mutating get`).
+* ✅ `T` from a value and an optional is the optional; `Any?` and `[Any]` as
+  `Any`; `@retroactive`.
+* ✅ Patterns that `~=` decides: own operators, regular expressions, ranges
+  in variables, and ranges of `Unicode.Scalar`.
 * ✅ `Hasher`, `hash(into:)` and `hashValue`: types can write their own, and
   use enums with payloads, optionals, arrays, dictionaries and classes as
   keys. The compiler clones the hash function per type, so keys that do not

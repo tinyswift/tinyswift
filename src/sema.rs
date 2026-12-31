@@ -8,7 +8,7 @@
 use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use crate::operators;
-use crate::parser::{FAILABLE, NO_VALUE, STATIC_SETTER};
+use crate::parser::{FAILABLE, GETTER, LAZY, NO_VALUE, STATIC_SETTER};
 use crate::places;
 use std::collections::{HashMap, HashSet};
 
@@ -44,6 +44,7 @@ mod members;
 mod memory_layout;
 mod metatypes;
 mod method_values;
+mod mirrors;
 pub(crate) mod more;
 mod moves;
 mod nested;
@@ -52,6 +53,7 @@ mod opening;
 mod operator_calls;
 mod overloads;
 mod parallel;
+mod pattern_operators;
 mod protocols;
 mod redeclared;
 mod same_types;
@@ -892,6 +894,7 @@ fn check_program(
         struct_ids: HashMap::new(),
         scopes: vec![HashMap::new()],
         counter: 0,
+        matched: None,
         deferred: HashSet::new(),
         implicit: implicit_unwrap::Implicit::default(),
         write_back: write_back::WriteBack::default(),
@@ -1007,6 +1010,7 @@ fn check_program(
         ready: false,
         instance_args: HashMap::new(),
         has_metatypes: false,
+        mirrors: HashMap::new(),
         type_ids: Vec::new(),
         protocols: HashMap::new(),
         conformances: HashMap::new(),
@@ -2504,6 +2508,9 @@ struct Checker {
     struct_ids: HashMap<String, StructId>,
     scopes: Vec<HashMap<String, VarInfo>>,
     counter: usize,
+    /// What `~=` is to decide of the pattern being checked, where it can
+    /// (`pattern_operators.rs`).
+    matched: Option<Vec<Expr>>,
     /// Unique names of `let` constants declared without a value (assigned
     /// later; `definite` checks they are assigned exactly once).
     deferred: HashSet<String>,
@@ -2714,6 +2721,8 @@ struct Checker {
     copy_params: HashMap<String, Type>,
     /// Whether the program has values of a type `T.Type`.
     has_metatypes: bool,
+    /// The functions that give the mirrors of types.
+    mirrors: HashMap<Type, String>,
     /// The types whose number `__tsTypeId()` gave.
     type_ids: Vec<Type>,
     /// Declared protocols by name.
@@ -3518,7 +3527,8 @@ impl Checker {
         self.any_setter |=
             (f.kind == FuncKind::Setter || f.name.starts_with(STATIC_SETTER)) && !stdlib::is_library(f.name_span);
         self.function_subscripts |= f.name == "subscript" && matches!(f.kind, FuncKind::Normal | FuncKind::Static);
-        self.getter_methods |= f.name.starts_with(crate::parser::GETTER);
+        let label = f.params.first().and_then(|p| p.label.as_deref());
+        self.getter_methods |= f.name.starts_with(GETTER) || label.is_some_and(|l| l.starts_with(GETTER));
         self.callable_types |= owner.is_some() && callable::makes_callable(&f.name);
         let defaults = f.params.iter().map(|p| p.default.clone()).collect();
         if let Some(p) = f.params.iter().find(|p| p.inout && p.default.is_some()) {
@@ -4250,9 +4260,9 @@ impl Checker {
                         }
                     }
                 }
-                if hint.is_none() && is_literal_expr(&a.value) {
+                if hint.is_none() && (is_literal_expr(&a.value) || matches!(a.value.kind, ExprKind::Str(_))) {
                     self.type_params = saved_params.clone();
-                    hint = self.literal_hint(decl, args, p, expected, &bound);
+                    hint = self.literal_hint(decl, args, &a.value, p, expected, &bound);
                 }
                 if empty && hint.is_none() {
                     unknown.get_or_insert(a.value.span);
@@ -4955,7 +4965,14 @@ impl Checker {
             fill_defaults(&param_labels(f), &defaults, &param_passing(f), &mut filled)
         });
         let Some(first) = init else {
-            let field = |l: &Option<String>| fields.iter().find(|f| Some(&f.name) == l.as_ref());
+            let field = |l: &Option<String>| match l {
+                Some(n) => fields.iter().find(|f| f.name == *n || f.name.strip_prefix(LAZY) == Some(n)),
+                // A trailing closure.
+                None => fields.iter().find(|f| {
+                    let takes = f.ty.as_ref().is_some_and(|t| matches!(t.kind, TypeRefKind::Func(..)));
+                    takes && !labels.iter().any(|l| l.as_ref() == Some(&f.name))
+                }),
+            };
             let params: Vec<_> = labels.iter().map(|l| field(l).and_then(|f| f.ty.clone())).collect();
             return self.infer_arguments(name, generics, &[], &params, &[], args, span);
         };
@@ -5636,7 +5653,7 @@ impl Checker {
         // `self` in a mutating method of a struct or enum, the same way.
         let mut copied = copied;
         if let Some((id, true)) = sig.owner
-            && matches!(f.kind, FuncKind::Normal | FuncKind::Setter)
+            && matches!(f.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter)
             && !self.struct_info(id).is_class
             && !self.struct_info(id).noncopyable
         {
@@ -6153,6 +6170,7 @@ impl Checker {
                         d
                     });
                 }
+                self.rewrite_place(target);
                 if let Some(call) = self.set_function_subscript(target, *op, value)? {
                     s.kind = StmtKind::Expr(call);
                     return self.stmt(s);
@@ -7203,9 +7221,11 @@ impl Checker {
     }
 
     /// Checks a condition list, declaring `let` bindings in the current scope.
-    fn conds(&mut self, conds: &mut [Cond]) -> Result<()> {
-        for c in conds {
-            match c {
+    fn conds(&mut self, conds: &mut Vec<Cond>) -> Result<()> {
+        let mut k = 0;
+        while k < conds.len() {
+            k += 1;
+            match &mut conds[k - 1] {
                 Cond::Expr(e) => self.cond(e)?,
                 Cond::Let { mutable, name, name_span, value, ty } => {
                     let t = self.value(value, None)?;
@@ -7223,7 +7243,8 @@ impl Checker {
                     if casts::only_casts([&**pattern]) {
                         self.boxed_subject(value, &mut t)?;
                     }
-                    self.pattern(pattern, t)?;
+                    let matched = self.pattern_with_tests(pattern, t)?;
+                    conds.splice(k..k, matched.into_iter().map(Cond::Expr));
                 }
             }
         }
@@ -8153,6 +8174,19 @@ impl Checker {
                 let (Type::Struct(id) | Type::Class(id)) = bt else {
                     return Err(Diagnostic::error(*fspan, format!("value of type '{bt}' has no member '{field}'")));
                 };
+                if self.is_regex_match(id, field) {
+                    // `match.year`: of its output.
+                    let ExprKind::Member(base, name, at) = std::mem::replace(&mut e.kind, ExprKind::SelfRef) else {
+                        unreachable!()
+                    };
+                    let mut checked = Expr::new(ExprKind::Checked(base), at);
+                    checked.ty = bt;
+                    let output = Expr::new(ExprKind::Member(Box::new(checked), "output".into(), at), at);
+                    e.kind = ExprKind::Member(Box::new(output), name, at);
+                    let r = self.expr(e, expected);
+                    strip_checked(e);
+                    return r;
+                }
                 match self.struct_info(id).field(field) {
                     Some((_, f)) if f.weak_any.is_some() && self.whole_target != Some(e.span) => {
                         let t = f.ty;
@@ -8410,7 +8444,16 @@ impl Checker {
                 Type::tuple(types)
             }
             ExprKind::TupleField(base, i) => {
+                let before = base.clone();
                 let bt = self.unwrapped(base, None)?;
+                if self.member_owner(bt).is_some_and(|id| self.is_regex_match(id, "0")) {
+                    let at = base.span;
+                    let output = Expr::new(ExprKind::Member(before, "output".into(), at), at);
+                    // (`match.0` of one without groups is the output.)
+                    let alone = *i == 0 && !bt.to_string().starts_with("Regex<(");
+                    e.kind = if alone { output.kind } else { ExprKind::TupleField(Box::new(output), *i) };
+                    return self.expr(e, expected);
+                }
                 let Some(elems) = bt.tuple_elems() else {
                     return Err(Diagnostic::error(e.span, format!("value of type '{bt}' has no member '{i}'")));
                 };
@@ -10548,6 +10591,14 @@ impl Checker {
                 .collect();
             let base = info.type_args.as_ref().map_or(&info.name, |a| &a.0);
             let keeps_memberwise = !info.is_class && !self.own_init.contains(base);
+            // `S(x: 1)` with a `lazy var x`.
+            for (a, l) in args.iter_mut().zip(&mut labels).filter(|_| keeps_memberwise) {
+                let hidden = l.as_ref().map(|n| format!("{LAZY}{n}"));
+                if hidden.as_ref().is_some_and(|n| info.field(n).is_some()) {
+                    a.label.clone_from(&hidden);
+                    *l = hidden;
+                }
+            }
             let real = self.init_name(id, &labels, name_span.start);
             let direct = std::mem::take(&mut self.direct_init) || self.in_factory;
             // (`Box<T>` of such a type has a marked name too.)
@@ -11444,7 +11495,10 @@ impl Checker {
         let mut group: Vec<Option<usize>> = Vec::new();
         let mut split = Vec::new();
         for (i, c) in std::mem::take(cases).into_iter().enumerate() {
-            if c.patterns.len() < 2 || (c.guard.is_none() && !c.patterns.iter().any(pattern_binds)) {
+            if c.patterns.len() < 2
+                || (c.guard.is_none()
+                    && !c.patterns.iter().any(|p| pattern_binds(p) || self.is_matched_by_operator(p, st)))
+            {
                 split.push(c);
                 group.push(None);
                 continue;
@@ -11477,11 +11531,13 @@ impl Checker {
             self.scopes.push(HashMap::new());
             let r = (|| -> Result<()> {
                 for p in case.patterns.iter_mut() {
-                    self.pattern(p, st)?;
+                    let matched = self.pattern_with_tests(p, st)?;
+                    case.guard = matched.into_iter().chain(case.guard.take()).reduce(pattern_operators::and);
                 }
                 if let Some(g) = g {
                     let mut bound = Vec::new();
                     bound_types(&case.patterns[0], &mut bound);
+                    bound.retain(|b| !pattern_operators::is_match_name(&b.0));
                     bound.sort_by(|a, b| a.0.cmp(&b.0));
                     if let Some(want) = group_types.get(&g) {
                         for ((_, t), (_, w)) in bound.iter().zip(want) {
@@ -11682,6 +11738,10 @@ impl Checker {
             }
             PatternKind::Expr(e) => {
                 let inner = ty.optional_inner();
+                if self.matches_by_operator(e, ty) {
+                    p.kind = self.matched_by_operator(e.clone(), ty)?;
+                    return Ok(());
+                }
                 let expected = inner.filter(|_| is_literal_expr(e)).unwrap_or(ty);
                 let t = self.expr(e, Some(expected))?;
                 if inner == Some(t) && self.is_equatable(t) {
@@ -11702,6 +11762,9 @@ impl Checker {
                         format!("cannot match values of type '{t}' with an expression pattern"),
                     ));
                 }
+            }
+            PatternKind::Range { lo, hi, inclusive } if pattern_operators::is_scalar(ty) => {
+                p.kind = self.matched_by_range(lo.clone(), hi.clone(), *inclusive, ty, p.span)?;
             }
             PatternKind::Range { lo, hi, .. } => {
                 if !ty.has_range_patterns() {
@@ -13595,6 +13658,12 @@ fn unify(
             }
             let t = t.as_value();
             match bound.get(n) {
+                // (A value can be an optional.)
+                Some(old) if old.optional_inner() == Some(t) => Ok(()),
+                Some(&old) if t.optional_inner() == Some(old) => {
+                    bound.insert(n.clone(), t);
+                    Ok(())
+                }
                 Some(&old) if old != t => Err(Diagnostic::error(
                     span,
                     format!("conflicting arguments to generic parameter '{n}' ('{old}' vs. '{t}')"),

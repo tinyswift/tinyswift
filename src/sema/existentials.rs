@@ -341,7 +341,7 @@ impl Checker {
                         || parts.into_iter().flatten().any(|t| {
                             self.member_owner(t).is_some()
                                 || t.is_collection()
-                                || matches!(t, Type::Tuple(_) | Type::Func(_))
+                                || matches!(t, Type::Tuple(_) | Type::Func(_) | Type::Existential(_))
                         })
                 }
             },

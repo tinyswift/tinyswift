@@ -35,6 +35,50 @@ extension Checker {
         return e
     }
 
+    // `v.x`, whose getter changes `v` and which has a setter, as the
+    // subscript that the parser made of those.
+    func placedGetter(_ e: Expr) -> Expr {
+        var base = e
+        var name = ""
+        var owner: String? = nil
+        switch e.kind {
+        case .name(let n):
+            if !placedGetters.contains(n) || isComputedLocal(n) || lookupNear(n) != nil {
+                return e
+            }
+            base = Expr.selfRef.placed(like: e)
+            name = n
+            owner = selfType
+        case .member(let recv, let n):
+            base = recv
+            name = n
+            if case .name("super") = recv.kind {
+                return e
+            }
+            if !placedGetters.contains(n) || typeNamed(recv) != nil {
+                return e
+            }
+            var trial = self
+            if let t = try? trial.expr(recv, nil) {
+                owner = trial.memberOwner(t)
+            }
+        default:
+            return e
+        }
+        guard let s = owner, hasGetterPlace(s, name) else {
+            return e
+        }
+        let index = Expr(kind: .tuple([getterPrefix + name], [Expr.int(0).placed(like: e)])).placed(like: e)
+        return Expr(kind: .subscriptExpr(base, index), at: e.at, nameAt: e.nameAt, end: e.end)
+    }
+
+    // Whether the property `n` of the type `s` has a getter that changes the
+    // value and a setter.
+    func hasGetterPlace(_ s: String, _ n: String) -> Bool {
+        return placedGetters.contains(n)
+            && structs[s]!.methods.contains { isNamed($0.name, "subscript") && $0.labels == [getterPrefix + n] }
+    }
+
     // Whether the getter of `recv`'s property `n` is a method.
     func givesGetter(_ recv: Expr, _ n: String) -> Bool {
         if case .name("super") = recv.kind {
@@ -64,7 +108,7 @@ extension Checker {
     // Whether the getter of the property `n` of the type `s` is a method. (A
     // plain property can have one too, which `forwardGetters` made.)
     func hasGetterMethod(_ s: String, _ n: String, _ isStatic: Bool) -> Bool {
-        if !hasFunctionSubscript(s, getterPrefix + n, isStatic) {
+        if !hasFunctionSubscript(s, getterPrefix + n, isStatic) || hasGetterPlace(s, n) {
             return false
         }
         var from: String? = s
@@ -125,7 +169,10 @@ extension Checker {
                 let plain = methods.contains {
                     ($0.kind == "getter" || $0.kind == "staticGetter") && $0.name == n && $0.params.isEmpty
                 }
-                if methods.contains(where: { $0.name == r.name }) || !plain && !storesProperty(item, n) {
+                let inPlace = methods.contains { $0.name == "subscript" && $0.params.first?.label == r.name }
+                if methods.contains(where: { $0.name == r.name }) || !plain && !inPlace && !storesProperty(item, n)
+                    || inPlace && !r.isMutating
+                {
                     continue
                 }
                 let base = (r.kind == "static" ? Expr.name("Self") : Expr.selfRef).placed(at, end: end)
@@ -134,7 +181,7 @@ extension Checker {
                 f.throwing = false
                 f.throwsType = nil
                 f.isAsync = false
-                f.isMutating = false
+                f.isMutating = inPlace
                 f.nameAt = at
                 f.at = at
                 f.end = end

@@ -164,10 +164,12 @@ extension Checker {
         return natural
     }
 
-    // The number type that a literal has as the argument for a parameter of
+    // The type that a number or a text `literal` has as the argument for a parameter of
     // the type `p`, a generic parameter: that of another argument for the
     // same one, or what the wanted result says.
-    mutating func literalHint(_ g: FuncDecl, _ args: [Arg], _ p: TypeRef, _ expected: Ty?, _ bound: [String: Ty]) throws -> Ty? {
+    mutating func literalHint(
+        _ g: FuncDecl, _ args: [Arg], _ literal: Expr, _ p: TypeRef, _ expected: Ty?, _ bound: [String: Ty]
+    ) throws -> Ty? {
         guard case .name(let name) = p.kind else {
             return nil
         }
@@ -192,12 +194,12 @@ extension Checker {
                 break
             }
             // (`1` says less than `1.5`.)
-            if isLiteral(args[k].value) && !hasFraction(args[k].value) {
+            if isLiteral(args[k].value) && !hasFraction(args[k].value) || isText(args[k].value) {
                 continue
             }
             do {
                 let t = try expr(args[k].value, nil)
-                if let t = isMeta ? metatypeOf(t) : t, isNumeric(t) {
+                if let t = isMeta ? metatypeOf(t) : t, takesLiteral(literal, t) {
                     return t
                 }
             } catch let u as Unsupported {
@@ -217,7 +219,19 @@ extension Checker {
             return nil
         }
         let plain = optionalInner(t) ?? t
-        return isNumeric(plain) ? plain : nil
+        return takesLiteral(literal, plain) ? plain : nil
+    }
+
+    // Whether `e`, a number or a text, can be a `t` that it is not by itself.
+    func takesLiteral(_ e: Expr, _ t: Ty) -> Bool {
+        var fits = isNumeric(t)
+        if case .str(let pieces) = e.kind {
+            fits = isSubstring(t)
+            if same(t, .character), pieces.count == 1, case .lit(let text) = pieces[0] {
+                fits = text.count == 1
+            }
+        }
+        return fits || literalLabel(e, t) != nil
     }
 
     // How many arguments need no conversion.

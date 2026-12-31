@@ -3024,6 +3024,8 @@ const DATA_COLLECTION: &str = include_str!("data_collection.swift");
 const DATA_BUFFERS: &str = include_str!("data_buffers.swift");
 
 /// Foundation's types for dates and for decimal numbers.
+const MIRROR: &str = include_str!("mirror.swift");
+const REGEX: &str = include_str!("regex.swift");
 const DATES: &str = include_str!("dates.swift");
 const URLS: &str = include_str!("urls.swift");
 const URLS_JSON: &str = include_str!("urls_json.swift");
@@ -3379,6 +3381,12 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     if program.more {
         sources.push(MORE);
     }
+    if program.regex && !super::more::REGEX_NAMES.iter().any(|n| own.contains(*n)) {
+        sources.push(REGEX);
+    }
+    if program.mirrors && !own.contains("Mirror") && !own.contains("CustomReflectable") {
+        sources.push(MIRROR);
+    }
     if volatile {
         sources.push(VOLATILE);
     }
@@ -3562,6 +3570,8 @@ pub(super) fn sources() -> String {
         ("urlsJSON", URLS_JSON),
         ("decimals", DECIMALS),
         ("decimalsJSON", DECIMALS_JSON),
+        ("regex", REGEX),
+        ("mirror", MIRROR),
         ("volatile", VOLATILE),
         ("synchronization", SYNCHRONIZATION),
         ("concurrency", super::concurrency::PRELUDE),

@@ -474,6 +474,12 @@ extension Checker {
         if source.more {
             names.append("more")
         }
+        if source.regex && !regexNames.contains(where: { own[$0] != nil }) {
+            names.append("regex")
+        }
+        if source.mirrors && own["Mirror"] == nil && own["CustomReflectable"] == nil {
+            names.append("mirror")
+        }
         if source.imports.contains("_Volatile") {
             names.append("volatile")
         }

@@ -51,6 +51,12 @@ pub(super) const DECIMAL_NAMES: [&str; 5] =
 /// Foundation's URLs (`urls.swift`).
 pub(super) const URL_NAMES: [&str; 3] = ["URL", "URLComponents", "URLQueryItem"];
 
+/// What names a regular expression (`regex.swift`); its literals do, too.
+pub(super) const REGEX_NAMES: [&str; 3] = ["Regex", "RegexComponent", "AnyRegexOutput"];
+
+/// What shows the parts of values (`mirror.swift`).
+const MIRROR_NAMES: [&str; 3] = ["Mirror", "dump", "CustomReflectable"];
+
 /// What gives or names a buffer pointer (`buffers.swift`).
 const BUFFER_NAMES: [&str; 10] = [
     "UnsafeBufferPointer",
@@ -96,6 +102,23 @@ pub(crate) fn uses_data(tokens: &[Token]) -> bool {
 pub(crate) fn uses_formats(tokens: &[Token]) -> (bool, bool, bool) {
     let named = |names: &[&str]| tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(n) if names.contains(&n.as_str())));
     (named(&DATE_NAMES), named(&DECIMAL_NAMES), named(&URL_NAMES))
+}
+
+/// Whether `tokens` name what shows the parts of values, other than a `dump`
+/// of the program.
+pub(crate) fn uses_mirrors(tokens: &[Token]) -> bool {
+    let named = |t: &Token, name: &str| matches!(&t.tok, Tok::Ident(n) if n == name);
+    let own = tokens.windows(2).any(|w| w[0].tok == Tok::Func && named(&w[1], "dump"));
+    MIRROR_NAMES.iter().any(|n| !(own && *n == "dump") && tokens.iter().any(|t| named(t, n)))
+}
+
+/// Whether `tokens` name a regular expression.
+pub(crate) fn uses_regex(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| match &t.tok {
+        Tok::Ident(n) => REGEX_NAMES.contains(&n.as_str()),
+        Tok::Str(parts) => parts.iter().any(|p| matches!(p, StrPart::Interp(inner) if uses_regex(inner))),
+        _ => false,
+    })
 }
 
 /// Whether `w` is `.lazy`.

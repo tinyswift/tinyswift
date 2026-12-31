@@ -135,7 +135,7 @@ extension Lower {
     // `e0` with what it stands for, as the checker sees it.
     func prepared(_ e0: Expr) throws -> Expr {
         var e = try c.withTypes(c.withKeyPaths(c.magic(c.hasNested ? c.qualifyNested(e0) : e0)))
-        e = c.withOwnMember(c.withDynamicMember(e))
+        e = c.withOwnMember(c.withMatchMember(c.withDynamicMember(e)))
         if c.functionSubscripts, let call = c.staticSubscript(e) {
             e = call
         }

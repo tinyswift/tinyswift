@@ -115,12 +115,16 @@ struct ObjectIdentifier: Hashable, Comparable, CustomDebugStringConvertible {
     init<T: AnyObject>(_ x: T) {
         __bits = __tsObjectBits(x)
     }
+    init(_ x: AnyObject) {
+        __bits = __heldObjectBits(x)
+    }
     init(_ x: Any.Type) {
         __bits = x.__id
     }
     static func < (a: ObjectIdentifier, b: ObjectIdentifier) -> Bool { a.__bits < b.__bits }
     var debugDescription: String { "ObjectIdentifier(0x\(String(__bits, radix: 16)))" }
 }
+func __heldObjectBits<T: AnyObject>(_ x: T) -> Int { __tsObjectBits(x) }
 // Whether only `object` refers to its object. Every object starts with the
 // number of references to it.
 func isKnownUniquelyReferenced<T: AnyObject>(_ object: inout T) -> Bool {

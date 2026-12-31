@@ -46,6 +46,10 @@ fn dump(src: &str, tokens: &[Token], indent: &str, out: &mut String) {
                 }
                 Ok(())
             }
+            Tok::Regex(pattern, lines) => {
+                let e = pattern.replace('\n', "\\n").replace('\t', "\\t").replace('\r', "\\r").replace('\0', "\\0");
+                writeln!(out, "{indent}{flags} regex {}{e}", if *lines { "lines " } else { "" })
+            }
             Tok::Custom(fix, op) => writeln!(out, "{indent}{flags} operator {}", fix.function(op)),
             other => writeln!(out, "{indent}{flags} punct {}", other.spelling()),
         }
@@ -821,7 +825,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 64] = [
+const CHECKER: [&str; 67] = [
     "lexer.swift",
     "localtypes.swift",
     "fallthrough.swift",
@@ -829,6 +833,7 @@ const CHECKER: [&str; 64] = [
     "yields.swift",
     "wrappers.swift",
     "rawvalues.swift",
+    "regex.swift",
     "anypatterns.swift",
     "places.swift",
     "builders.swift",
@@ -857,6 +862,8 @@ const CHECKER: [&str; 64] = [
     "dynamicmembers.swift",
     "witnesses.swift",
     "methodvalues.swift",
+    "patternoperators.swift",
+    "mirrors.swift",
     "subscripts.swift",
     "diagnostics.swift",
     "conditional.swift",
@@ -2141,6 +2148,7 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
             "yields.swift",
             "wrappers.swift",
             "rawvalues.swift",
+            "regex.swift",
             "anypatterns.swift",
             "places.swift",
             "builders.swift",

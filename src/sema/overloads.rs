@@ -144,6 +144,7 @@ impl Checker {
         &mut self,
         decl: &FuncDecl,
         args: &[Arg],
+        literal: &Expr,
         p: &Param,
         expected: Option<Type>,
         bound: &HashMap<String, Type>,
@@ -158,12 +159,12 @@ impl Checker {
                 continue;
             }
             // (`1` says less than `1.5`.)
-            if is_literal_expr(&a.value) && !has_fraction(&a.value) {
+            if is_literal_expr(&a.value) && !has_fraction(&a.value) || matches!(a.value.kind, ExprKind::Str(_)) {
                 continue;
             }
             if let Ok(t) = self.expr(&mut a.value.clone(), None)
                 && let Some(t) = if meta { self.metatype_of(t) } else { Some(t) }
-                && t.is_numeric()
+                && self.takes_literal(literal, t)
             {
                 return Some(t);
             }
@@ -177,7 +178,20 @@ impl Checker {
         if !fits(want, &mut told, self) {
             return None;
         }
-        told.get(name).map(|t| t.optional_inner().unwrap_or(*t)).filter(|t| t.is_numeric())
+        told.get(name).map(|t| t.optional_inner().unwrap_or(*t)).filter(|t| self.takes_literal(literal, *t))
+    }
+
+    /// Whether `e`, a number or a text, can be a `t` that it is not by itself.
+    fn takes_literal(&self, e: &Expr, t: Type) -> bool {
+        let fits = match &e.kind {
+            ExprKind::Str(_) if self.is_substring(t) => true,
+            ExprKind::Str(parts) if t == Type::Character => {
+                matches!(parts.as_slice(), [InterpPart::Lit(s)] if crate::unicode::graphemes(s).len() == 1)
+            }
+            ExprKind::Str(_) => false,
+            _ => t.is_numeric(),
+        };
+        fits || self.literal_label(e, t).is_some()
     }
 
     /// How many arguments need no conversion.

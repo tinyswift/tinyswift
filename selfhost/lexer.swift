@@ -9,6 +9,8 @@ enum Tok {
     case int(String)
     case float(String)
     case str([Part])
+    // The pattern of a regular expression, and whether it has several lines.
+    case regex(String, Bool)
     case punct(String)
     // An operator that the program declares, or the name of an operator
     // function.
@@ -500,6 +502,21 @@ struct Lexer {
     mutating func next(_ start: Int) throws -> Tok {
         let c = peek(0)
         let declared = operators.at(src, pos, end)
+        // (`0 /^/ 1` where the program declares the operator `/^/`;
+        // `f(/^/)` is a regular expression all the same.)
+        var divides = false
+        let opened = pos > 0 && "([{,;:".contains(src[pos - 1])
+        if c == "/" && !opened, let (fix, op) = declared, case .infix = fix {
+            divides = op.count > 1
+        }
+        if !divides && (c == "/" || c == "#"), let (regexEnd, hashes) = regexEnd(src, pos, end) {
+            let pattern = text(start + hashes + 1, regexEnd - hashes - 1)
+            pos = regexEnd
+            return .regex(pattern, hashes > 0 && pattern.contains(where: { $0.isNewline }))
+        }
+        if c == "#" && peek(hashes(pos)) == "/" {
+            throw error("unterminated regex literal", start)
+        }
         if let declared {
             let (fix, op) = declared
             pos += op.count
@@ -1016,6 +1033,8 @@ func dump(_ tokens: [Token], _ indent: String) {
             print(indent + flags + " operator " + fix.function(op))
         case .eof:
             print(indent + flags + " eof")
+        case .regex(let pattern, let lines):
+            print(indent + flags + (lines ? " regex lines " : " regex ") + escaped(pattern))
         case .str(let parts):
             print(indent + flags + " str")
             for part in parts {
@@ -1050,4 +1069,94 @@ func escaped(_ s: String) -> String {
         }
     }
     return out
+}
+
+// Where the literal at `at` in `src` ends, and how many `#` it has, or nil if
+// there is none: `/.../`, `#/.../#`.
+func regexEnd(_ src: [Character], _ at: Int, _ limit: Int) -> (Int, Int)? {
+    var hashes = 0
+    while at + hashes < limit && src[at + hashes] == "#" {
+        hashes += 1
+    }
+    let open = at + hashes + 1
+    if open > limit || src[open - 1] != "/" {
+        return nil
+    }
+    func isBreak(_ c: Character) -> Bool {
+        return c == "\n" || c == "\r\n"
+    }
+    if hashes > 0 {
+        var lineEnd = open
+        var blank = true
+        while lineEnd < limit && !isBreak(src[lineEnd]) {
+            blank = blank && isRegexSpace(src[lineEnd])
+            lineEnd += 1
+        }
+        let lines = blank && lineEnd < limit
+        var i = open
+        while i < (lines ? limit : lineEnd) {
+            if src[i] == "\\" {
+                i += 2
+                continue
+            }
+            let end = i + 1 + hashes
+            if src[i] == "/" && end <= limit {
+                var closes = true
+                for k in (i + 1)..<end where src[k] != "#" {
+                    closes = false
+                }
+                if closes {
+                    return (end, hashes)
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+    // Not after an operand.
+    if at > 0 && !isRegexSpace(src[at - 1]) && !"([{,;:".contains(src[at - 1]) {
+        return nil
+    }
+    if open >= limit || isRegexSpace(src[open]) || src[open] == "/" || src[open] == "*" {
+        return nil
+    }
+    var classes = 0
+    var groups = 0
+    var i = open
+    while i < limit && src[i] != "/" {
+        let c = src[i]
+        if isBreak(c) || c == "\r" {
+            return nil
+        }
+        if c == "\\" {
+            i += 1
+        } else if c == "[" {
+            classes += 1
+        } else if c == "]" && classes > 0 {
+            classes -= 1
+        } else if c == "(" && classes == 0 {
+            groups += 1
+        } else if c == ")" && classes == 0 {
+            if groups == 0 {
+                return nil
+            }
+            groups -= 1
+        }
+        i += 1
+    }
+    if i >= limit {
+        return nil
+    }
+    // A comment is more likely.
+    if i + 1 < limit && (src[i + 1] == "/" || src[i + 1] == "*") {
+        return nil
+    }
+    if i - open > 1 && (src[i - 1] == " " || src[i - 1] == "\t") && src[i - 2] != "\\" {
+        return nil
+    }
+    return (i + 1, 0)
+}
+
+func isRegexSpace(_ c: Character) -> Bool {
+    return c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\r\n"
 }

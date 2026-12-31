@@ -18,6 +18,8 @@ pub enum Tok {
     Int(i128),
     Float(f64),
     Str(Vec<StrPart>),
+    /// The pattern of a regular expression, and whether it has several lines.
+    Regex(String, bool),
     // keywords
     Func,
     Let,
@@ -188,7 +190,9 @@ impl Tok {
             Tok::Tilde => "~",
             Tok::HalfOpen => "..<",
             Tok::Closed => "...",
-            Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Custom(..) | Tok::Eof => "",
+            Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Regex(..) | Tok::Custom(..) | Tok::Eof => {
+                ""
+            }
         }
     }
 }
@@ -324,6 +328,24 @@ impl<'a> Lexer<'a> {
 
     fn next_tok(&mut self, start: usize) -> Result<Tok> {
         let c = self.peek();
+        // (`0 /^/ 1` where the program declares the operator `/^/`;
+        // `f(/^/)` is a regular expression all the same.)
+        let opened = self.pos > 0 && b"([{,;:".contains(&self.src[self.pos - 1]);
+        let divides = c == b'/'
+            && !opened
+            && matches!(self.operators.at(self.text, self.pos), Some((Fix::Infix, op)) if op.len() > 1);
+        if (c == b'/' || c == b'#')
+            && !divides
+            && let Some((end, hashes)) = crate::regex::literal_end(self.src, self.pos)
+        {
+            let pattern = &self.text[start + hashes + 1..end - hashes - 1];
+            let lines = hashes > 0 && pattern.contains('\n');
+            self.pos = end;
+            return Ok(Tok::Regex(pattern.to_string(), lines));
+        }
+        if c == b'#' && self.src.get(self.pos + self.hashes(self.pos)) == Some(&b'/') {
+            return Err(self.err(start, "unterminated regex literal"));
+        }
         if (c.is_ascii_punctuation() || c >= 0x80)
             && let Some((fix, op)) = self.operators.at(self.text, self.pos)
         {

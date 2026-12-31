@@ -21,6 +21,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         Some(f) => crate::conditional::resolve(tokens, &f.conditions, &f.modules)?,
         None => crate::conditional::resolve(tokens, &Default::default(), &[])?,
     };
+    let tokens = crate::regex::expand(tokens)?;
     let (tokens, unavailable) = crate::unavailable::drop(tokens);
     let tokens = crate::token_rules::unmark_branches(tokens);
     let tokens = global_actors(tokens);
@@ -40,10 +41,14 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let codable = tokens.iter().any(|t| crate::sema::CODABLE.contains(&word_of(t)));
     let (more, more_collections, buffers) = crate::sema::more::uses(&tokens);
     let (dates, decimals, urls) = crate::sema::more::uses_formats(&tokens);
+    let regex = crate::sema::more::uses_regex(&tokens);
+    let mirrors = crate::sema::more::uses_mirrors(&tokens);
+    let (more, more_collections) = (more || mirrors, more_collections || mirrors);
     let task_locals = wrappers::uses_task_locals(&tokens);
     let async_sequences = tokens.iter().any(|t| crate::sema::ASYNC_SEQUENCES.contains(&word_of(t)));
     let collections = more_collections
         || buffers
+        || regex
         || crate::sema::more::uses_data(&tokens)
         || tokens.iter().any(|t| {
             crate::sema::COLLECTIONS.contains(&word_of(t)) || matches!(word_of(t), "RangeExpression" | "relative")
@@ -136,6 +141,8 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     program.buffers = buffers;
     program.dates = dates;
     program.urls = urls;
+    program.regex = regex;
+    program.mirrors = mirrors;
     program.decimals = decimals;
     program.async_sequences = async_sequences;
     program.task_locals = task_locals;
@@ -145,7 +152,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
 /// The first `Any`, `any P` or cast: what makes a value of any type one.
 fn find_any(tokens: &[Token]) -> Option<Span> {
     tokens.iter().enumerate().find_map(|(i, t)| match &t.tok {
-        Tok::Ident(n) if n == "Any" || n == "AnyHashable" || n == "is" => Some(t.span),
+        Tok::Ident(n) if matches!(n.as_str(), "Any" | "AnyHashable" | "is" | "Mirror" | "dump") => Some(t.span),
         Tok::Ident(n) if n == "as" => {
             let after = matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Question | Tok::Bang));
             let bound = i > 1 && matches!(tokens[i - 2].tok, Tok::Let | Tok::Var);
@@ -1739,6 +1746,8 @@ impl Parser {
             dates: false,
             decimals: false,
             urls: false,
+            regex: false,
+            mirrors: false,
             library_len: 0,
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
             final_classes: std::mem::take(&mut self.final_classes),
@@ -3200,7 +3209,14 @@ impl Parser {
             ));
             let f = body.methods.last_mut().unwrap();
             f.body_end = Some(end.end);
-            effects.put(f);
+            // (One that a setter can follow stays a getter.)
+            let in_place = effects.mutating && setter.is_some() && !is_static && name != "subscript";
+            if in_place {
+                f.mutating = true;
+                place_accessor(f);
+            } else {
+                effects.put(f);
+            }
             if let Some((pname, b, span)) = setter {
                 let param = new_value(pname, ty, span);
                 let mut params = index;
@@ -3211,6 +3227,9 @@ impl Parser {
                 };
                 let mut f = self.accessor(&name, name_span, None, params, b, kind, is_static, start);
                 f.mutating &= !nonmutating;
+                if in_place {
+                    place_accessor(&mut f);
+                }
                 body.methods.push(f);
             }
         } else {
@@ -3553,9 +3572,6 @@ impl Parser {
         let start = self.bump().span;
         self.bump(); // var
         let (name, name_span) = self.ident("property name")?;
-        if !in_class {
-            return Err(Diagnostic::error(start, "'lazy' properties are only supported in classes for now"));
-        }
         let at = self.span();
         let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
         self.expect(&Tok::Assign, "to give the 'lazy' property its value")?;
@@ -3564,7 +3580,7 @@ impl Parser {
             return Err(Diagnostic::error(at, "a 'lazy' property needs a type annotation here"));
         };
         let span = start.to(self.prev_span());
-        let hidden = format!("$lazy_{name}");
+        let hidden = format!("{LAZY}{name}");
         let slot =
             || Expr::new(ExprKind::Member(Box::new(Expr::new(ExprKind::SelfRef, span)), hidden.clone(), span), span);
         let name_of = |n: &str| Expr::new(ExprKind::Name(n.into()), span);
@@ -3631,6 +3647,12 @@ impl Parser {
             stmts: vec![stmt(StmtKind::Assign { target: slot(), op: AssignOp::Assign, value: name_of("newValue") })],
         };
         body.methods.push(self.accessor(&name, name_span, None, vec![param], setter, FuncKind::Setter, false, start));
+        if !in_class {
+            // Reading it changes the value.
+            let n = body.methods.len() - 2;
+            body.methods[n].mutating = true;
+            body.methods[n..].iter_mut().for_each(place_accessor);
+        }
         Ok(())
     }
 
@@ -3957,7 +3979,8 @@ impl Parser {
                 }
                 Tok::Comma if depth == 1 => return true,
                 Tok::Underscore | Tok::Let | Tok::Var if depth == 1 => return true,
-                Tok::Colon | Tok::Eof => return false,
+                Tok::Eof => return false,
+                Tok::Colon if depth <= 1 => return false,
                 _ => {}
             }
             k += 1;
@@ -5757,8 +5780,12 @@ impl Parser {
                         span: start.to(self.prev_span()),
                     });
                 }
-                let e = self.expr()?;
+                let mut e = self.expr()?;
                 let span = e.span;
+                // (`{ ... }` alone is no statement.)
+                if matches!(e.kind, ExprKind::Closure(_)) {
+                    e = Expr::new(ExprKind::Paren(Box::new(e)), span);
+                }
                 // In a block: it is no value of the body it is alone in.
                 StmtKind::Block(Block { stmts: vec![Stmt { kind: StmtKind::Expr(e), span }] })
             }
@@ -6085,6 +6112,12 @@ impl Parser {
             self.beside(left, group)?;
             if prec < min_prec {
                 break;
+            }
+            // `a/ b` and `a/` at the end of a line.
+            let (op_at, next) = (self.tok(), &self.toks[(self.pos + 1).min(self.toks.len() - 1)]);
+            if !op_at.space_before && !op_at.newline_before && (next.space_before || self.ends_range()) {
+                let message = format!("'{}' is not a postfix unary operator", op.symbol());
+                return Err(Diagnostic::error(op_at.span, message));
             }
             self.bump();
             self.left_group = Some(group);
@@ -7370,13 +7403,13 @@ impl Effects {
     }
 
     /// Reports a setter, at `at`, that a getter with these effects cannot
-    /// have beside it in what is named `name`.
-    fn beside_setter(&self, at: Span, name: &str) -> Result<()> {
+    /// have beside it in `what`.
+    fn beside_setter(&self, at: Span, what: &str) -> Result<()> {
         if self.throws.is_some() || self.is_async {
             let text = "'set' accessor is not allowed on property with 'get' accessor that is 'async' or 'throws'";
             return Err(Diagnostic::error(at, text));
         }
-        if self.mutating && name != "subscript" {
+        if self.mutating && what == "property" {
             return Err(Diagnostic::error(at, "a setter beside a 'mutating get' is not supported yet"));
         }
         Ok(())
@@ -7394,6 +7427,20 @@ impl Effects {
             f.kind = if f.kind == FuncKind::StaticGetter { FuncKind::Static } else { FuncKind::Normal };
         }
     }
+}
+
+/// Starts the name of what stores a `lazy` property, as in Swift.
+pub const LAZY: &str = "$__lazy_storage_$_";
+
+/// Makes the accessor `f` of the property `x`, whose getter changes the value,
+/// that of the subscript `[$get_x: 0]`, for which all of this works.
+/// (`rewrite_getter` in sema/effects.rs makes `v.x` that.)
+fn place_accessor(f: &mut FuncDecl) {
+    let label = Some(format!("{GETTER}{}", f.name));
+    let ty = TypeRef { kind: TypeRefKind::Name("Int".into()), span: f.name_span };
+    f.params.insert(0, Param { label, ..new_value("_".into(), ty, f.name_span) });
+    f.name = "subscript".into();
+    subscript_function(f, false, false, &[]);
 }
 
 /// Starts the name of the method for a getter that throws, waits or changes

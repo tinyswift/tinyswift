@@ -3860,7 +3860,7 @@ impl<'a> Gen<'a> {
                 let info = &self.checked.structs[id.0 as usize];
                 info.fields.iter().for_each(|f| self.out.push_str(&hash_decl(f.ty)));
                 let mut body = String::from("    uint64_t h = 0x9e3779b97f4a7c15ull;\n");
-                for f in &info.fields {
+                for f in info.fields.iter().filter(|f| !f.name.starts_with(crate::parser::LAZY)) {
                     let hv = hash_c(f.ty, &format!("v.{}", field(&f.name)));
                     writeln!(body, "    h = ts_mix(h ^ {hv});").unwrap();
                 }

@@ -111,7 +111,10 @@ extension Checker {
         guard let owner = memberOwner(t), takesFunctionSubscript(owner, index) else {
             return nil
         }
-        let call = Expr.call(.method(base, "subscript"), subscriptArgs(index)).placed(access.at, end: access.place.end)
+        let args = subscriptArgs(index)
+        let isProperty = args[0].label.hasPrefix(getterPrefix)
+        let call = Expr.call(.method(base, "subscript"), args)
+            .placed(access.at, isProperty ? access.nameAt : noPlace, end: access.place.end)
         if builtinSelf(owner) != nil {
             // A built-in type has subscripts of its own.
             var trial = self
@@ -146,7 +149,7 @@ extension Checker {
     // `x[k]` as a call, if it means a subscript that is a function.
     func subscriptCall(_ e: Expr) -> Expr? {
         var trial = self
-        guard functionSubscripts, let e = try? trial.withTypes(e), case .subscriptExpr(let base, let index) = e.kind else {
+        guard functionSubscripts, let e = try? trial.withTypes(placedGetter(e)), case .subscriptExpr(let base, let index) = e.kind else {
             return nil
         }
         if let call = trial.staticSubscript(e) {
@@ -167,7 +170,7 @@ extension Checker {
     // What `target op value` calls if `target` is a subscript that is a
     // function.
     mutating func setFunctionSubscript(_ target: Expr, _ op: String, _ value: Expr) throws -> Expr? {
-        let target = try withTypes(target)
+        let target = try withTypes(placedGetter(target))
         guard let settable = settableSubscript(target) else {
             return nil
         }
@@ -185,12 +188,13 @@ extension Checker {
 
     // The call that gives such a subscript, `target`, the value `new`.
     mutating func subscriptSet(_ target: Expr, _ new: Expr) throws -> Expr {
-        guard case .subscriptExpr(let base, let index) = try withTypes(target).kind else {
+        guard case .subscriptExpr(let base, let index) = try withTypes(placedGetter(target)).kind else {
             return target
         }
         var args = subscriptArgs(index)
         args.append(Arg(label: "newValue", value: new))
         let receiver = subscriptedType(base).map { Expr.name($0).placed(like: base) } ?? base
-        return Expr.call(.method(receiver, subscriptSetter), args).placed(target.at, end: target.end)
+        return Expr.call(.method(receiver, subscriptSetter), args)
+            .placed(target.at, args[0].label.hasPrefix(getterPrefix) ? target.nameAt : noPlace, end: target.end)
     }
 }

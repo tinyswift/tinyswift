@@ -377,6 +377,13 @@ extension Lower {
         return no
     }
 
+    // Goes on where the condition that `make` gives for a name of `v` holds.
+    func tested(_ p: Pattern, _ v: Val, _ make: (Expr) -> Expr) throws -> [Edge] {
+        let name = "$match\(f.env.count)_\(p.at)"
+        try declare(name, v, false)
+        return try test(make(Expr.name(name).placed(p.at, end: p.end)))
+    }
+
     // Tests `v` against `p`: goes on where it matches.
     func pattern(_ p: Pattern, _ v: Val, _ bound: inout [Bound]) throws -> [Edge] {
         switch p.kind {
@@ -416,6 +423,9 @@ extension Lower {
                 let some = isSome(v)
                 return [branch(op("Bool", "not %\(some)"))]
             }
+            if c.matchedByOperator(e, v.ty) {
+                return try tested(p, v) { c.matchTest(e, $0) }
+            }
             if let inner = optionalInner(v.ty), same(try c.expr(e, isLiteral(e) ? inner : v.ty), inner) {
                 return try pattern(Pattern(kind: .optionalSome(p), at: p.at, end: p.end), v, &bound)
             }
@@ -424,6 +434,9 @@ extension Lower {
             drop(x)
             return [branch(same)]
         case .range(let lo, let hi, let closed):
+            if same(v.ty, scalarType) {
+                return try tested(p, v) { rangeTest(lo, hi, closed, $0) }
+            }
             var no: [Edge] = []
             for (b, o) in [(lo, ">="), (hi, closed ? "<=" : "<")] where !isNoBound(b) {
                 let x = Val(id: v.id, ty: v.ty)

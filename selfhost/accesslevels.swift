@@ -399,12 +399,28 @@ final class AccessRules {
     }
 }
 
+func isSetter(_ sig: Sig) -> Bool {
+    return sig.kind == "setter" || plain(sig.name) == subscriptSetter
+}
+
+// The name of the member that `sig` is of.
+func memberShown(_ sig: Sig) -> String {
+    if let l = sig.labels.first, l.hasPrefix(getterPrefix) {
+        return String(l.dropFirst(getterPrefix.count))
+    }
+    return isSetter(sig) && sig.kind != "setter" ? "subscript" : sig.name
+}
+
 func setterError(_ name: String, _ place: Int, _ verb: String) -> CheckError {
     var what = "cannot use mutating member on immutable value"
     if verb == "assign to" {
         what = "cannot assign to property"
     } else if verb == "pass immutable" {
         what = "cannot pass immutable value as inout argument"
+    }
+    if plain(name) == "subscript" {
+        what = verb == "assign to" ? "cannot assign through subscript" : what
+        return CheckError(message: "\(what): subscript setter is inaccessible", at: place)
     }
     return CheckError(message: "\(what): '\(plain(name))' setter is inaccessible", at: place)
 }
@@ -760,13 +776,13 @@ extension Checker {
         var level = access.level(sig.decl)
         if sig.kind == "init" {
             level = access.initLevel(sig.decl, sig.labels, typePlaces[sig.owner] ?? noPlace)
-        } else if sig.kind == "setter" {
+        } else if isSetter(sig) {
             level = access.mark(sig.decl).set
         }
         guard let hidden = access.hidden(sig.decl, level, at) else {
             return nil
         }
-        if sig.kind != "setter" && isRequired(sig.owner, sig.kind, sig.name, sig.labels, at) {
+        if !isSetter(sig) && isRequired(sig.owner, sig.kind, sig.name, sig.labels, at) {
             return nil
         }
         return hidden
@@ -788,10 +804,10 @@ extension Checker {
         }
         if sig.kind == "init" {
             useInit(sig.owner, sig.decl, level, nil, place)
-        } else if sig.kind == "setter" {
-            access.note(place, setterError(sig.name, place, "assign to"))
+        } else if isSetter(sig) {
+            access.note(place, setterError(memberShown(sig), place, "assign to"))
         } else {
-            access.note(place, access.inaccessibleMember(sig.name, level, sig.decl))
+            access.note(place, access.inaccessibleMember(memberShown(sig), level, sig.decl))
         }
     }
 

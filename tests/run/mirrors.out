@@ -1,0 +1,87 @@
+Mirror for Point struct 3 -1
+   x 1
+   name p
+   tags ["a", "b"]
+Mirror for Dog class 4 1
+   name Rex
+   $__lazy_storage_$_late nil
+   friend nil
+   other Optional(mirrors.Dog)
+Mirror for Dog class 4 1
+   name Rex
+   $__lazy_storage_$_late nil
+   friend nil
+   other Optional(mirrors.Dog)
+Mirror for Shape enum 0 -1
+Mirror for Shape enum 1 -1
+   circle 2.0
+Mirror for Shape enum 1 -1
+   rect (w: 1, h: 2)
+Mirror for Shape enum 1 -1
+   pair (1, "z")
+Mirror for Int nil 0 -1
+Mirror for String nil 0 -1
+Mirror for Array<Int> collection 2 -1
+   - 1
+   - 2
+Mirror for Dictionary<String, Double> dictionary 1 -1
+   - (key: "k", value: 1.5)
+Mirror for (Int, b: String) tuple 2 -1
+   .0 1
+   b t
+Mirror for Optional<Int> optional 1 -1
+   some 3
+Mirror for Temp struct 1 -1
+   c 1.5
+Mirror for Own struct 2 -1
+   one 1
+   two 2
+Mirror for Range<Int> nil 2 -1
+   lowerBound 1
+   upperBound 4
+Mirror for Set<Int> set 1 -1
+   - 7
+b true
+▿ mirrors.Point
+  - x: 1
+  - name: "p"
+  ▿ tags: 2 elements
+    - "a"
+    - "b"
+▿ dog: mirrors.Dog #0
+  ▿ super: mirrors.Animal
+    - legs: 4
+  - name: "Rex"
+  - $__lazy_storage_$_late: nil
+  - friend: nil
+  ▿ other: Optional(mirrors.Dog)
+    ▿ some: mirrors.Dog #0
+▿ 3 elements
+  - mirrors.Shape.dot
+  ▿ mirrors.Shape.circle
+    - circle: 2.0
+  ▿ mirrors.Shape.rect
+      (1 child)
+▿ (2 elements)
+  - .0: 1
+  - b: "t"
+▿ 1 key/value pair
+  ▿ (2 elements)
+    - key: "k"
+    ▿ value: 2 elements
+      - 1
+      - 2
+▿ Optional(3)
+  - some: 3
+▿ 1.5C
+  - c: 1.5
+- "s"
+  - n: 7
+▿ mirrors.Point
+  - x: 1
+  - name: "p"
+  ▹ tags: 2 elements
+▿ mirrors.Own
+  - one: 1
+  - two: "2"
+ Own

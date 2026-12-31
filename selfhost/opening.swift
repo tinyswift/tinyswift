@@ -67,6 +67,9 @@ struct Doing {
 }
 
 // `text` as declarations of functions, with `callee` for the name `__callee`.
+// Starts what that takes for the hidden name of a `lazy` property.
+let lazyName = "__lazy_name_"
+
 func openedFunctions(_ text: String, _ callee: String) throws -> [FuncDecl] {
     let chars = Array(text)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false, library: true)
@@ -74,6 +77,8 @@ func openedFunctions(_ text: String, _ callee: String) throws -> [FuncDecl] {
     for k in 0..<tokens.count {
         if case .ident("__callee") = tokens[k].tok {
             tokens[k] = renamed(tokens[k], .ident(callee))
+        } else if case .ident(let n) = tokens[k].tok, n.hasPrefix(lazyName) {
+            tokens[k] = renamed(tokens[k], .ident(lazyPrefix + n.dropFirst(lazyName.count)))
         }
     }
     var parser = Parser(toks: try parserTokens(tokens), pos: 0)
@@ -202,6 +207,7 @@ extension Checker {
     // `any P` so far. Whether that made any function.
     mutating func fillWitnesses() throws -> Bool {
         widenHeld()
+        try askForMirrors()
         var some = false
         for n in 0..<erased.opened.count {
             let o = erased.opened[n]
@@ -209,6 +215,9 @@ extension Checker {
                 var bound = o.names
                 bound["__X"] = t
                 try instantiateExtended(t)
+                if erased.calls[display(o.any) + " " + mirrorOf] == n {
+                    _ = try mirrorFunction(t)
+                }
                 let sig = try instance(o.decl, bound, nil, noPlace)
                 erased.opened[n].done.append((t, sig.symbol))
                 some = true
