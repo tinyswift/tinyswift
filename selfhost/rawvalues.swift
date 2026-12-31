@@ -139,7 +139,9 @@ func expandRawEnum(_ tokens: inout [Token], _ start: Int) throws {
     if (!known && values.isEmpty) || cases.isEmpty {
         return
     }
-    if raw == "Bool" {
+    // (An extension can make it take such literals.)
+    let extended = tokens.indices.contains { wordText(tokens, $0) == "extension" && wordText(tokens, $0 + 1) == "Bool" }
+    if raw == "Bool" && !extended {
         throw ParseError(
             message: "raw type 'Bool' is not expressible by a string, integer, or floating-point literal",
             at: tokens[start + 3].at, end: tokens[start + 3].end)

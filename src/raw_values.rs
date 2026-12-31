@@ -111,7 +111,9 @@ fn expand_enum(tokens: &mut Vec<Token>, start: usize) -> Result<()> {
     if !known && values.is_empty() || cases.is_empty() {
         return Ok(());
     }
-    if raw == "Bool" {
+    // (An extension can make it take such literals.)
+    let extended = |w: &[Token]| word(Some(&w[0])) == "extension" && word(Some(&w[1])) == "Bool";
+    if raw == "Bool" && !tokens.windows(2).any(extended) {
         let message = "raw type 'Bool' is not expressible by a string, integer, or floating-point literal";
         return Err(Diagnostic::error(tokens[start + 3].span, message));
     }

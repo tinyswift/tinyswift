@@ -9595,6 +9595,7 @@ test/decl/class/effectful_properties.swift:78
 test/decl/class/effectful_properties.swift:90
 test/decl/class/nonoverride.swift:3
 test/decl/enum/bool_raw_value.swift:14
+test/decl/enum/bool_raw_value.swift:2
 test/decl/enum/bool_raw_value.swift:26
 test/decl/enum/bool_raw_value.swift:8
 test/decl/enum/enumtest.swift:114

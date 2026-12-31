@@ -273,6 +273,10 @@ def needed(roots, pool, everything=False):
                 else:
                     # A built-in type: what it conforms to matters, too.
                     wanted = bool(e.members & uses) or e.extends in uses and bool(e.adopts & present)
+                    # An enum's raw type can only be a literal's type through it.
+                    if any(n.startswith("ExpressibleBy") for n in e.adopts):
+                        raw = re.compile(rf"\benum\s+\w+\s*:\s*{re.escape(e.extends)}\b")
+                        wanted = wanted or any(raw.search(d.code) for d in pool if id(d) in chosen)
                 if wanted:
                     chosen.add(id(e))
                     todo.append(e)

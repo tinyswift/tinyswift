@@ -4128,13 +4128,17 @@ impl Parser {
     }
 
     /// A protocol in a conformance list: `@unchecked Sendable` is
-    /// `Sendable`, noted in `unchecked`.
+    /// `Sendable`, noted in `unchecked`. (`@retroactive` says that the type
+    /// and the protocol are another module's, which changes nothing.)
     fn protocol_name(&mut self) -> Result<(String, Span)> {
         if matches!(self.peek(), Tok::Ident(a) if a == "@unchecked")
             && matches!(self.peek_at(1), Tok::Ident(p) if p == "Sendable")
         {
             self.bump();
             self.unchecked = true;
+        }
+        if matches!(self.peek(), Tok::Ident(a) if a == "@retroactive") {
+            self.bump();
         }
         let (written, span) = self.ident("protocol name")?;
         Ok((self.unaliased(written), span))

@@ -3647,6 +3647,10 @@ struct Parser {
             _ = bump()
             unchecked = true
         }
+        // (The type and the protocol are another module's: it changes nothing.)
+        if isIdent("@retroactive") {
+            _ = bump()
+        }
         return unaliased(try identName("protocol name"))
     }
 
