@@ -442,6 +442,9 @@ extension Checker {
             if source.buffers {
                 names.append("buffers")
             }
+            if foundation {
+                names.append("dataCollection")
+            }
         }
         if conformsToNumbers(source.items) {
             names.append("arithmetic")
@@ -791,7 +794,7 @@ extension Checker {
         guard case .function(_, let r, let effects) = try closure(body, nil) else {
             return nil
         }
-        let throwing = effects.hasSuffix("throws")
+        let throwing = throwsIn(effects)
         if case .void = r {
             return .named(throwing ? "__ThrowingVoidTask" : "__VoidTask")
         }
@@ -827,10 +830,47 @@ extension Checker {
 
     // `deadline + .seconds(1)` for `deadline += .seconds(1)`.
     mutating func clockSum(_ target: Expr, _ op: String, _ value: Expr) -> Expr? {
-        if (op != "+=" && op != "-=") || !isClockInstant(target) {
+        if (op != "+=" && op != "-=") || !isMoment(target) {
             return nil
         }
         return Expr(kind: .binary(op == "+=" ? "+" : "-", target, value)).placed(target.at, end: value.end)
+    }
+
+    // Whether `t` is Foundation's `Date`.
+    func isDate(_ t: Ty) -> Bool {
+        return same(t, .named("Date")) && isLibraryType("Date")
+    }
+
+    // Whether `e` is a time that `+=` moves with the library's `+`.
+    mutating func isMoment(_ e: Expr) -> Bool {
+        guard plainExpr(e), let t = try? expr(e, nil) else {
+            return false
+        }
+        return isClockInstant(t) || isDate(t)
+    }
+
+    // `(1...9).contains(x)` for an `x` of another type than `Int`: the range
+    // with bounds of that type, or nil.
+    mutating func literalBounds(_ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String]) -> Expr? {
+        if name != "contains" || labels != [""] || !isLiteralRange(recv) || !plainExpr(args[0].value) {
+            return nil
+        }
+        guard let t = try? expr(args[0].value, nil), isNumeric(t), !same(t, .int) else {
+            return nil
+        }
+        var range = recv
+        while case .paren(let inner) = range.kind {
+            range = inner
+        }
+        guard case .call(let make, let bounds) = range.kind else {
+            return nil
+        }
+        var new: [Arg] = []
+        for b in bounds {
+            let type = TypeRef.name(display(t)).placed(b.value.at, end: b.value.end)
+            new.append(unlabeled(Expr(kind: .cast(b.value, "as", type)).placed(like: b.value)))
+        }
+        return Expr.call(make, new).placed(like: recv)
     }
 
     mutating func isClockInstant(_ e: Expr) -> Bool {
@@ -1078,24 +1118,36 @@ extension Checker {
         return try redirectValue(.name(make), [unlabeled(source)], nil)
     }
 
-    // `Int.random(in: a..<b)`, `Double.random(in: r)`, `Bool.random()`.
+    // `Int.random(in: a..<b)`, `Double.random(in: r)`, `Bool.random()`, with
+    // `using: &generator` or not.
     mutating func random(_ type: String, _ args: [Arg], _ labels: [String]) throws -> Ty? {
-        if type == "Bool" && args.isEmpty {
-            return .bool
+        let known = param(type) ?? numericByName(type)
+        if type == "Bool" || known.map({ same($0, .bool) }) == true {
+            if args.isEmpty {
+                return type == "Bool" ? .bool : try redirect(.name("__tsRandomBool"), [], nil)
+            }
+            return labels == ["using"] ? try redirect(.name("__tsRandomBool"), args, nil) : nil
         }
-        if (type != "Int" && type != "Double") || labels != ["in"] {
+        guard let n = known, isNumeric(n), labels == ["in"] || labels == ["in", "using"] else {
             return nil
         }
-        if case .call(.name(let r), let bounds) = args[0].value.kind, r == "__tsRange" || r == "__tsClosedRange",
-            bounds.count == 2
+        let isInt = same(n, .int)
+        let isDouble = same(n, .double)
+        if args.count == 1, isInt || isDouble, case .call(.name(let r), let bounds) = args[0].value.kind,
+            r == "__tsRange" || r == "__tsClosedRange", bounds.count == 2
         {
-            let f = type == "Int" ? "__tsRandomInt" : "__tsRandomDouble"
+            let f = isInt ? "__tsRandomInt" : "__tsRandomDouble"
             return try redirect(.name(f), bounds + [unlabeled(.bool(r == "__tsClosedRange"))], nil)
         }
-        if type == "Int" {
-            return try redirect(.name("__tsRandomIntIn"), withoutLabels(args), nil)
+        var f = "__tsRandomIn"
+        if isInt && args.count == 1 {
+            f = "__tsRandomIntIn"
+        } else if isDouble {
+            f = "__tsRandomDoubleIn"
+        } else if same(n, .sized("Float")) {
+            f = "__tsRandomFloatIn"
         }
-        return nil
+        return try redirect(.name(f), [unlabeled(args[0].value)] + [Arg](args.dropFirst()), n)
     }
 
     // Calls by name that stand for library calls, or nil.
@@ -1189,9 +1241,6 @@ extension Checker {
 
     // Foundation's initializers of `Data` and `String`.
     mutating func foundationCall(_ n: String, _ args: [Arg], _ labels: [String]) throws -> Ty? {
-        if n == "Data" && labels == [""], case .member(let text, "utf8") = args[0].value.kind {
-            return try redirect(.name("Data"), [Arg(label: "_string", value: text)], nil)
-        }
         if n == "String" && labels == ["data", "encoding"] {
             return try redirect(.name("__tsStringFromData"), [unlabeled(args[0].value)], nil)
         }
@@ -1426,7 +1475,7 @@ extension Checker {
         guard case .function(_, let r, let effects) = t else {
             return nil
         }
-        if effects.hasSuffix("throws") {
+        if throwsIn(effects) {
             try tryMarked(anyError)
         }
         return r
@@ -1438,7 +1487,7 @@ extension Checker {
             return c.throws || blockThrows(c.body)
         }
         if plainExpr(f), let t = try? expr(f, nil), case .function(_, _, let effects) = t {
-            return effects.hasSuffix("throws")
+            return throwsIn(effects)
         }
         return false
     }
@@ -1788,7 +1837,7 @@ let sharedHandles = [
     "__AsyncLet", "__VoidAsyncLet", "__ThrowingAsyncLet", "__ThrowingVoidAsyncLet", "Task", "__VoidTask",
     "__ThrowingTask", "__ThrowingVoidTask", "__Continuation", "__VoidContinuation", "__ThrowingContinuation",
     "__VoidThrowingContinuation", "AsyncStream", "__AsyncStreamContinuation", "AsyncThrowingStream",
-    "__AsyncThrowingStreamContinuation", "Mutex",
+    "__AsyncThrowingStreamContinuation", "Mutex", "Atomic",
 ]
 
 // Concurrency: `async let` and `Sendable`.

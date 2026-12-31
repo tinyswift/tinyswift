@@ -20,6 +20,26 @@ func __Integer_multipliedReportingOverflow<T: FixedWidthInteger>(_ x: T, by y: T
     }
     return (product, product / y != x)
 }
+func __Integer_multipliedFullWidth<T: FixedWidthInteger>(_ x: T, by y: T) -> (high: T, low: T.Magnitude) {
+    if T.bitWidth < 64 {
+        let product = T.min < 0 ? Int64(x) &* Int64(y) : Int64(truncatingIfNeeded: UInt64(x) &* UInt64(y))
+        return (T(truncatingIfNeeded: product >> T.bitWidth), T.Magnitude(truncatingIfNeeded: product))
+    }
+    // By halves of 32 bits.
+    let (a, b) = (UInt64(truncatingIfNeeded: x), UInt64(truncatingIfNeeded: y))
+    let mask: UInt64 = 0xffff_ffff
+    let low = (a & mask) * (b & mask)
+    let middle = (a >> 32) * (b & mask) + (low >> 32)
+    let other = (a & mask) * (b >> 32) + (middle & mask)
+    var high = (a >> 32) * (b >> 32) + (middle >> 32) + (other >> 32)
+    if x < 0 {
+        high = high &- b
+    }
+    if y < 0 {
+        high = high &- a
+    }
+    return (T(truncatingIfNeeded: high), T.Magnitude(truncatingIfNeeded: a &* b))
+}
 func __Integer_dividedReportingOverflow<T: FixedWidthInteger>(_ x: T, by y: T) -> (partialValue: T, overflow: Bool) {
     if y == 0 || (T.min < 0 && y == 0 &- 1 && x == T.min) {
         return (x, true)

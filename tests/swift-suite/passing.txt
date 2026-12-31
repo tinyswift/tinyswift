@@ -557,6 +557,7 @@ test/CircularReferences/protocols.swift:8
 test/Compatibility/local_types.swift:3
 test/Compatibility/stdlib_generic_typealiases.swift:17
 test/Compatibility/stdlib_generic_typealiases.swift:3
+test/Concurrency/Runtime/async_let_fibonacci.swift
 test/Concurrency/Runtime/async_let_throw_completion_order.swift
 test/Concurrency/Runtime/async_let_throws.swift
 test/Concurrency/Runtime/async_parameter_pack.swift
@@ -6884,6 +6885,8 @@ test/SILGen/dynamic_callable_attribute.swift:63
 test/SILGen/dynamic_self_reabstraction.swift:3
 test/SILGen/dynamic_self_reabstraction.swift:5
 test/SILGen/error_type_substitution.swift:3
+test/SILGen/error_type_substitution.swift:5
+test/SILGen/error_type_substitution.swift:8
 test/SILGen/existential_erasure_mutating_covariant_self.swift:15
 test/SILGen/existential_erasure_mutating_covariant_self.swift:22
 test/SILGen/existential_erasure_mutating_covariant_self.swift:24
@@ -6940,6 +6943,7 @@ test/SILGen/inherit_initializers.swift:86
 test/SILGen/internal_protocol_refines_public_protocol_with_public_default_implementation.swift:10
 test/SILGen/internal_protocol_refines_public_protocol_with_public_default_implementation.swift:3
 test/SILGen/internal_protocol_refines_public_protocol_with_public_default_implementation.swift:8
+test/SILGen/issue-77295.swift:4
 test/SILGen/lifetime_nonmutating_address_only.swift:16
 test/SILGen/lifetime_nonmutating_address_only.swift:5
 test/SILGen/lifetime_nonmutating_address_only.swift:6
@@ -7213,6 +7217,7 @@ test/SILOptimizer/consume_operator_nonlocalmemory.swift:9
 test/SILOptimizer/consume_operator_reinit_in_defer.swift:10
 test/SILOptimizer/consume_operator_reinit_in_defer.swift:3
 test/SILOptimizer/consume_operator_reinit_in_defer.swift:5
+test/SILOptimizer/cowarray_opt_crash.swift
 test/SILOptimizer/definite-init-try-in-self-init-argument.swift:10
 test/SILOptimizer/definite-init-try-in-self-init-argument.swift:3
 test/SILOptimizer/definite-init-try-in-self-init-argument.swift:8
@@ -12213,6 +12218,7 @@ test/expr/closure/single_expr_ifdecl.swift:83
 test/expr/closure/single_expr_ifdecl.swift:95
 test/expr/closure/single_expr_ifdecl.swift:97
 test/expr/closure/single_expr_ifdecl.swift:99
+test/expr/closure/typed_throws.swift:11
 test/expr/closure/typed_throws.swift:3
 test/expr/closure/typed_throws.swift:7
 test/expr/conversions/RawRepresentable_fixits.swift:18
@@ -12919,6 +12925,8 @@ test/stdlib/Character.swift:literal
 test/stdlib/Character.swift:sizeof
 test/stdlib/Character.swift:utf6/16/unicodescalar_views
 test/stdlib/CharacterProperties.swift:ASCII_queries
+test/stdlib/CharacterProperties.swift:Casing
+test/stdlib/CharacterProperties.swift:Hex_queries
 test/stdlib/CharacterProperties.swift:Newline
 test/stdlib/CharacterProperties.swift:Numbers
 test/stdlib/CharacterProperties.swift:Punctuation
@@ -12930,6 +12938,24 @@ test/stdlib/DictionaryTraps.swift:RemoveInvalidIndex2
 test/stdlib/DictionaryTraps.swift:RemoveInvalidIndex3
 test/stdlib/DictionaryTraps.swift:RemoveInvalidIndex4
 test/stdlib/DictionaryUnchecked.swift:noCseOnInit
+test/stdlib/Diffing.swift:Change_validator_rejects_bad_associations
+test/stdlib/Diffing.swift:Compile-time_test_of_hashable_conformance
+test/stdlib/Diffing.swift:Diff_reversal_demo_code
+test/stdlib/Diffing.swift:Diffing_empty_collections
+test/stdlib/Diffing.swift:Empty_diffs_have_sane_behaviour
+test/stdlib/Diffing.swift:Enumeration_order_is_safe
+test/stdlib/Diffing.swift:Exhaustive_edge_case_tests_for_the_change_validator
+test/stdlib/Diffing.swift:Exhaustive_testing_for_equatable_conformance
+test/stdlib/Diffing.swift:Fast_applicator_boundary_conditions
+test/stdlib/Diffing.swift:Fast_applicator_error_boundary_condition_insert_beyond_end
+test/stdlib/Diffing.swift:Fast_applicator_error_boundary_condition_insert_beyond_end_after_non-tail_removal
+test/stdlib/Diffing.swift:Fast_applicator_error_boundary_condition_insert_beyond_end_after_tail_removal
+test/stdlib/Diffing.swift:Fast_applicator_error_boundary_condition_remove_at_endIndex
+test/stdlib/Diffing.swift:Fast_applicator_error_condition
+test/stdlib/Diffing.swift:Happy_path_tests_for_the_change_validator
+test/stdlib/Diffing.swift:Move_inference
+test/stdlib/Diffing.swift:Naive_application_by_enumeration
+test/stdlib/Diffing.swift:Three_way_merge
 test/stdlib/Error.swift:test_dealloc_empty_error_box
 test/stdlib/Filter.swift:chained_filter_order
 test/stdlib/FixedPointTruncation.swift
@@ -12964,7 +12990,6 @@ test/stdlib/PrintDiagnostics.swift:3
 test/stdlib/PrintDiagnostics.swift:5
 test/stdlib/PrintDiagnostics.swift:6
 test/stdlib/PrintDiagnostics.swift:8
-test/stdlib/Random.swift:19
 test/stdlib/RangeTraps.swift:CountablePartialRangeFrom
 test/stdlib/RangeTraps.swift:OutOfRange
 test/stdlib/RangeTraps.swift:fromNaN

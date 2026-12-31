@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 13,794 | 3,693 | 260 |
-| Unit tests of the standard library | 224 | 705 | 1 |
-| Programs whose output is checked | 88 | 137 | 8 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 13,797 | 3,690 | 260 |
+| Unit tests of the standard library | 244 | 685 | 1 |
+| Programs whose output is checked | 90 | 134 | 9 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -66,8 +66,6 @@ The features that Swift's tests use most and tinyswift lacks:
 * **Types:** `C.Type` values for a class with subclasses (`type(of:)` works
   for what is in an `Any` or `any P`), generic functions that use the
   variables of the function around them.
-* **Errors:** closures and function types with a type of error
-  (`() throws(E) -> T`).
 * **Protocols:** arrays as an `any Collection`.
 * **Declarations:** macros; several property wrappers on one variable, and
   wrappers of parameters; result builders whose `buildEither` has a type

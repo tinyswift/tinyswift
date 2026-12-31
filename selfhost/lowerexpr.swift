@@ -1455,7 +1455,11 @@ extension Lower {
             single = false
         }
         let (types, inouts) = splitInouts(params)
-        try closureBody(name, names, types, inouts, ret, x.body, single, -1, x.params.map { $0.type })
+        var error: Ty? = nil
+        if case .function(_, _, let effects) = t {
+            error = errorIn(effects)
+        }
+        try closureBody(name, names, types, inouts, ret, x.body, single, -1, x.params.map { $0.type }, error: error)
         if x.mainActor {
             out[out.count - 1].needsMain = true
         }
@@ -1495,7 +1499,7 @@ extension Lower {
     // the closure's object, which `itself` (a local function) is known by.
     func closureBody(
         _ name: String, _ names: [String], _ params: [Ty], _ inouts: [Bool], _ ret: Ty, _ body: [Stmt], _ single: Bool,
-        _ itself: Int, _ written: [TypeRef?] = []
+        _ itself: Int, _ written: [TypeRef?] = [], error: Ty? = nil
     ) throws {
         let outer = f
         outers.append(outer)
@@ -1505,6 +1509,9 @@ extension Lower {
         f.isClosure = true
         f.base = scopes.count
         f.ret = ret
+        if let e = error, case .named = e {
+            f.errorType = e
+        }
         let savedRet = c.ret
         let savedInit = c.inInit
         let savedDirect = c.direct

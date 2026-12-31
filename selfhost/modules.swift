@@ -1689,6 +1689,7 @@ final class Resolver {
                 new.params.append(Param(name: p.name, type: try maybeType(p.type), at: p.at))
             }
             new.ret = try maybeType(c.ret)
+            new.error = try maybeType(c.error)
             for n in c.captureNames {
                 declare(n)
             }

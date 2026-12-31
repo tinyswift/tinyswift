@@ -1,0 +1,12 @@
+[closures_typed_by_results.Shape.circle(1), closures_typed_by_results.Shape.circle(2)]
+[closures_typed_by_results.Shape.dot, closures_typed_by_results.Shape.circle(1), closures_typed_by_results.Shape.circle(2)]
+[3, 4] 2
+[closures_typed_by_results.Shape.circle(1), closures_typed_by_results.Shape.dot, closures_typed_by_results.Shape.circle(1)]
+[closures_typed_by_results.Shape.circle(5), closures_typed_by_results.Shape.circle(7)]
+[closures_typed_by_results.Shape.circle(1), closures_typed_by_results.Shape.circle(3)]
+[closures_typed_by_results.Shape.circle(1), closures_typed_by_results.Shape.circle(2)]
+[127, 127]
+[closures_typed_by_results.Shape.circle(4)]
+20 true
+2 true
+[closures_typed_by_results.Shape.dot, closures_typed_by_results.Shape.circle(1), closures_typed_by_results.Shape.dot, closures_typed_by_results.Shape.circle(2)]

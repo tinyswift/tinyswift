@@ -86,7 +86,7 @@ pub(super) fn uses_generics(t: &TypeRef) -> bool {
         TypeRefKind::Optional(t, _) | TypeRefKind::Array(t) | TypeRefKind::Member(t, _) => uses_generics(t),
         TypeRefKind::Dict(k, v) => uses_generics(k) || uses_generics(v),
         TypeRefKind::Tuple(all) => all.iter().any(|(_, t)| uses_generics(t)),
-        TypeRefKind::Func(ps, r, ..) => ps.iter().any(uses_generics) || uses_generics(r),
+        TypeRefKind::Func(ps, r, .., e) => ps.iter().chain([&**r]).chain(e.as_deref()).any(uses_generics),
         TypeRefKind::Existential(_, same) => constraints::same_types(same).any(uses_generics),
         TypeRefKind::Name(_) | TypeRefKind::Opaque(..) => false,
     }
@@ -290,7 +290,7 @@ impl Checker {
             TypeRefKind::Tuple(es.into_iter().map(|(l, t)| (l, *go(t))).collect())
         } else if let Some((ps, r)) = t.func_parts() {
             let ps = ps.into_iter().map(|p| *go(p)).collect();
-            TypeRefKind::Func(ps, go(r), t.func_throws(), t.func_is_async())
+            TypeRefKind::Func(ps, go(r), t.func_throws(), t.func_is_async(), t.func_error().map(go))
         } else if let Some(ps) = t.existential_protos() {
             TypeRefKind::Existential(ps.into_iter().map(|p| (p, span)).collect(), Vec::new())
         } else if let Some((p, mutable)) = t.pointer_info() {

@@ -323,13 +323,23 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ `Double` `rounded()`/`rounded(_:)`, `squareRoot()`,
   `truncatingRemainder(dividingBy:)`, `isNaN`/`isInfinite`/`isFinite`/
   `isZero`, `magnitude`, `description`; `Int` `isMultiple(of:)`,
-  `signum()`, `quotientAndRemainder(dividingBy:)`, `String(n, radix:)`;
+  `signum()`, `quotientAndRemainder(dividingBy:)`, `String(n, radix:)` of every kind of integer;
   Foundation's `floor`, `ceil`, `round`, `sqrt`, `pow`, `sin`, ... (in Wasm
   only those with instructions: `floor`, `ceil`, `round`, `trunc`, `sqrt`).
 * ✅ Random numbers (`Int.random(in:)`, `Double.random(in:)`,
   `Bool.random()`, `randomElement()`, `shuffled()`, `shuffle()`; splitmix64
   seeded from the clock), `split(separator:maxSplits:omittingEmptySubsequences:)`
   and `split(whereSeparator:)`.
+* ✅ `RandomNumberGenerator`: with a generator of the program, `random(in:using:)`,
+  `shuffle(using:)` and the others give the same numbers as in Swift.
+  `multipliedFullWidth(by:)`, and `T.Magnitude` in generic code.
+* ✅ Errors with a type in function types and closures (`() throws(E) -> T`),
+  also where a generic function works out `E`; `throws(Never)` cannot throw.
+* ✅ Foundation's `Data` holds bytes: slices that keep their indices, base64,
+  everything a collection has, and base64 text in JSON.
+* ✅ `CollectionDifference` (`difference(from:)`, `applying`,
+  `inferringMoves`), and what a `Character` is (`isSymbol`,
+  `isCurrencySymbol`, `hexDigitValue`, ...).
 * ✅ `Hasher`, `hash(into:)` and `hashValue`: types can write their own, and
   use enums with payloads, optionals, arrays, dictionaries and classes as
   keys. The compiler clones the hash function per type, so keys that do not
@@ -854,8 +864,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   threads share.
 * ✅ `Mutex` (`import Synchronization`): `withLock` gives its closure the
   value in the mutex, one thread at a time. Tasks started inside it begin
-  once the lock is free again. (`withLockIfAvailable` and `Atomic` are
-  not there yet.)
+  once the lock is free again. `Atomic` values of numbers and
+  `Bool` have the operations of Swift; every ordering is the strongest one
+  here. (`withLockIfAvailable` is not there yet.)
 * ✅ The design of tasks on several CPU cores:
   * **What runs in parallel** is what Swift runs off the main actor: task
     group children and `async let`, then `Task.detached` and tasks started
@@ -1096,7 +1107,8 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     written by hand with `CodingKey` and containers
     (`src/sema/codable.swift`), Foundation's `JSONEncoder` (`.sortedKeys`,
     `.prettyPrinted`, `.withoutEscapingSlashes`, snake case keys) and
-    `JSONDecoder`, `Data`, `T.self`.
+    `JSONDecoder`, `Data`, `T.self`. Dates in JSON have Foundation's
+    strategies, and `UUID` and `ISO8601DateFormatter` are there too.
 * ✅ Embedded examples (`examples/embedded`): Swift's `_Volatile` module
   (`VolatileMappedRegister<UIntN>` load/store, volatile C accesses),
   complete Cortex-M3 firmware that runs under QEMU in CI (`print` goes to

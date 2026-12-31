@@ -1019,3 +1019,60 @@ func __tsRawAllocate(byteCount: Int, alignment: Int) -> UnsafeMutableRawPointer 
 func __tsStride<T>(_ p: UnsafePointer<T>) -> Int {
     return Int(bitPattern: UnsafeRawPointer(p + 1)) - Int(bitPattern: UnsafeRawPointer(p))
 }
+func __Character_get_isWholeNumber(_ c: Character) -> Bool {
+    return c.wholeNumberValue != nil
+}
+func __Character_get_hexDigitValue(_ c: Character) -> Int? {
+    let all = c.unicodeScalars
+    if all.count != 1 {
+        return nil
+    }
+    let v = Int(all[0].value)
+    // (The wide ones of Asian text too.)
+    let digit = v >= 0xFF10 ? v - 0xFF10 + 0x30 : v
+    switch digit {
+    case 0x30...0x39:
+        return digit - 0x30
+    case 0x41...0x46:
+        return digit - 0x41 + 10
+    case 0x61...0x66:
+        return digit - 0x61 + 10
+    default:
+        return nil
+    }
+}
+func __Character_get_isHexDigit(_ c: Character) -> Bool {
+    return c.hexDigitValue != nil
+}
+func __Character_get_isCased(_ c: Character) -> Bool {
+    return c.isUppercase || c.isLowercase || String(c) != c.uppercased() || String(c) != c.lowercased()
+}
+// `UInt8.random(in: 1...6)`; those of `Int` and `Double` are in `stdlib.rs`.
+func __tsRandomIn<T: FixedWidthInteger>(_ range: Range<T>) -> T {
+    precondition(range.lowerBound < range.upperBound, "Can't get random value with an empty range")
+    let span = UInt64(truncatingIfNeeded: range.upperBound &- range.lowerBound)
+    let kept = T.bitWidth == 64 ? span : span & ((1 << UInt64(T.bitWidth)) - 1)
+    return range.lowerBound &+ T(truncatingIfNeeded: __tsRandomBelow(kept))
+}
+func __tsRandomIn<T: FixedWidthInteger>(_ range: ClosedRange<T>) -> T {
+    let low = range.lowerBound
+    if low == T.min && range.upperBound == T.max {
+        return T(truncatingIfNeeded: __tsRandomNext())
+    }
+    let span = UInt64(truncatingIfNeeded: range.upperBound &- low)
+    let kept = T.bitWidth == 64 ? span : span & ((1 << UInt64(T.bitWidth)) - 1)
+    return low &+ T(truncatingIfNeeded: __tsRandomBelow(kept + 1))
+}
+func __tsRandomDoubleIn(_ range: Range<Double>) -> Double {
+    return __tsRandomDouble(range.lowerBound, range.upperBound, false)
+}
+func __tsRandomDoubleIn(_ range: ClosedRange<Double>) -> Double {
+    return __tsRandomDouble(range.lowerBound, range.upperBound, true)
+}
+func __tsRandomFloatIn(_ range: Range<Float>) -> Float {
+    let r = Float(__tsRandomDouble(Double(range.lowerBound), Double(range.upperBound), false))
+    return r < range.upperBound ? r : range.lowerBound
+}
+func __tsRandomFloatIn(_ range: ClosedRange<Float>) -> Float {
+    return Float(__tsRandomDouble(Double(range.lowerBound), Double(range.upperBound), true))
+}

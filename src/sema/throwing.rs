@@ -93,8 +93,11 @@ impl Checker {
             } => s,
             // A call of a closure value of a throwing function type.
             ExprKind::Call { target: CallTarget::Closure, callee: Callee::Value(f), .. } if f.ty.func_throws() => {
-                let any = self.error_type(e.span)?;
-                return self.passed_on(any, e.span);
+                let error = match f.ty.func_error() {
+                    Some(error) => error,
+                    None => self.error_type(e.span)?,
+                };
+                return self.passed_on(error, e.span);
             }
             // A throwing requirement called on an `any P` value.
             ExprKind::Call { target: CallTarget::Witness(_), .. } => {
@@ -268,12 +271,23 @@ impl Checker {
     }
 
     /// The type that `throws(E)` names.
-    fn thrown_type(&mut self, t: &TypeRef) -> Result<Type> {
+    pub(super) fn thrown_type(&mut self, t: &TypeRef) -> Result<Type> {
         if matches!(&t.kind, TypeRefKind::Name(n) if n == "Error") && self.param("Error").is_none() {
             return self.error_type(t.span);
         }
+        // A generic parameter checked with a stand-in type.
+        if let TypeRefKind::Name(n) = &t.kind
+            && let Some(ps) = self.placeholders.get(n.split('.').next().unwrap()).cloned()
+        {
+            let member = n.contains('.');
+            if member || self.protocol_closure(ps).iter().any(|p| p == "Error") {
+                return Ok(Type::any_error());
+            }
+            let message = format!("thrown type '{n}' does not conform to the 'Error' protocol");
+            return Err(Diagnostic::error(t.span, message));
+        }
         let ty = self.resolve_value_type(t)?;
-        if !self.is_error_type(ty) {
+        if ty != Type::Unknown && !is_never(ty) && !self.is_error_type(ty) {
             return Err(Diagnostic::error(
                 t.span,
                 format!("thrown type '{ty}' does not conform to the 'Error' protocol"),

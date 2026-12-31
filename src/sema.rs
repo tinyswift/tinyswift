@@ -128,6 +128,11 @@ impl FuncSig {
         self.params.iter().zip(&self.inouts).map(|(t, inout)| if *inout { Type::in_out(*t) } else { *t }).collect()
     }
 
+    /// The type of the function as a value.
+    fn value_type(&self) -> Type {
+        Type::func_effects(self.param_types(), self.ret, self.throws.is_some(), self.is_async).with_error(self.throws)
+    }
+
     pub fn display(&self) -> String {
         match library_members::member_of(&self.name) {
             _ if is_named(&self.name, FAILABLE) => format!("init({})", labels_str(&self.labels)),
@@ -2826,12 +2831,15 @@ impl Checker {
                 return Ok(Type::optional(self.resolve_value_type(inner)?));
             }
             TypeRefKind::Array(elem) => return Ok(Type::array(self.resolve_value_type(elem)?)),
-            TypeRefKind::Func(params, ret, throws, is_async) => {
+            TypeRefKind::Func(params, ret, throws, is_async, error) => {
                 let mut ps = Vec::new();
                 for p in params {
                     ps.push(self.resolve_value_type(p)?);
                 }
-                return Ok(Type::func_effects(ps, self.resolve_type(ret)?, *throws, *is_async));
+                let error = error.as_ref().map(|e| self.thrown_type(e)).transpose()?;
+                // (`throws(Never)` is a function that does not throw.)
+                let throws = *throws && !error.is_some_and(is_never);
+                return Ok(Type::func_effects(ps, self.resolve_type(ret)?, throws, *is_async).with_error(error));
             }
             TypeRefKind::Dict(k, v) => {
                 let kt = self.resolve_value_type(k)?;
@@ -2922,6 +2930,9 @@ impl Checker {
         if let Some((base, member)) = name.rsplit_once('.')
             && let Some(protos) = self.placeholders.get(base).cloned()
         {
+            if member == "Magnitude" && self.protocol_closure(protos.clone()).iter().any(|p| assoc::has_magnitude(p)) {
+                return Ok(Type::UInt);
+            }
             // A generic parameter checked with a stand-in type: the member
             // must be an associated type of one of its protocols.
             let has = self.protocol_closure(protos).iter().any(|p| {
@@ -3491,17 +3502,8 @@ impl Checker {
                 if rethrows || sequence == Some(true) { Some(self.error_type(f.name_span)?) } else { None }
             }
             Some(Some(t)) if matches!(&t.kind, TypeRefKind::Name(n) if n == "Never") => None,
-            Some(Some(t)) => {
-                let et = self.resolve_value_type(t)?;
-                if !self.is_error_type(et) {
-                    return Err(Diagnostic::error(
-                        t.span,
-                        format!("thrown type '{et}' does not conform to the 'Error' protocol"),
-                    ));
-                }
-                // `throws(Failure)` in a `Result<Int, Never>`.
-                Some(et).filter(|t| !is_never(*t))
-            }
+            // (`throws(Failure)` in a `Result<Int, Never>` is nothing.)
+            Some(Some(t)) => Some(self.thrown_type(t)?).filter(|t| !is_never(*t)),
         };
         if throws.is_some() && !matches!(f.kind, FuncKind::Normal | FuncKind::Static | FuncKind::Init) {
             return Err(Diagnostic::error(f.name_span, "only functions, methods and initializers can throw yet"));
@@ -3846,8 +3848,9 @@ impl Checker {
             captures: Vec::new(),
             param_types: sig.param_types(),
             ret_type: sig.ret,
+            error: None,
         };
-        let t = Type::func_effects(sig.param_types(), sig.ret, sig.throws.is_some(), sig.is_async);
+        let t = sig.value_type();
         Some(Ok((new(ExprKind::Closure(Box::new(closure))), t)))
     }
 
@@ -3962,13 +3965,14 @@ impl Checker {
 
     /// Whether a call with these arguments is one of the generic method
     /// `key`, since no other method of that name takes them.
-    fn takes_generic(&mut self, key: &MethodKey, args: &[Arg], span: Span) -> bool {
+    fn takes_generic(&mut self, key: &MethodKey, args: &[Arg], expected: Option<Type>, span: Span) -> bool {
         let all = self.generic_candidates(key);
         !all.is_empty()
             && !self.methods.get(key).cloned().is_some_and(|sig| {
-                let sig = self.overload(key, sig, args, None, span);
+                let sig = self.overload(key, sig, args, expected, span);
                 sig.is_ok_and(|s| {
-                    self.check_args(&mut args.to_vec(), &s).is_ok() && !self.prefers_generic(&s, &all, args, None, span)
+                    self.check_args(&mut args.to_vec(), &s).is_ok()
+                        && !self.prefers_generic(&s, &all, args, expected, span)
                 })
             })
     }
@@ -4046,7 +4050,7 @@ impl Checker {
         span: Span,
     ) -> Result<Option<FuncSig>> {
         let key = (id, member_key(FuncKind::Init, "init"), labels.to_vec());
-        if !self.takes_generic(&key, args, span) {
+        if !self.takes_generic(&key, args, None, span) {
             return Ok(None);
         }
         self.generic_method_call(&key, args, expected, span)
@@ -4108,6 +4112,17 @@ impl Checker {
                         hint = self.partial_type(&p.ty, &names, &bound);
                     }
                 }
+                // `mapped(xs) { .some($0) }`: the result says it.
+                if closures
+                    && hint.is_some_and(has_unknown)
+                    && gives_implicit_member(&a.value)
+                    && let (Some(r), Some(want)) = (&decl.ret, expected)
+                {
+                    let mut told = bound.clone();
+                    if unify(r, want.without_optionals(), &names, &mut told, span, &self.instance_args).is_ok() {
+                        hint = self.partial_type(&p.ty, &names, &told);
+                    }
+                }
                 // `\.name` for a `KeyPath<T, V>`: `T` may be known.
                 let path = match &p.ty.kind {
                     TypeRefKind::Generic(k, of) if key_paths::is_key_path(&a.value) => {
@@ -4129,13 +4144,22 @@ impl Checker {
                 // An empty literal says nothing: the result might, or a
                 // closure's parameters.
                 let empty = says_nothing(&a.value);
-                if empty
+                // (The bounds of `1...6` can be of any type of number.)
+                let range = is_literal_range(&a.value);
+                if (empty || range)
                     && hint.is_none()
                     && let (Some(r), Some(want)) = (&decl.ret, expected)
                 {
                     let mut told = bound.clone();
                     if unify(r, want, &names, &mut told, span, &self.instance_args).is_ok() {
                         hint = self.partial_type(&p.ty, &names, &told).filter(|t| !has_unknown(*t));
+                        if range {
+                            hint = hint.filter(|t| {
+                                let Type::Struct(id) = t else { return false };
+                                let args = &self.struct_info(*id).type_args;
+                                args.as_ref().is_some_and(|(_, of)| of.iter().all(|t| t.is_numeric()))
+                            });
+                        }
                     }
                 }
                 if hint.is_none() && is_literal_expr(&a.value) {
@@ -4202,6 +4226,12 @@ impl Checker {
         {
             unify(r, want, &names, &mut bound, span, &self.instance_args)?;
         }
+        // `run { 1 }` for a `() throws(E) -> T`: nothing throws.
+        for g in &decl.generics {
+            if !bound.contains_key(&g.name) && throws_param(decl, &g.name) {
+                bound.insert(g.name.clone(), never_type());
+            }
+        }
         for g in &decl.generics {
             // The type that an `any P.Type` holds.
             if self.has_metatypes
@@ -4234,7 +4264,9 @@ impl Checker {
                 .with_note(format!("declare it as '{}: ~Copyable'", g.name)));
             }
             for (c, _) in &g.constraints {
-                if !self.conforms_to(t, c) {
+                // (`any Error` is an `Error` itself.)
+                let error = c == "Error" && t == Type::any_error() && throws_param(decl, &g.name);
+                if !error && !self.conforms_to(t, c) {
                     // The function gets what an `any P` holds, but not of `x as any P`.
                     let kept = args.iter().zip(&decl.params).any(|(a, p)| {
                         matches!(a.value.kind, ExprKind::Cast { kind: CastKind::As, .. })
@@ -5622,7 +5654,7 @@ impl Checker {
                 }
             }
             StmtKind::Assign { target, op: op @ AssignOp::Compound(BinOp::Add | BinOp::Sub), value }
-                if self.is_clock_instant(target) =>
+                if self.is_moment(target) =>
             {
                 // `deadline += .seconds(1)`
                 let AssignOp::Compound(bop) = std::mem::replace(op, AssignOp::Assign) else { unreachable!() };
@@ -6729,6 +6761,16 @@ impl Checker {
                     ),
                 ));
             }
+            if let Some(error) = want.func_error()
+                && have.func_throws()
+                && have.func_error() != Some(error)
+            {
+                let given = have.func_error().map_or("any Error".into(), |e| e.to_string());
+                return Err(Diagnostic::error(
+                    e.span,
+                    format!("invalid conversion of thrown error type '{given}' to '{error}'"),
+                ));
+            }
             if have.func_is_async() && !want.func_is_async() {
                 return Err(Diagnostic::error(
                     e.span,
@@ -7232,7 +7274,7 @@ impl Checker {
                                 ),
                             ));
                         }
-                        let t = Type::func_effects(sig.param_types(), sig.ret, sig.throws.is_some(), sig.is_async);
+                        let t = sig.value_type();
                         e.kind = ExprKind::FuncRef(sig.symbol.clone());
                         e.ty = t;
                         return Ok(t);
@@ -7285,6 +7327,11 @@ impl Checker {
             },
             ExprKind::Member(base, name, at) if let Some(class) = self.static_super(base, name, *at)? => {
                 base.kind = ExprKind::Name(class);
+                return self.expr(e, expected);
+            }
+            ExprKind::Member(base, ..) if let Some(t) = self.magnitude_named(base) => {
+                // `T.Magnitude.max`
+                base.kind = ExprKind::Name(t.to_string());
                 return self.expr(e, expected);
             }
             ExprKind::Member(base, field, fspan)
@@ -8208,6 +8255,9 @@ impl Checker {
                     lt = self.expr(l, Some(rt))?;
                 } else if rt == Type::Int && lt.is_float() && is_literal_expr(r) {
                     rt = self.expr(r, Some(lt))?;
+                } else if rt == Type::Int && is_literal_expr(r) && self.is_date(lt) {
+                    // `date + 60`
+                    rt = self.expr(r, Some(Type::Double))?;
                 }
                 // `opt == nil`, `opt == value`: convert the other side to the optional type.
                 if lt != rt && matches!(op, BinOp::Eq | BinOp::Ne) {
@@ -8855,6 +8905,13 @@ impl Checker {
         {
             *callee = Callee::Name(n.clone(), *at);
         }
+        // `T.Magnitude(...)`
+        if let ExprKind::Call { callee, .. } = &mut e.kind
+            && let Callee::Method(recv, name, at) = callee
+            && let Some(t) = self.magnitude_of(recv, name)
+        {
+            *callee = Callee::Name(t.to_string(), *at);
+        }
         // `T(...)` makes a value of the type that `T` stands for.
         if let ExprKind::Call { callee, args, .. } = &mut e.kind
             && let Callee::Name(n, nspan) = callee
@@ -9006,7 +9063,9 @@ impl Checker {
                     self.fill_member_defaults(pid, &name, args, &mut labels);
                     let generic = match is_init {
                         true => self.generic_init_call(pid, args, &labels, expected, span)?,
-                        false if !self.takes_generic(&(pid, name.clone(), labels.clone()), args, span) => None,
+                        false if !self.takes_generic(&(pid, name.clone(), labels.clone()), args, expected, span) => {
+                            None
+                        }
                         false => {
                             self.generic_method_call(&(pid, name.clone(), labels.clone()), args, expected, span)?
                         }
@@ -9041,7 +9100,7 @@ impl Checker {
                     let name = self.member_name(id, true, &name, Some(&labels), nspan.start).unwrap_or(name);
                     self.fill_member_defaults(id, &member_key(FuncKind::Static, &name), args, &mut labels);
                     let key = (id, member_key(FuncKind::Static, &name), labels.clone());
-                    if self.takes_generic(&key, args, span)
+                    if self.takes_generic(&key, args, expected, span)
                         && let Some(sig) = self.generic_method_call(&key, args, expected, span)?
                     {
                         self.check_args(args, &sig)?;
@@ -9183,6 +9242,7 @@ impl Checker {
                     );
                     return self.call(e, expected);
                 }
+                self.literal_bounds(recv, name, args);
                 // A dictionary's sequence methods check the receiver again
                 // (as a variable or property: cheap to keep a copy of).
                 let unchecked_recv = (matches!(recv.kind, ExprKind::Name(_) | ExprKind::Member(..))
@@ -9986,11 +10046,13 @@ impl Checker {
         // Generic methods: `f(x)` is `self.f(x)` (or `T.f(x)` in a static
         // context), which instantiates them.
         let generic_self = match self.self_ctx {
-            Some((id, _)) => self.takes_generic(&(id, name.clone(), labels.clone()), args, span),
+            Some((id, _)) => self.takes_generic(&(id, name.clone(), labels.clone()), args, expected, span),
             None => false,
         };
         let generic_static = match self.static_ctx {
-            Some(id) => self.takes_generic(&(id, member_key(FuncKind::Static, &name), labels.clone()), args, span),
+            Some(id) => {
+                self.takes_generic(&(id, member_key(FuncKind::Static, &name), labels.clone()), args, expected, span)
+            }
             None => false,
         };
         if generic_self || generic_static {
@@ -10315,7 +10377,7 @@ impl Checker {
             e.ty = r;
             return Ok(r);
         }
-        let plain = match self.takes_generic(&key, args, span) {
+        let plain = match self.takes_generic(&key, args, expected, span) {
             true => None,
             false => self.methods.get(&key).cloned(),
         };
@@ -10571,7 +10633,13 @@ impl Checker {
         let closure_arg = args.last().is_some_and(|a| matches!(a.value.kind, ExprKind::Closure(_) | ExprKind::Name(_)));
         let pred = Type::func(vec![elem], Type::Bool);
         let (op, want) = match (name, labels.as_slice()) {
-            ("map" | "compactMap", [None]) => (name, Type::func(vec![elem], Type::Unknown)),
+            ("map" | "compactMap", [None]) => {
+                // `xs.map { .some($0) }`: the result says of what type.
+                let told = expected.and_then(|t| t.without_optionals().array_elem());
+                let told = told.filter(|t| !has_unknown(*t) && gives_implicit_member(&args[0].value));
+                let told = told.map(|t| if name == "map" { t } else { Type::optional(t) });
+                (name, Type::func(vec![elem], told.unwrap_or(Type::Unknown)))
+            }
             ("filter", [None]) => ("filter", pred),
             ("forEach", [None]) => ("forEach", Type::func(vec![elem], Type::Void)),
             ("allSatisfy", [None]) => ("allSatisfy", pred),
@@ -10802,6 +10870,21 @@ impl Checker {
             },
             _ => {}
         }
+    }
+
+    /// The type that `e`, written `T.Magnitude`, names.
+    fn magnitude_named(&self, e: &Expr) -> Option<Type> {
+        let ExprKind::Member(base, name, _) = &e.kind else { return None };
+        self.magnitude_of(base, name)
+    }
+
+    /// The type `base.name` when it is a number type's `Magnitude`.
+    fn magnitude_of(&self, base: &Expr, name: &str) -> Option<Type> {
+        let ExprKind::Name(n) = &base.kind else { return None };
+        if name != "Magnitude" || self.lookup(n).is_some() {
+            return None;
+        }
+        self.param(n).or_else(|| Type::numeric_by_name(n)).filter(|t| t.is_numeric()).map(assoc::magnitude)
     }
 
     /// If `e` names a nominal type (and no variable shadows it), its id.
@@ -11519,7 +11602,15 @@ impl Checker {
         // `throw` that no `do`/`catch` handles.
         let throwing = c.throws || throwing::closure_throws(&c.body);
         c.throws = throwing;
-        let thrown = if throwing { Some(self.error_type(span)?) } else { None };
+        // `throws(E)`, as it says or as its contextual type does.
+        let error = match &c.error {
+            Some(e) => Some(self.thrown_type(&e.clone())?),
+            None => expected.and_then(|t| t.optional_inner().unwrap_or(t).func_error()),
+        };
+        let throwing = throwing && !error.is_some_and(is_never);
+        c.throws = throwing;
+        let error = error.filter(|t| throwing && !has_unknown(*t));
+        let thrown = if throwing { Some(error.map_or_else(|| self.error_type(span), Ok)?) } else { None };
         let saved_throws = (std::mem::replace(&mut self.throw_ctx, vec![ThrowCtx::Func(thrown)]), self.try_depth);
         let saved_rethrowing = std::mem::replace(&mut self.rethrowing, false);
         self.try_depth = 0;
@@ -11640,7 +11731,7 @@ impl Checker {
         c.captures = ctx.captures;
         c.param_types = ptys.clone();
         c.ret_type = ret.unwrap();
-        let t = Type::func_effects(ptys, c.ret_type, throwing, is_async);
+        let t = Type::func_effects(ptys, c.ret_type, throwing, is_async).with_error(error);
         e.ty = t;
         Ok(t)
     }
@@ -11723,6 +11814,7 @@ impl Checker {
             captures: Vec::new(),
             param_types: Vec::new(),
             ret_type: Type::Unknown,
+            error: None,
         };
         let mut f = Expr::new(ExprKind::Closure(Box::new(outer)), span);
         self.capture_aliases = aliases;
@@ -11905,22 +11997,34 @@ impl Checker {
             args,
             target: CallTarget::Unresolved,
         };
-        let new = match (t.as_str(), args.as_mut_slice()) {
-            ("Bool", []) => call("__tsRandomBool", Vec::new()),
-            ("Int" | "Double", [a]) if a.label.as_deref() == Some("in") => {
-                let f = if t == "Int" { "__tsRandomInt" } else { "__tsRandomDouble" };
-                match &mut a.value.kind {
+        let of = self.param(t).or_else(|| Type::numeric_by_name(t)).or((t == "Bool").then_some(Type::Bool));
+        let labels: Vec<_> = args.iter().map(|a| a.label.as_deref()).collect();
+        let new = match (of, &labels[..]) {
+            (Some(Type::Bool), [] | [Some("using")]) => call("__tsRandomBool", std::mem::take(args)),
+            (Some(n), [Some("in")] | [Some("in"), Some("using")]) if n.is_numeric() => {
+                let mut args = std::mem::take(args);
+                args[0].label = None;
+                if args.len() == 1
+                    && matches!(n, Type::Int | Type::Double)
+                    && let ExprKind::Call { callee: Callee::Name(r, _), args: bounds, .. } = &mut args[0].value.kind
+                    && (r == "__tsRange" || r == "__tsClosedRange")
+                    && bounds.len() == 2
+                {
                     // A range written out: its bounds.
-                    ExprKind::Call { callee: Callee::Name(r, _), args: bounds, .. }
-                        if (r == "__tsRange" || r == "__tsClosedRange") && bounds.len() == 2 =>
-                    {
-                        let closed = r == "__tsClosedRange";
-                        let mut all = std::mem::take(bounds);
-                        all.push(Arg { label: None, value: Expr::new(ExprKind::Bool(closed), nspan) });
-                        call(f, all)
-                    }
-                    _ if t == "Int" => call("__tsRandomIntIn", vec![Arg { label: None, value: a.value.clone() }]),
-                    _ => return,
+                    let closed = r == "__tsClosedRange";
+                    let mut all = std::mem::take(bounds);
+                    all.push(Arg { label: None, value: Expr::new(ExprKind::Bool(closed), nspan) });
+                    call(if n == Type::Int { "__tsRandomInt" } else { "__tsRandomDouble" }, all)
+                } else {
+                    let f = match n {
+                        Type::Int if args.len() == 1 => "__tsRandomIntIn",
+                        Type::Double => "__tsRandomDoubleIn",
+                        Type::Float => "__tsRandomFloatIn",
+                        _ => "__tsRandomIn",
+                    };
+                    let ty = TypeRef { kind: TypeRefKind::Name(n.to_string()), span: nspan };
+                    let value = Box::new(Expr::new(call(f, args), e.span));
+                    ExprKind::Cast { value, kind: CastKind::As, ty, target: Type::Unknown }
                 }
             }
             _ => return,
@@ -12111,7 +12215,8 @@ impl Checker {
             ExprKind::FuncRef(sym) => self.all_sigs.get(sym).is_some_and(|s| {
                 s.owner.is_none()
                     && s.extern_c.is_none()
-                    && Type::func_effects(s.params.clone(), s.ret, s.throws.is_some(), s.is_async) == want
+                    && Type::func_effects(s.params.clone(), s.ret, s.throws.is_some(), s.is_async).with_error(s.throws)
+                        == want
             }),
             ExprKind::Closure(c) if !c.captures.is_empty() => {
                 return Err(Diagnostic::error(
@@ -12202,7 +12307,9 @@ impl Checker {
                         format!("'{name}' has no initializer 'init(truncatingIfNeeded:)'"),
                     ));
                 }
-                let t = self.expr(&mut args[0].value, if truncating { None } else { Some(target) })?;
+                // (`Double(xs.reduce(0, +))` says nothing about the sum.)
+                let hint = (!truncating && !calls_method(&args[0].value)).then_some(target);
+                let t = self.expr(&mut args[0].value, hint)?;
                 if truncating && !t.is_integer() {
                     return Err(Diagnostic::error(
                         args[0].value.span,
@@ -12684,6 +12791,27 @@ fn is_literal_expr(e: &Expr) -> bool {
     }
 }
 
+/// Whether `e` is, or works with, what a method gives for some arguments.
+fn calls_method(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Paren(i) | ExprKind::Unary(_, i) => calls_method(i),
+        ExprKind::Binary(_, l, r) => calls_method(l) || calls_method(r),
+        ExprKind::Call { callee: Callee::Method(..), args, .. } => !args.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether `e` is a range with literals as its bounds.
+fn is_literal_range(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Paren(i) => is_literal_range(i),
+        ExprKind::Call { callee: Callee::Name(r, _), args, .. } => {
+            (r == "__tsRange" || r == "__tsClosedRange") && args.iter().all(|a| is_literal_expr(&a.value))
+        }
+        _ => false,
+    }
+}
+
 /// Checks that `op=` applies to a target of type `t`.
 fn compound_ok(op: BinOp, t: Type, span: Span) -> Result<()> {
     let ok = match op {
@@ -12905,6 +13033,29 @@ fn swift_type_name(t: Type) -> String {
     t.to_string()
 }
 
+/// Whether `e` is a closure that gives a value like `.zero`, whose type only
+/// the result of the call that takes the closure can say.
+fn gives_implicit_member(e: &Expr) -> bool {
+    fn open(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::ArrayLit(all) => all.first().is_some_and(open),
+            ExprKind::Paren(x) => open(x),
+            ExprKind::Ternary(_, a, b) => open(a) && open(b),
+            // `row.map { .some($0) }`
+            ExprKind::Call { callee: Callee::Name(..) | Callee::Method(..), args, .. }
+                if args.last().is_some_and(|a| gives_implicit_member(&a.value)) =>
+            {
+                true
+            }
+            _ => is_implicit_member(e),
+        }
+    }
+    let ExprKind::Closure(c) = &e.kind else { return false };
+    c.ret.is_none()
+        && (matches!(c.body.stmts.as_slice(), [Stmt { kind: StmtKind::Expr(e), .. }] if open(e))
+            || walk_stmts(&c.body, &mut |s| matches!(&s.kind, StmtKind::Return(Some(e)) if open(e))))
+}
+
 /// Whether `e` is an empty literal, or a tuple with one.
 fn says_nothing(e: &Expr) -> bool {
     match &e.kind {
@@ -12975,9 +13126,16 @@ fn unify(
             }
             _ => Ok(()),
         },
-        TypeRefKind::Func(ps, r, ..) => match t.func_parts() {
+        TypeRefKind::Func(ps, r, .., e) => match t.func_parts() {
             Some((tps, tr)) if tps.len() == ps.len() => {
                 ps.iter().zip(tps).try_for_each(|(p, t)| unify(p, t, names, bound, span, inst))?;
+                // (One that does not throw says nothing: any `E` will do.)
+                if let Some(e) = e
+                    && t.func_throws()
+                {
+                    let error = t.func_error().unwrap_or(Type::any_error());
+                    unify(e, error, names, bound, span, inst)?;
+                }
                 unify(r, tr, names, bound, span, inst)
             }
             _ => Ok(()),
@@ -13323,7 +13481,7 @@ fn sig_params_throw(f: &FuncDecl) -> bool {
             TypeRefKind::Optional(inner, _) => inner,
             _ => &p.ty,
         };
-        matches!(t.kind, TypeRefKind::Func(_, _, true, _))
+        matches!(t.kind, TypeRefKind::Func(_, _, true, ..))
     })
 }
 
@@ -13349,6 +13507,26 @@ pub(crate) fn is_fatal_call(e: &Expr) -> bool {
 /// Whether `t` is `Never`, the type without values.
 fn is_never(t: Type) -> bool {
     matches!(t, Type::Enum(id) if STRUCT_NAMES.with(|n| n.borrow()[id.0 as usize] == "Never"))
+}
+
+/// The type `Never`.
+fn never_type() -> Type {
+    let at = STRUCT_NAMES.with(|n| n.borrow().iter().position(|n| n == "Never"));
+    at.map_or(Type::Unknown, |i| Type::Enum(StructId(i as u32)))
+}
+
+/// Whether `f`, or a function that it takes, throws a `name`.
+fn throws_param(f: &FuncDecl, name: &str) -> bool {
+    if matches!(&f.throws, Some(Some(e)) if matches!(&e.kind, TypeRefKind::Name(n) if n == name)) {
+        return true;
+    }
+    f.params.iter().any(|p| {
+        let t = match &p.ty.kind {
+            TypeRefKind::Optional(inner, _) => inner,
+            _ => &p.ty,
+        };
+        matches!(&t.kind, TypeRefKind::Func(.., Some(e)) if matches!(&e.kind, TypeRefKind::Name(n) if n == name))
+    })
 }
 
 /// The variable and stored-property path an `inout` argument accesses;

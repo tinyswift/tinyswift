@@ -27,8 +27,10 @@ fn match_refs<'a>(req: &TypeRef, have: &'a TypeRef, member: &str) -> Option<&'a 
         (TypeRefKind::Tuple(a), TypeRefKind::Tuple(b)) if a.len() == b.len() => {
             a.iter().zip(b).find_map(|((_, x), (_, y))| match_refs(x, y, member))
         }
-        (TypeRefKind::Func(p1, r1, ..), TypeRefKind::Func(p2, r2, ..)) if p1.len() == p2.len() => {
-            p1.iter().zip(p2).find_map(|(x, y)| match_refs(x, y, member)).or_else(|| match_refs(r1, r2, member))
+        (TypeRefKind::Func(p1, r1, .., e1), TypeRefKind::Func(p2, r2, .., e2)) if p1.len() == p2.len() => {
+            let errors = || e1.as_ref().zip(e2.as_ref()).and_then(|(x, y)| match_refs(x, y, member));
+            let of = p1.iter().zip(p2).find_map(|(x, y)| match_refs(x, y, member));
+            of.or_else(|| match_refs(r1, r2, member)).or_else(errors)
         }
         (TypeRefKind::Generic(n1, a1), TypeRefKind::Generic(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
             a1.iter().zip(a2).find_map(|(x, y)| match_refs(x, y, member))
@@ -42,6 +44,29 @@ fn match_refs<'a>(req: &TypeRef, have: &'a TypeRef, member: &str) -> Option<&'a 
 pub(super) fn alike(a: &FuncDecl, b: &FuncDecl) -> bool {
     let is_range = |p: &Param| matches!(&p.ty.kind, TypeRefKind::Generic(n, _) if n == "Range");
     !is_named(&a.name, "subscript") || a.params.iter().map(is_range).eq(b.params.iter().map(is_range))
+}
+
+/// The `Magnitude` of the number type `t`.
+pub(super) fn magnitude(t: Type) -> Type {
+    match t.int_info() {
+        Some((_, true)) => Type::numeric_by_name(&format!("U{t}")).unwrap_or(t),
+        _ => t,
+    }
+}
+
+/// Whether the library protocol `p` asks for a `Magnitude`.
+pub(super) fn has_magnitude(p: &str) -> bool {
+    matches!(
+        p,
+        "Numeric"
+            | "SignedNumeric"
+            | "BinaryInteger"
+            | "FixedWidthInteger"
+            | "SignedInteger"
+            | "UnsignedInteger"
+            | "FloatingPoint"
+            | "BinaryFloatingPoint"
+    )
 }
 
 impl Checker {
@@ -65,6 +90,9 @@ impl Checker {
             && let Some(e) = builtin_element(base)
         {
             return self.generic_type("__SliceIterator", vec![e], span);
+        }
+        if member == "Magnitude" && base.is_numeric() {
+            return Ok(magnitude(base));
         }
         let named = |n: &str| TypeRefKind::Name(n.into());
         let known = |kind| TypeRef { kind, span };

@@ -67,7 +67,8 @@ extension Checker {
     // Whether a call with these arguments is one of a generic method, since
     // none of `methods` with its name takes them.
     mutating func takesGeneric(
-        _ methods: [Sig], _ name: String, _ isStatic: Bool, _ owner: String, _ args: [Arg], _ labels: [String]
+        _ methods: [Sig], _ name: String, _ isStatic: Bool, _ owner: String, _ args: [Arg], _ labels: [String],
+        _ expected: Ty?
     ) -> Bool {
         let all = genericOnes(owner, name, isStatic, labels)
         if all.isEmpty {
@@ -77,9 +78,9 @@ extension Checker {
             return true
         }
         do {
-            let sig = try overload(methods, first, args)
+            let sig = try overload(methods, first, args, "", expected)
             try checkArgs(args, sig)
-            return try prefersGeneric(sig, all, args, nil)
+            return try prefersGeneric(sig, all, args, expected)
         } catch {
             return true
         }

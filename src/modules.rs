@@ -905,8 +905,9 @@ impl Resolver<'_> {
                 self.type_ref(k)?;
                 self.type_ref(v)
             }
-            TypeRefKind::Func(ps, r, ..) => {
+            TypeRefKind::Func(ps, r, .., e) => {
                 ps.iter_mut().try_for_each(|p| self.type_ref(p))?;
+                e.iter_mut().try_for_each(|e| self.type_ref(e))?;
                 self.type_ref(r)
             }
             TypeRefKind::Generic(n, args) => {
@@ -1314,6 +1315,7 @@ impl Resolver<'_> {
                 self.scoped(|r| {
                     c.params.iter_mut().try_for_each(|(_, t, _)| r.opt_type(t))?;
                     r.opt_type(&mut c.ret)?;
+                    r.opt_type(&mut c.error)?;
                     c.capture_list.iter().for_each(|(n, _)| r.declare(n));
                     c.params.iter().for_each(|(n, ..)| r.declare(n));
                     r.block(&mut c.body)

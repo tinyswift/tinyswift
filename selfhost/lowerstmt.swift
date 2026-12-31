@@ -887,7 +887,7 @@ extension Lower {
         defer { c.function = function }
         try closureBody(
             name, names, sig.params, sig.inouts, sig.ret, same(sig.ret, .void) ? d.body : returningBranches(d.body), single, uid,
-            d.params.map { p -> TypeRef? in p.type })
+            d.params.map { p -> TypeRef? in p.type }, error: sig.throwsType)
         if d.mainActor {
             out[out.count - 1].needsMain = true
         }

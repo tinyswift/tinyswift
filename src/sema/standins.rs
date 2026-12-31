@@ -134,8 +134,9 @@ pub(crate) fn replaced(t: &TypeRef, map: &[(String, TypeRef)]) -> TypeRef {
         TypeRefKind::Member(a, m) => TypeRefKind::Member(Box::new(go(a)), m.clone()),
         TypeRefKind::Dict(k, v) => TypeRefKind::Dict(Box::new(go(k)), Box::new(go(v))),
         TypeRefKind::Tuple(all) => TypeRefKind::Tuple(all.iter().map(|(l, a)| (l.clone(), go(a))).collect()),
-        TypeRefKind::Func(ps, r, throws, is_async) => {
-            TypeRefKind::Func(ps.iter().map(go).collect(), Box::new(go(r)), *throws, *is_async)
+        TypeRefKind::Func(ps, r, throws, is_async, e) => {
+            let e = e.as_ref().map(|e| Box::new(go(e)));
+            TypeRefKind::Func(ps.iter().map(go).collect(), Box::new(go(r)), *throws, *is_async, e)
         }
         TypeRefKind::Generic(n, args) => {
             let name = match map.iter().find(|(p, _)| p == n) {
@@ -658,7 +659,7 @@ impl<'a> Maker<'a> {
                 vec![k, v]
             }
             TypeRefKind::Tuple(all) => all.iter().map(|(_, t)| t).collect(),
-            TypeRefKind::Func(ps, r, ..) => ps.iter().chain([&**r]).collect(),
+            TypeRefKind::Func(ps, r, .., e) => ps.iter().chain([&**r]).chain(e.as_deref()).collect(),
             TypeRefKind::Generic(n, args) => {
                 match self.generics.get(n.as_str()) {
                     Some(generics) => {

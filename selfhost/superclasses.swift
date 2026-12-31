@@ -351,7 +351,12 @@ extension Checker {
         case .tuple(let labels, let ts):
             return TypeRef(kind: .tuple(labels, ts.map { written($0) }))
         case .function(let ps, let r, let effects):
-            return TypeRef(kind: .function(ps.map { written($0) }, written(r), effects))
+            var result = written(r)
+            if let e = errorIn(effects) {
+                result = TypeRef(kind: .generic(throwsName, [written(e), result]))
+            }
+            let words = effects.hasPrefix("async") ? "async " : ""
+            return TypeRef(kind: .function(ps.map { written($0) }, result, effects.contains("throws") ? words + "throws" : effects))
         case .existential(let ps):
             return ps.isEmpty ? .name("Any") : TypeRef(kind: .existential(ps))
         case .inoutOf(let x):

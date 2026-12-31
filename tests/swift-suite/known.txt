@@ -6,6 +6,7 @@ test/AssociatedTypeInference/typed_throws_getter.swift:48  # accepts: a requirem
 test/Availability/availability_literals_inferred.swift:12  # accepts: 'S' is unavailable
 test/Availability/availability_literals_inferred.swift:21  # accepts: 'S1' is unavailable
 test/Availability/availability_unavailable_overrides.swift:244  # accepts: the superclass's `init` that an initializer calls without saying so is unavailable
+test/Concurrency/Runtime/cancellation_handler_concurrent.swift  # 100,000 tasks at once need more stacks than Linux maps for a program
 test/Concurrency/attr_execution/conversions.swift:94  # accepts: `@concurrent` and `nonisolated(nonsending)` on function types that are not `async`
 test/Concurrency/global_actor_function_types_swift6.swift:9  # accepts: a value that is not `Sendable` returned from another actor
 test/Concurrency/isolated_conformance.swift:146  # accepts: main actor-isolated conformance of 'PSendableS' to 'P' cannot satisfy conformance requirement for a 'Sendable' type parameter 'Self'
@@ -118,6 +119,11 @@ test/Generics/requirement_machine_diagnostics.swift:90  # accepts: duplicate inh
 test/Generics/superclass_constraint.swift:32  # accepts: two superclass constraints that no class can meet
 test/Generics/variadic_generic_types.swift:14  # accepts: enums cannot declare a type pack
 test/Generics/variadic_generic_types.swift:22  # accepts: cannot inherit from a class with a type pack
+test/IRGen/meta_meta_type.swift  # the type of a type is shown without the name of its module
+test/IRGen/retrofitted-noncopyable-types-and-external-conformance-extensions.swift  # an optional that conforms itself is not found by 'as?' in generic code, which looks at what it holds
+test/Interpreter/archetype_casts.swift  # `self` in a protocol extension's method, given to a generic function, has the type of the class that conforms, not of its subclass
+test/Interpreter/generalized_accessors.swift  # a change through '_modify' reads the property first
+test/Interpreter/moveonly_address_maximize.swift  # a value consumed on one path only is destroyed at the end of the scope on the others, in Swift where the paths join
 test/NameLookup/name_lookup_min_max_conditional_conformance.swift:28  # accepts: use of 'max' refers to instance method rather than global function 'max' in module 'Swift'
 test/NameLookup/name_lookup_min_max_conditional_conformance.swift:46  # accepts: use of 'foo' refers to instance method rather than global function 'foo'
 test/NameLookup/scope_map_lookup.swift:30  # accepts: type 'Self.e' constrained to non-protocol, non-class type 'Self.e'
@@ -147,6 +153,7 @@ test/SILGen/c_function_pointers.swift:3  # accepts: a C function pointer cannot 
 test/SILGen/diagnose_duplicate_functions.swift:18  # accepts: multiple definitions of symbol 'bar'
 test/SILGen/diagnose_duplicate_functions.swift:8  # accepts: multiple definitions of symbol 'foo'
 test/SILGen/diagnose_impossible_variadics.swift:6  # accepts: a function whose parameters are a pack as a value of a generic type (here one copy exists for each number of elements)
+test/SILGen/property_wrapper_autoclosure.swift  # the memberwise initializer works out a wrapped value before a wrapper that takes it as an '@autoclosure' starts
 test/SILOptimizer/allocboxtostack_escape.swift:11  # accepts: `@_semantics("boxtostack.mustbeonstack")`
 test/SILOptimizer/consume_operator_nonlocalmemory.swift:37  # accepts: 'consume' of a variable that an escaping closure captured
 test/SILOptimizer/consume_operator_reinit_in_defer.swift:13  # accepts what Swift's own comment says should be accepted: `x` is set again in a `defer`
@@ -165,6 +172,7 @@ test/SILOptimizer/moveonly_copyable_wrapper_capture.swift:36  # accepts: closure
 test/SILOptimizer/noescape_param_exclusivity.swift:11  # accepts: passing a closure which captures a non-escaping function parameter 'fn' to a call to a non-escaping function parameter can allow re-entrant modification of a variable
 test/SILOptimizer/noescape_param_exclusivity.swift:31  # accepts: passing a closure which captures a non-escaping function parameter 'fn' to a call to a non-escaping function parameter can allow re-entrant modification of a variable
 test/SILOptimizer/noescape_param_exclusivity.swift:40  # accepts: passing a closure which captures a non-escaping function parameter 'inner' to a call to a non-escaping function parameter can allow re-entrant modification of a variable
+test/SILOptimizer/sil_combine_alloc_stack.swift  # the test expects a module name of its own
 test/SPI/spi_global_actor.swift:13  # accepts: a public type on a global actor that is SPI
 test/Sema/circular_decl_checking.swift:47  # accepts: type 'Self.e' constrained to non-protocol, non-class type 'Self.e'
 test/Sema/const_pass_as_arguments.swift:48  # accepts: `_const` is ignored
@@ -247,6 +255,8 @@ test/expr/unary/if_expr.swift:1279  # accepts: 'throw error' in a 'rethrows' fun
 test/expr/unary/if_expr.swift:1288  # accepts: 'throw error' in a 'rethrows' function whose 'do' throws only what its parameters do
 test/expr/unary/if_expr.swift:1558  # accepts: 'throw error' in a 'rethrows' function whose 'do' throws only what its parameters do
 test/expr/unary/keypath/salvage-with-other-type-errors.swift:53  # accepts: `!=` of optionals whose type is not `Equatable`
+test/stdlib/StringDescribing.swift:String(reflecting:)_should_include_extra_stuff_if_the_class_is_private  # a private type is shown without the file it belongs to
+test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
 test/type/opaque.swift:242  # accepts: the opaque results of two functions with the same type behind them, which callers see
 test/type/pack_expansion.swift:104  # accepts: a type pack that only its members' types name
@@ -260,12 +270,3 @@ validation-test/compiler_crashers_2_fixed/issue-55167.swift:57  # accepts: conve
 validation-test/compiler_crashers_2_fixed/issue-55309.swift:16  # accepts: a dynamic member that is an enum's case
 validation-test/compiler_crashers_2_fixed/issue-63997.swift:11  # accepts: same-type constraint 'Self' == 'J<Self.A>' is recursive
 validation-test/compiler_crashers_fixed/28806-swift-silmodule-get-or-create-function.swift:10  # accepts: multiple definitions of symbol 'main'
-test/IRGen/meta_meta_type.swift  # the type of a type is shown without the name of its module
-test/IRGen/retrofitted-noncopyable-types-and-external-conformance-extensions.swift  # an optional that conforms itself is not found by 'as?' in generic code, which looks at what it holds
-test/Interpreter/archetype_casts.swift  # `self` in a protocol extension's method, given to a generic function, has the type of the class that conforms, not of its subclass
-test/Interpreter/generalized_accessors.swift  # a change through '_modify' reads the property first
-test/Interpreter/moveonly_address_maximize.swift  # a value consumed on one path only is destroyed at the end of the scope on the others, in Swift where the paths join
-test/SILGen/property_wrapper_autoclosure.swift  # the memberwise initializer works out a wrapped value before a wrapper that takes it as an '@autoclosure' starts
-test/SILOptimizer/sil_combine_alloc_stack.swift  # the test expects a module name of its own
-test/stdlib/StringDescribing.swift:String(reflecting:)_should_include_extra_stuff_if_the_class_is_private  # a private type is shown without the file it belongs to
-test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own

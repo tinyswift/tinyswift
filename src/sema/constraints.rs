@@ -80,7 +80,10 @@ pub(super) fn text(t: &TypeRef) -> String {
                 ts.iter().map(|(l, t)| format!("{}: {}", l.as_deref().unwrap_or("_"), text(t))).collect();
             format!("({})", elems.join(", "))
         }
-        TypeRefKind::Func(ps, r, throws, is_async) => format!("({}) {throws} {is_async} -> {}", list(ps), text(r)),
+        TypeRefKind::Func(ps, r, throws, is_async, error) => {
+            let error = error.as_ref().map_or(String::new(), |e| text(e));
+            format!("({}) {throws} {is_async} {error} -> {}", list(ps), text(r))
+        }
         TypeRefKind::Opaque(ps, _) => format!("some {}", names(ps)),
         TypeRefKind::Existential(ps, same) => {
             let known = same.iter().filter_map(|r| match r {

@@ -7,7 +7,7 @@ use super::*;
 use crate::lexer::{StrPart, Tok, Token};
 
 const ANY_HASHABLE: &str = "AnyHashable";
-const NAMES: [&str; 16] = [
+const NAMES: [&str; 18] = [
     ANY_HASHABLE,
     "TextOutputStream",
     "MemoryLayout",
@@ -24,8 +24,11 @@ const NAMES: [&str; 16] = [
     "StringInterpolation",
     "DefaultStringInterpolation",
     "StringInterpolationProtocol",
+    "RandomNumberGenerator",
+    "SystemRandomNumberGenerator",
 ];
-const COLLECTION_TYPES: [&str; 4] = ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement"];
+const COLLECTION_TYPES: [&str; 6] =
+    ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement", "difference", "CollectionDifference"];
 
 /// What gives or names a buffer pointer (`buffers.swift`).
 const BUFFER_NAMES: [&str; 10] = [
@@ -55,6 +58,13 @@ pub(crate) fn uses(tokens: &[Token]) -> (bool, bool, bool) {
         named(&COLLECTION_TYPES),
         named(&BUFFER_NAMES),
     )
+}
+
+/// Whether `tokens` name Foundation's `Data`, which is a collection.
+pub(crate) fn uses_data(tokens: &[Token]) -> bool {
+    let is = |t: &Token, name: &str| matches!(&t.tok, Tok::Ident(n) if n == name);
+    let imports = |w: &[Token]| is(&w[1], "Foundation") && is(&w[0], "import");
+    tokens.windows(2).any(imports) && tokens.iter().any(|t| is(t, "Data"))
 }
 
 /// Whether `w` is `.lazy`.
