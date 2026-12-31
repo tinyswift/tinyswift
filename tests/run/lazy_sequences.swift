@@ -23,16 +23,22 @@ for s in squares {
     print(s)
 }
 print(calls)
-print(f.lazy.filter { $0 % 2 == 0 }.prefix(5).map { $0 * 10 }.reduce(0, +))
-print(f.lazy.compactMap { $0 > 3 ? "\($0)" : nil }.first { $0.count > 1 }!)
-for x in f.lazy.map({ $0 * 2 }).dropFirst(2).prefix(while: { $0 < 40 }) {
+// One step at a time: in one expression Swift takes the `filter` that makes an
+// array, which never ends here.
+let evens = f.lazy.filter { $0 % 2 == 0 }
+print(evens.prefix(5).map { $0 * 10 }.reduce(0, +))
+let texts = f.lazy.compactMap { $0 > 3 ? "\($0)" : nil }
+print(texts.first { $0.count > 1 }!)
+let doubled = f.lazy.map { $0 * 2 }
+for x in doubled.dropFirst(2).prefix(while: { $0 < 40 }) {
     print(x, terminator: " ")
 }
 print()
 print("hello".lazy.map { $0.uppercased() }.joined(), (1...5).lazy.map { $0 + 1 }.count)
 print(["b": 2].lazy.map { $0.key }.first!, Set([3]).lazy.filter { $0 > 1 }.isEmpty)
 print(Array(xs.lazy.flatMap { [$0, -$0] }.prefix(3)), xs.lazy.contains { $0 == 3 }, xs.lazy.sorted(by: >))
-print((1...).lazy.map { $0 * 3 }.first { $0 > 10 }!)
+let threes = (1...).lazy.map { $0 * 3 }
+print(threes.first { $0 > 10 }!)
 struct P {
     let x: Int
     let lazy: Bool

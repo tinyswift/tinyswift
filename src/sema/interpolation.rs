@@ -131,6 +131,21 @@ fn append(of: &str, into: Expr, x: Expr) -> Expr {
     Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span)
 }
 
+/// `parts` with text, if only `""`, before and after each value: Swift
+/// appends all of it.
+fn alternating(parts: Vec<InterpPart>) -> Vec<InterpPart> {
+    let mut all = Vec::new();
+    let mut text = String::new();
+    for p in parts {
+        match p {
+            InterpPart::Lit(s) => text += &s,
+            InterpPart::Expr(_) => all.extend([InterpPart::Lit(std::mem::take(&mut text)), p]),
+        }
+    }
+    all.push(InterpPart::Lit(text));
+    all
+}
+
 fn labeled(x: &Expr) -> bool {
     matches!(&x.kind, ExprKind::Call { callee: Callee::Name(n, _), .. } if n == INTERPOLATE)
 }
@@ -160,9 +175,8 @@ impl Checker {
             let length = |p: &InterpPart| if let InterpPart::Lit(s) = p { s.len() } else { 0 };
             let count = parts.iter().filter(|p| matches!(p, InterpPart::Expr(_))).count();
             let mut all = start(&of, parts.iter().map(length).sum(), count, span);
-            for p in std::mem::take(parts) {
+            for p in alternating(std::mem::take(parts)) {
                 all = match p {
-                    InterpPart::Lit(s) if s.is_empty() => all,
                     InterpPart::Lit(s) => {
                         let text = Expr::new(ExprKind::Str(vec![InterpPart::Lit(s)]), span);
                         let base = Expr::new(ExprKind::Name(of.clone()), span);

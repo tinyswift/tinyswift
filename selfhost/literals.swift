@@ -38,6 +38,25 @@ func givenElements(_ e: Expr) -> Expr? {
     return nil
 }
 
+// `pieces` with text, if only `""`, before and after each value: Swift
+// appends all of it.
+func alternating(_ pieces: [Piece]) -> [Piece] {
+    var all: [Piece] = []
+    var text = ""
+    for p in pieces {
+        switch p {
+        case .lit(let s):
+            text += s
+        case .interp:
+            all.append(.lit(text))
+            all.append(p)
+            text = ""
+        }
+    }
+    all.append(.lit(text))
+    return all
+}
+
 extension Checker {
     // `let w: Weight = 5`: the type of `Weight(integerLiteral: 5)`, which
     // the literal `e` then stands for, if `t` takes such literals.
@@ -85,15 +104,13 @@ extension Checker {
                 }
             }
             var all = startOf(of, length, count, e)
-            for p in pieces {
+            for p in alternating(pieces) {
                 switch p {
                 case .lit(let s):
-                    if !s.isEmpty {
-                        let text = Expr.str([.lit(s)]).placed(like: e)
-                        let base = Expr.name(of).placed(like: e)
-                        let args = [Arg(label: "", value: all), Arg(label: "", value: text)]
-                        all = Expr.call(.method(base, interpolateLiteral), args).placed(like: e)
-                    }
+                    let text = Expr.str([.lit(s)]).placed(like: e)
+                    let base = Expr.name(of).placed(like: e)
+                    let args = [Arg(label: "", value: all), Arg(label: "", value: text)]
+                    all = Expr.call(.method(base, interpolateLiteral), args).placed(like: e)
                 case .interp(let x):
                     all = appended(of, all, x)
                 }
