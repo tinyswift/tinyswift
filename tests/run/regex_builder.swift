@@ -101,7 +101,7 @@ print("héllo wörld".matches(of: One(.word.subtracting("a"..."z"))).count)
 
 // Literals and more parts in one; what comes next.
 let mixed = Regex {
-    /(?<first>\w+)\s/
+    /(\w+)\s/
     Lookahead { "B" }
     Capture(/(\w)(\w+)/)
     NegativeLookahead("!")
