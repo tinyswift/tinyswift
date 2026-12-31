@@ -30,17 +30,17 @@ const LIKE_SWIFT: [&str; 8] = [
 ];
 
 impl Checker {
-    fn layout(&self, t: Type) -> Option<Layout> {
+    fn layout(&self, t: Type, outer: &mut Vec<StructId>) -> Option<Layout> {
         let word = |words: u64, spare| Some(Layout { size: 8 * words, alignment: 8, spare: Some(spare) });
         if let Some(inner) = t.optional_inner() {
-            let l = self.layout(inner)?;
+            let l = self.layout(inner, outer)?;
             return Some(match l.spare? {
                 0 => Layout { size: l.size + 1, spare: None, ..l },
                 n => Layout { spare: Some(n - 1), ..l },
             });
         }
         if let Some(elems) = t.tuple_elems() {
-            return self.layout_of(elems.into_iter().map(|e| e.1));
+            return self.layout_of(elems.into_iter().map(|e| e.1), outer);
         }
         match t {
             Type::Void => Some(Layout { size: 0, alignment: 1, spare: Some(0) }),
@@ -65,7 +65,14 @@ impl Checker {
                         return None;
                     }
                 }
-                self.layout_of(info.fields.iter().map(|f| f.ty))
+                // (Types that are part of themselves are found later.)
+                if outer.contains(&id) {
+                    return None;
+                }
+                outer.push(id);
+                let all = self.layout_of(info.fields.iter().map(|f| f.ty), outer);
+                outer.pop();
+                all
             }
             Type::Enum(id) => {
                 let info = self.struct_info(id);
@@ -87,10 +94,10 @@ impl Checker {
     }
 
     /// The layout of a struct or tuple of `parts`.
-    fn layout_of(&self, parts: impl Iterator<Item = Type>) -> Option<Layout> {
+    fn layout_of(&self, parts: impl Iterator<Item = Type>, outer: &mut Vec<StructId>) -> Option<Layout> {
         let mut all = Layout { size: 0, alignment: 1, spare: Some(0) };
         for t in parts {
-            let l = self.layout(t)?;
+            let l = self.layout(t, outer)?;
             all.size = all.size.next_multiple_of(l.alignment) + l.size;
             all.alignment = all.alignment.max(l.alignment);
             all.spare = all.spare.zip(l.spare).map(|(a, b)| a.max(b));
@@ -116,9 +123,10 @@ impl Checker {
         let stands_in = matches!(t, Type::Struct(id) if standins::is_stand_in(&self.struct_info(id).name));
         let known = match raw && !stands_in {
             true => self.raw_layout(t).map(|l| (l.size, l.alignment)),
-            false => self.layout(t).map(|l| (l.size, l.alignment)),
+            false => self.layout(t, &mut Vec::new()).map(|l| (l.size, l.alignment)),
         };
         let Some((size, alignment)) = known else {
+            self.struct_order()?;
             let what = if raw { "raw memory" } else { "the memory layout" };
             return Err(Diagnostic::error(e.span, format!("{what} of '{t}' values is not supported yet")));
         };

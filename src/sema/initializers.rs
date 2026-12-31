@@ -739,7 +739,7 @@ impl Checker {
 
     /// The functions that stand for the calls of the initializers `init?`
     /// of `id`.
-    fn failable(&self, id: StructId) -> impl Iterator<Item = &FuncSig> {
+    pub(super) fn failable(&self, id: StructId) -> impl Iterator<Item = &FuncSig> {
         let name = &self.struct_info(id).name;
         let name = name.split('<').next().unwrap_or(name).to_string();
         let given = move |k: &MethodKey| self.forwarded.contains(&(name.clone(), k.1.clone(), k.2.clone()));

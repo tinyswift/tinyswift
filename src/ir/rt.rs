@@ -124,6 +124,23 @@ pub fn props_table() -> Vec<u8> {
     range_table(crate::unicode_tables::CHAR_PROPS)
 }
 
+/// Where the tables for equal strings go, in programs that compare strings:
+/// `_normalTable()` and `_decompositions()` in the Swift source.
+pub const NORMAL_TABLE: u32 = 98304;
+const DECOMPOSITIONS: u32 = NORMAL_TABLE + 8192;
+
+/// What NFC may change, laid out like the grapheme table.
+pub fn normal_table() -> Vec<u8> {
+    range_table(crate::unicode_tables::NORMALIZATION)
+}
+
+/// The scalars that stand for others: how many, then a word for each.
+pub fn decompositions() -> Vec<u8> {
+    let t = crate::unicode_tables::DECOMPOSITIONS;
+    let count = [t.len() as u64];
+    count.iter().chain(t).flat_map(|w| w.to_le_bytes()).collect()
+}
+
 /// The Unicode tables that `m` reads: (address, bytes) pairs.
 pub(super) fn tables(m: &Module) -> Vec<(u32, Vec<u8>)> {
     let mut out = Vec::new();
@@ -137,12 +154,31 @@ pub(super) fn tables(m: &Module) -> Vec<(u32, Vec<u8>)> {
             "rt:_tsFindCharacter",
             "rt:_tsGraphemeStart",
             "rt:_tsCharacterAt",
+            "rt:_tsStrContains",
+            "rt:_tsStrHasPrefix",
+            "rt:_tsStrHasSuffix",
         ],
     ) {
         out.push((GRAPHEME_TABLE, grapheme_table()));
     }
     if uses(m, &["rt:_tsCharProps"]) {
         out.push((PROPS_TABLE, props_table()));
+    }
+    if uses(
+        m,
+        &[
+            "rt:_tsStrEq",
+            "rt:_tsStrLess",
+            "rt:_tsStrHash",
+            "rt:_tsStrContains",
+            "rt:_tsStrHasPrefix",
+            "rt:_tsStrHasSuffix",
+            "rt:_tsNextPiece",
+            "rt:_tsFindCharacter",
+        ],
+    ) {
+        out.push((NORMAL_TABLE, normal_table()));
+        out.push((DECOMPOSITIONS, decompositions()));
     }
     out
 }

@@ -201,6 +201,153 @@ func labelsOf(_ list: [Token]) -> [(String, Bool)] {
 let taskLocal =
     "@propertyWrapper final class TaskLocal<Value> { init(wrappedValue: Value) {}; var wrappedValue: Value { x }; var projectedValue: TaskLocal<Value> { self } }"
 
+let weakWrapper =
+    "@propertyWrapper struct __Weakly<T> { init(wrappedValue: T?) {}; var wrappedValue: T? { get { x } set { } } }"
+
+let unownedWrapper =
+    "@propertyWrapper struct __Unownedly<T> { init(wrappedValue: T) {}; var wrappedValue: T { get { x } set { } } }"
+
+// What braces are around.
+enum Inside: Equatable {
+    case ofStruct, ofOtherType, ofCode
+}
+
+// The type of the object `name`, where it is plain to see in what comes
+// before `end`: `let name: C`, `(name: C)` or `let name = C(...)`.
+func plainTypeOf(_ tokens: [Token], _ name: String, _ end: Int) -> [Token] {
+    var k = end - 2
+    while k > 1 {
+        k -= 1
+        if identText(tokens[k]) != name {
+            continue
+        }
+        let variable = isPunctIn(tokens, k - 1, "let") || isPunctIn(tokens, k - 1, "var")
+        let parameter = isPunctIn(tokens, k - 1, "(") || isPunctIn(tokens, k - 1, ",") || isPunctIn(tokens, k - 1, "_") || !identText(tokens[k - 1]).isEmpty
+        let value = variable && isPunctIn(tokens, k + 1, "=")
+        guard let c = identText(tokens[k + 2]).first, c.isUppercase,
+            value || ((variable || parameter) && isPunctIn(tokens, k + 1, ":"))
+        else {
+            continue
+        }
+        var last = k + 3
+        if isPunctIn(tokens, last, "<") {
+            while last < end && !isPunctIn(tokens, last, ">") {
+                last += 1
+            }
+            last += 1
+        }
+        if last < end && (!value || isPunctIn(tokens, last, "(")) {
+            return Array(tokens[k + 2..<last])
+        }
+    }
+    return []
+}
+
+// Makes `weak var x: C?` that is no property of a class
+// `@__Weakly var x: C? = nil`, a wrapper of the library (in
+// src/sema/more.swift), and `unowned let y: C` `@__Unownedly var y: C`.
+// Whether there are some of each.
+func weakVariables(_ tokens: inout [Token]) -> (Bool, Bool) {
+    var open: [Inside] = []
+    var next = Inside.ofCode
+    var found: [(Int, Int)] = []
+    var (weaks, unowneds) = (false, false)
+    for k in 0..<tokens.count {
+        if isPunctToken(tokens[k], "struct") {
+            next = .ofStruct
+        } else if isPunctToken(tokens[k], "enum") || ["class", "actor", "protocol", "extension"].contains(identText(tokens[k])) {
+            next = .ofOtherType
+        } else if isPunctToken(tokens[k], "func") || isPunctToken(tokens[k], "var") || isPunctToken(tokens[k], "let")
+            || isPunctToken(tokens[k], "init") || ["init", "subscript", "deinit"].contains(identText(tokens[k]))
+        {
+            next = .ofCode
+        } else if isPunctToken(tokens[k], "{") {
+            open.append(next)
+            next = .ofCode
+        } else if isPunctToken(tokens[k], "}") {
+            _ = open.popLast()
+        } else if open.isEmpty || open[open.count - 1] != .ofOtherType, ["weak", "unowned"].contains(identText(tokens[k])),
+            !isPunctIn(tokens, k - 1, "static"), wordText(tokens, k - 1) != "static"
+        {
+            // (`weak private(set) var`, too.)
+            var i = k + 1
+            while beforeType.contains(wordText(tokens, i)) {
+                i += isPunctIn(tokens, i + 1, "(") ? 4 : 1
+            }
+            let weak = identText(tokens[k]) == "weak"
+            if isPunctIn(tokens, i, "var") || (!weak && isPunctIn(tokens, i, "let")) {
+                found.append((k, i))
+                weaks = weaks || weak
+                unowneds = unowneds || !weak
+            }
+        }
+    }
+    for (k, place) in found.reversed() {
+        let weak = identText(tokens[k]) == "weak"
+        let word = tokens[place]
+        tokens[place] = Token(
+            tok: .punct("var"), newlineBefore: word.newlineBefore, spaceBefore: word.spaceBefore, at: word.at, end: word.end)
+        // `= nil`, unless it has a value.
+        var end = place + 1
+        var depth = 0
+        while end < tokens.count - 1 {
+            let t = tokens[end]
+            if isPunctToken(t, "(") || isPunctToken(t, "[") || isPunctToken(t, "<") {
+                depth += 1
+            } else if isPunctToken(t, ")") || isPunctToken(t, "]") || isPunctToken(t, ">") {
+                depth -= 1
+            }
+            if depth == 0 && (t.newlineBefore || ["=", ";", "}", "{"].contains(where: { isPunctToken(t, $0) })) {
+                break
+            }
+            end += 1
+        }
+        if weak && !isPunctIn(tokens, end, "=") {
+            let last = tokens[end - 1]
+            tokens.insert(contentsOf: quotedTokens("= nil", last.at, last.end), at: end)
+        }
+        // `weak var x = y`
+        if end == place + 2 && isPunctIn(tokens, end, "=") {
+            let after = end + 2
+            let ends =
+                after >= tokens.count || tokens[after].newlineBefore || isPunctIn(tokens, after, ";")
+                || isPunctIn(tokens, after, "}")
+            let n = identText(tokens[end + 1])
+            let of = ends && !n.isEmpty ? plainTypeOf(tokens, n, k) : []
+            if !of.isEmpty {
+                let last = tokens[end - 1]
+                var all = quotedTokens(":", last.at, last.end)
+                for t in of {
+                    all.append(
+                        Token(tok: t.tok, newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: last.at, end: last.end))
+                }
+                if weak {
+                    all += quotedTokens("?", last.at, last.end)
+                }
+                tokens.insert(contentsOf: all, at: end)
+            }
+        }
+        // Before `private` and the like.
+        var first = k
+        while first > 0 && !tokens[first].newlineBefore {
+            if beforeType.contains(wordText(tokens, first - 1)) {
+                first -= 1
+            } else if first > 3 && isPunctIn(tokens, first - 1, ")") && wordText(tokens, first - 2) == "set" {
+                first -= 4
+            } else {
+                break
+            }
+        }
+        let mark = Token(
+            tok: .ident(weak ? "@__Weakly" : "@__Unownedly"), newlineBefore: tokens[first].newlineBefore, spaceBefore: true, at: tokens[k].at,
+            end: tokens[k].end)
+        tokens.remove(at: k)
+        tokens[first].newlineBefore = false
+        tokens.insert(mark, at: first)
+    }
+    return (weaks, unowneds)
+}
+
 // Whether `tokens` have variables marked with the library's `@TaskLocal`.
 func usesTaskLocals(_ tokens: [Token]) -> Bool {
     var uses = false
@@ -248,6 +395,18 @@ func findWrappers(_ files: inout [[Token]]) throws -> [String: Wrapper] {
         // (The library's, in `src/sema/task_locals.swift`.)
         var library = [quotedTokens(taskLocal, noPlace, noPlace)]
         found = try findWrappers(&library)
+    }
+    var (weak, unowned) = (false, false)
+    for f in 0..<files.count {
+        let (some, others) = weakVariables(&files[f])
+        weak = weak || some
+        unowned = unowned || others
+    }
+    for text in (weak ? [weakWrapper] : []) + (unowned ? [unownedWrapper] : []) {
+        var library = [quotedTokens(text, noPlace, noPlace)]
+        for (name, w) in try findWrappers(&library) {
+            found[name] = w
+        }
     }
     var marks: [(Int, Int, Int)] = []
     for tokens in files {

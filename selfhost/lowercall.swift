@@ -1124,7 +1124,7 @@ extension Lower {
     }
 
     func enumCase(_ t: Ty, _ name: String, _ args: [Arg]) throws -> Val {
-        guard case .named(let n) = t, let k = caseNamed(info(n), name) else {
+        guard case .named(let n) = t, let k = caseNamed(info(n), name), let args = k.filled(args) else {
             throw missing("this enum case")
         }
         var slots = [int(2 + caseIndex(n, name))]

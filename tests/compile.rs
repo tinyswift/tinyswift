@@ -2554,7 +2554,9 @@ fn build_cache() {
         String::from_utf8(out.stdout).unwrap()
     };
     assert_eq!(run(), "fresh\n");
-    let entries: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut entries: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path()).collect();
+    // (Besides the one that says when the cache was last looked through.)
+    entries.retain(|p| !p.ends_with("tidied"));
     assert_eq!(entries.len(), 1);
     // Replace the cached executable: the next run must use it.
     #[cfg(unix)]

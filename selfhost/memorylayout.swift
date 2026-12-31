@@ -30,9 +30,10 @@ let structsLikeSwift = [
 ]
 
 extension Checker {
-    func memoryShape(_ t: Ty) -> MemoryShape? {
+    // `outer` are the types that `t` is part of, which cannot be part of it.
+    func memoryShape(_ t: Ty, _ outer: [String] = []) -> MemoryShape? {
         if let inner = optionalInner(t) {
-            guard var l = memoryShape(inner), l.spare >= 0 else {
+            guard var l = memoryShape(inner, outer), l.spare >= 0 else {
                 return nil
             }
             if l.spare == 0 {
@@ -43,7 +44,7 @@ extension Checker {
         }
         switch t {
         case .tuple(_, let elems):
-            return memoryShape(of: elems)
+            return memoryShape(of: elems, outer)
         case .void:
             return MemoryShape(size: 0, alignment: 1, spare: 0)
         case .bool:
@@ -84,6 +85,9 @@ extension Checker {
                     return nil
                 }
             }
+            if outer.contains(n) {
+                return nil
+            }
             var parts: [Ty] = []
             for f in info.fields {
                 guard let ft = f.ty else {
@@ -91,7 +95,7 @@ extension Checker {
                 }
                 parts.append(ft)
             }
-            return memoryShape(of: parts)
+            return memoryShape(of: parts, outer + [n])
         default:
             if same(t, .sized("Float")) {
                 return MemoryShape(size: 4, alignment: 4, spare: 0)
@@ -104,10 +108,10 @@ extension Checker {
     }
 
     // The layout of a struct or tuple of `parts`.
-    func memoryShape(of parts: [Ty]) -> MemoryShape? {
+    func memoryShape(of parts: [Ty], _ outer: [String]) -> MemoryShape? {
         var all = MemoryShape(size: 0, alignment: 1, spare: 0)
         for t in parts {
-            guard let l = memoryShape(t) else {
+            guard let l = memoryShape(t, outer) else {
                 return nil
             }
             all.size = (all.size + l.alignment - 1) / l.alignment * l.alignment + l.size
@@ -139,6 +143,7 @@ extension Checker {
             known = MemoryShape(size: l.size, alignment: l.alignment, spare: 0)
         }
         guard let l = known else {
+            try checkContainment()
             throw CheckError(
                 message: "\(raw ? "raw memory" : "the memory layout") of '\(display(t))' values is not supported yet",
                 at: e.at, end: e.end)

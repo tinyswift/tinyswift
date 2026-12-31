@@ -121,6 +121,19 @@ struct ObjectIdentifier: Hashable, Comparable, CustomDebugStringConvertible {
     static func < (a: ObjectIdentifier, b: ObjectIdentifier) -> Bool { a.__bits < b.__bits }
     var debugDescription: String { "ObjectIdentifier(0x\(String(__bits, radix: 16)))" }
 }
+// Whether only `object` refers to its object. Every object starts with the
+// number of references to it.
+func isKnownUniquelyReferenced<T: AnyObject>(_ object: inout T) -> Bool {
+    let bits = __tsObjectBits(object)
+    return __tsReferences(bits) == 1
+}
+func isKnownUniquelyReferenced<T: AnyObject>(_ object: inout T?) -> Bool {
+    if object == nil {
+        return false
+    }
+    let bits = __tsObjectBits(object!)
+    return __tsReferences(bits) == 1
+}
 // What has an identity of its own: an object, if it does not say another.
 protocol Identifiable<ID> {
     associatedtype ID: Hashable
@@ -209,6 +222,51 @@ func withExtendedLifetime<T, R>(_ x: T, _ body: () throws -> R) rethrows -> R {
 }
 func withExtendedLifetime<T, R>(_ x: T, _ body: (T) throws -> R) rethrows -> R {
     return try body(x)
+}
+func unsafeBitCast<T, U>(_ x: T, to type: U.Type) -> U {
+    let p = UnsafeMutablePointer<T>.allocate(capacity: 1)
+    defer { p.deallocate() }
+    p[0] = x
+    return UnsafeRawPointer(p).load(as: U.self)
+}
+func withoutActuallyEscaping<C, R>(_ closure: C, do body: (C) throws -> R) rethrows -> R {
+    return try body(closure)
+}
+func _isDebugAssertConfiguration() -> Bool {
+    var checked = false
+    assert(
+        {
+            checked = true
+            return true
+        }())
+    return checked
+}
+func __String_withCString<R>(_ s: String, _ body: (UnsafePointer<Int8>) throws -> R) rethrows -> R {
+    let bytes = Array(s.utf8)
+    let p = UnsafeMutablePointer<Int8>.allocate(capacity: bytes.count + 1)
+    defer { p.deallocate() }
+    for i in 0..<bytes.count {
+        p[i] = Int8(bitPattern: bytes[i])
+    }
+    p[bytes.count] = 0
+    return try body(UnsafePointer(p))
+}
+extension __StringIndex {
+    init(utf16Offset offset: Int, in s: String) {
+        var at = 0
+        var units = 0
+        for scalar in s.unicodeScalars {
+            if units >= offset {
+                break
+            }
+            units += scalar.value > 0xffff ? 2 : 1
+            at += scalar.value < 0x80 ? 1 : scalar.value < 0x800 ? 2 : scalar.value < 0x10000 ? 3 : 4
+        }
+        self.init(_offset: at)
+    }
+    func utf16Offset(in s: String) -> Int {
+        return String(s[..<self]).utf16.count
+    }
 }
 // What takes the parts of a literal with `\(...)`.
 protocol StringInterpolationProtocol {
@@ -522,4 +580,73 @@ extension ClosedRange where Bound == Int {
     func shuffled<G: RandomNumberGenerator>(using g: inout G) -> [Int] {
         return __Array_shuffled(Array(self), using: &g)
     }
+}
+
+// `weak var x: C?` in a struct is `@__Weakly var x: C? = nil` (see
+// `weak_in_structs` in wrappers.rs, `weakInStructs` in the port). Copies share
+// the box, which never changes.
+final class __WeakHolder<T> {
+    weak var value: T?
+    init(_ value: T?) {
+        self.value = value
+    }
+}
+struct __Weakly<T> {
+    var __box: __WeakHolder<T>
+    init(wrappedValue: T?) {
+        __box = __WeakHolder<T>(wrappedValue)
+    }
+    var wrappedValue: T? {
+        get {
+            return __box.value
+        }
+        set {
+            __box = __WeakHolder<T>(newValue)
+        }
+    }
+}
+struct __Unownedly<T> {
+    var __box: __WeakHolder<T>
+    init(wrappedValue: T) {
+        __box = __WeakHolder<T>(wrappedValue)
+    }
+    var wrappedValue: T {
+        get {
+            guard let value = __box.value else {
+                fatalError("Attempted to read an unowned reference but the object was already deallocated")
+            }
+            return value
+        }
+        set {
+            __box = __WeakHolder<T>(newValue)
+        }
+    }
+}
+
+// Text that ends with a 0, as C has it.
+func __tsCBytes(_ p: UnsafePointer<Int8>) -> [UInt8] {
+    var bytes: [UInt8] = []
+    var i = 0
+    while p[i] != 0 {
+        bytes.append(UInt8(bitPattern: p[i]))
+        i += 1
+    }
+    return bytes
+}
+func __String_init(cString p: UnsafePointer<Int8>) -> String {
+    return String(decoding: __tsCBytes(p), as: UTF8.self)
+}
+func __String_init(cString p: UnsafePointer<UInt8>) -> String {
+    var bytes: [UInt8] = []
+    var i = 0
+    while p[i] != 0 {
+        bytes.append(p[i])
+        i += 1
+    }
+    return String(decoding: bytes, as: UTF8.self)
+}
+func __String_init(validatingCString p: UnsafePointer<Int8>) -> String? {
+    let bytes = __tsCBytes(p)
+    let text = String(decoding: bytes, as: UTF8.self)
+    return Array(text.utf8) == bytes ? text : nil
 }

@@ -206,3 +206,50 @@ struct UUID: Hashable, Comparable, CustomStringConvertible, Sendable {
         return a.__high != b.__high ? a.__high < b.__high : a.__low < b.__low
     }
 }
+// Percent encoding: the scalars that are not allowed, and all outside ASCII,
+// as the bytes of their UTF-8.
+func __String_addingPercentEncoding(_ s: String, withAllowedCharacters allowed: CharacterSet) -> String? {
+    let digits = Array("0123456789ABCDEF".utf8)
+    var out: [UInt8] = []
+    for b in s.utf8 {
+        if b < 128 && allowed.contains(Unicode.Scalar(b)) {
+            out.append(b)
+        } else {
+            out.append(37)
+            out.append(digits[Int(b >> 4)])
+            out.append(digits[Int(b & 15)])
+        }
+    }
+    return String(decoding: out, as: UTF8.self)
+}
+func __String_get_removingPercentEncoding(_ s: String) -> String? {
+    let all = Array(s.utf8)
+    var out: [UInt8] = []
+    var i = 0
+    while i < all.count {
+        if all[i] == 37 {
+            guard i + 2 < all.count, let a = __tsHexDigit(all[i + 1]), let b = __tsHexDigit(all[i + 2]) else {
+                return nil
+            }
+            out.append(a << 4 | b)
+            i += 3
+        } else {
+            out.append(all[i])
+            i += 1
+        }
+    }
+    let text = String(decoding: out, as: UTF8.self)
+    return Array(text.utf8) == out ? text : nil
+}
+func __tsHexDigit(_ b: UInt8) -> UInt8? {
+    switch b {
+    case 48...57:
+        return b - 48
+    case 65...70:
+        return b - 55
+    case 97...102:
+        return b - 87
+    default:
+        return nil
+    }
+}

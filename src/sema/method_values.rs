@@ -57,6 +57,14 @@ impl Checker {
         match &e.kind {
             ExprKind::Member(base, written, at) => {
                 let (name, labels) = parts(written);
+                // `Box.init` of a `Box<T>`: the arguments say what `T` is.
+                if name == "init"
+                    && let ExprKind::Name(n) = &base.kind
+                    && let Some(meant) = self.generic_initializer(n, &labels, &want)
+                {
+                    let callee = Callee::Name(n.clone(), base.span);
+                    return Ok(self.calling(Called::Plain(callee), Some(meant), &want, span));
+                }
                 if self.may_name_type(base) {
                     let Some(t) = self.named_type(base) else { return Ok(None) };
                     let Ok(t) = self.resolve_value_type(&t) else { return Ok(None) };
@@ -223,7 +231,54 @@ impl Checker {
             let labels = info.fields.iter().map(|f| Some(f.name.clone())).collect();
             return Ok(Some(Meant { labels, params: fields, throws: false, is_async: false }));
         }
-        self.choose(t, FuncKind::Init, "init", labels, want, at)
+        let mut chosen = self.choose(t, FuncKind::Init, "init", labels, want, at)?;
+        // (An `init?` itself throws where it returns `nil`.)
+        if let Some(m) = &mut chosen
+            && let Some(f) = self.failable(id).find(|f| f.labels == m.labels)
+        {
+            m.throws = f.throws.is_some();
+        }
+        Ok(chosen)
+    }
+
+    /// The initializer that `n.init` means for the parameters that are
+    /// wanted, if `n` is a generic type.
+    fn generic_initializer(
+        &self,
+        n: &str,
+        labels: &Option<Vec<Option<String>>>,
+        want: &Option<(Vec<Type>, Type)>,
+    ) -> Option<Meant> {
+        let ps = &want.as_ref()?.0;
+        let parts = if let [t] = ps.as_slice() { t.tuple_elems() } else { None };
+        let parts: Vec<Type> = parts.into_iter().flatten().map(|e| e.1).collect();
+        let meant = |labels: Vec<Option<String>>, params: &[Type]| {
+            Some(Meant { labels, params: params.to_vec(), throws: false, is_async: false })
+        };
+        let Some(item) = self.generic_types.get(n) else {
+            let library = matches!(n, "Array" | "Set") && ps.len() == 1 && labels.is_none();
+            return if library { meant(vec![None], ps) } else { None };
+        };
+        let (methods, fields) = match item {
+            Item::Struct(s) if s.is_class => (&s.methods, None),
+            Item::Struct(s) => (&s.methods, Some(&s.fields)),
+            Item::Enum(e) => (&e.methods, None),
+            _ => return None,
+        };
+        let mut all: Vec<Vec<Option<String>>> =
+            methods.iter().filter(|m| m.kind == FuncKind::Init).map(param_labels).collect();
+        if let Some(fields) = fields
+            && all.is_empty()
+        {
+            all.push(fields.iter().map(|f| Some(f.name.clone())).collect());
+        }
+        all.retain(|l| labels.as_ref().is_none_or(|w| w == l));
+        for types in [ps, &parts] {
+            if let Some(l) = all.iter().find(|l| !l.is_empty() && l.len() == types.len()) {
+                return meant(l.clone(), types);
+            }
+        }
+        None
     }
 
     /// `{ $a, $b in called($a, label: $b) }`.

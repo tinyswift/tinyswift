@@ -989,6 +989,7 @@ impl Resolver<'_> {
                 r.opt_type(&mut e.raw_type)?;
                 for c in &mut e.cases {
                     c.payload.iter_mut().try_for_each(|(_, t)| r.type_ref(t))?;
+                    c.defaults.iter_mut().flatten().try_for_each(|e| r.expr(e))?;
                     c.raw.iter_mut().try_for_each(|x| r.expr(x))?;
                 }
                 r.members(&mut [], &mut e.methods, &mut e.statics)

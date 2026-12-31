@@ -20,6 +20,16 @@ struct ArraySlice<Element>: Sequence, CustomStringConvertible {
         startIndex = 0
         endIndex = elements.count
     }
+    init<S: Sequence>(_ elements: S) where S.Element == Element {
+        __base = Array(elements)
+        startIndex = 0
+        endIndex = __base.count
+    }
+    init(repeating value: Element, count: Int) {
+        __base = [Element](repeating: value, count: count)
+        startIndex = 0
+        endIndex = count
+    }
     static func __fromArrayLiteral(_ elements: [Element]) -> ArraySlice<Element> {
         return ArraySlice<Element>(elements)
     }
@@ -118,6 +128,21 @@ struct ArraySlice<Element>: Sequence, CustomStringConvertible {
         precondition(i >= startIndex && i < endIndex && j >= startIndex && j < endIndex, "Index out of bounds")
         __base.swapAt(i, j)
     }
+    mutating func __put(_ xs: [Element]) {
+        for i in 0..<xs.count {
+            __base[startIndex + i] = xs[i]
+        }
+    }
+    mutating func sort(by areInIncreasingOrder: (Element, Element) throws -> Bool) rethrows {
+        var xs = __items()
+        try xs.sort(by: areInIncreasingOrder)
+        __put(xs)
+    }
+    mutating func reverse() {
+        var xs = __items()
+        xs.reverse()
+        __put(xs)
+    }
     func prefix(_ n: Int) -> ArraySlice<Element> {
         precondition(n >= 0, "Can't take a prefix of negative length from a collection")
         return __tsSubSlice(self, startIndex, startIndex + __tsAtMost(n, count))
@@ -165,6 +190,13 @@ struct ArraySlice<Element>: Sequence, CustomStringConvertible {
         return "\(__items())"
     }
 }
+extension ArraySlice where Element: Comparable {
+    mutating func sort() {
+        var xs = __items()
+        xs.sort()
+        __put(xs)
+    }
+}
 extension ArraySlice: Equatable where Element: Equatable {
     static func == (a: ArraySlice<Element>, b: ArraySlice<Element>) -> Bool {
         if a.count != b.count {
@@ -203,6 +235,10 @@ struct __Metatype<T>: __AnyMetatype {
         return __tsTypeId()
     }
 }
+// The class of an object that may be of a subclass.
+func __tsClassType<T>(_ object: T) -> Any.Type {
+    return __typeOf(object)
+}
 func __tsSameType(_ a: Any.Type?, _ b: Any.Type?) -> Bool {
     if let a, let b {
         return a.__id == b.__id
@@ -226,6 +262,11 @@ func __tsSlice<T>(_ xs: [T], _ lo: Int, _ hi: Int) -> ArraySlice<T> {
     precondition(hi <= xs.count, "Array index is out of range")
     precondition(lo <= hi, "Range requires lowerBound <= upperBound")
     return ArraySlice<T>(__base: xs, __from: lo, __to: hi)
+}
+// `a[r]`, where `r` is a value.
+func __tsSliceBy<T, R: RangeExpression>(_ xs: [T], _ range: R) -> ArraySlice<T> where R.Bound == Int {
+    let r = range.__within(0, xs.count) { $0 + 1 }
+    return __tsSlice(xs, r.lowerBound, r.upperBound)
 }
 func __tsSliceThrough<T>(_ xs: [T], _ lo: Int, _ hi: Int) -> ArraySlice<T> {
     return __tsSlice(xs, lo, hi + 1)
@@ -255,6 +296,21 @@ func __tsSubSliceAll<T>(_ xs: ArraySlice<T>) -> ArraySlice<T> {
     return xs
 }
 // `(a, b) < (c, d)`: by the first values that differ.
+func __Tuple_equal2<A: Equatable, B: Equatable>(_ x: (A, B), _ y: (A, B), _ wanted: Bool) -> Bool {
+    return (x.0 == y.0 && x.1 == y.1) == wanted
+}
+func __Tuple_equal3<A: Equatable, B: Equatable, C: Equatable>(_ x: (A, B, C), _ y: (A, B, C), _ wanted: Bool) -> Bool {
+    return (x.0 == y.0 && x.1 == y.1 && x.2 == y.2) == wanted
+}
+func __Tuple_equal4<A: Equatable, B: Equatable, C: Equatable, D: Equatable>(_ x: (A, B, C, D), _ y: (A, B, C, D), _ wanted: Bool) -> Bool {
+    return (x.0 == y.0 && x.1 == y.1 && x.2 == y.2 && x.3 == y.3) == wanted
+}
+func __Tuple_equal5<A: Equatable, B: Equatable, C: Equatable, D: Equatable, E: Equatable>(_ x: (A, B, C, D, E), _ y: (A, B, C, D, E), _ wanted: Bool) -> Bool {
+    return (x.0 == y.0 && x.1 == y.1 && x.2 == y.2 && x.3 == y.3 && x.4 == y.4) == wanted
+}
+func __Tuple_equal6<A: Equatable, B: Equatable, C: Equatable, D: Equatable, E: Equatable, F: Equatable>(_ x: (A, B, C, D, E, F), _ y: (A, B, C, D, E, F), _ wanted: Bool) -> Bool {
+    return (x.0 == y.0 && x.1 == y.1 && x.2 == y.2 && x.3 == y.3 && x.4 == y.4 && x.5 == y.5) == wanted
+}
 func __Tuple_less2<A: Comparable, B: Comparable>(_ x: (A, B), _ y: (A, B), _ orEqual: Bool) -> Bool {
     if x.0 != y.0 {
         return x.0 < y.0
@@ -680,12 +736,12 @@ func __tsReplaceFrom<T, S: Sequence>(_ xs: inout [T], _ lo: Int, _ other: S) whe
     __tsReplace(&xs, lo, xs.count, other)
 }
 func __Array_replaceSubrange<T, R: RangeExpression, S: Sequence>(_ xs: inout [T], _ subrange: R, with new: S)
-where S.Element == T {
-    let r = subrange.__range()
+where S.Element == T, R.Bound == Int {
+    let r = subrange.__within(0, xs.count) { $0 + 1 }
     __tsReplace(&xs, r.lowerBound, r.upperBound, new)
 }
-func __Array_removeSubrange<T, R: RangeExpression>(_ xs: inout [T], _ subrange: R) {
-    let r = subrange.__range()
+func __Array_removeSubrange<T, R: RangeExpression>(_ xs: inout [T], _ subrange: R) where R.Bound == Int {
+    let r = subrange.__within(0, xs.count) { $0 + 1 }
     let none: [T] = []
     __tsReplace(&xs, r.lowerBound, r.upperBound, none)
 }
@@ -695,6 +751,17 @@ func __Array_insert<T, S: Sequence>(_ xs: inout [T], contentsOf new: S, at i: In
 func __Array_joined<T>(_ xs: [[T]]) -> [T] {
     var out: [T] = []
     for x in xs {
+        out.append(contentsOf: x)
+    }
+    return out
+}
+func __Array_joined<T, S: Sequence>(_ xs: [[T]], separator: S) -> [T] where S.Element == T {
+    let between = Array(separator)
+    var out: [T] = []
+    for (i, x) in xs.enumerated() {
+        if i > 0 {
+            out.append(contentsOf: between)
+        }
         out.append(contentsOf: x)
     }
     return out
@@ -798,12 +865,15 @@ func __String_removeAll(_ s: inout String, keepingCapacity: Bool = false) {
 func __String_removeAll(_ s: inout String, where test: (Character) throws -> Bool) rethrows {
     s = try s.filter { try !test($0) }
 }
-func __String_replaceSubrange(_ s: inout String, _ r: Range<__StringIndex>, with new: String) {
+func __String_replaceSubrange<R: RangeExpression>(_ s: inout String, _ range: R, with new: String)
+where R.Bound == __StringIndex {
+    let text = s
+    let r = range.__within(text.startIndex, text.endIndex) { text.index(after: $0) }
     let lo = __tsStrOffset(s, r.lowerBound)
     let hi = __tsStrOffset(s, r.upperBound)
     s = _tsSubstring(s, 0, lo) + new + _tsSubstring(s, hi, _tsStrCount(s))
 }
-func __String_removeSubrange(_ s: inout String, _ r: Range<__StringIndex>) {
+func __String_removeSubrange<R: RangeExpression>(_ s: inout String, _ r: R) where R.Bound == __StringIndex {
     __String_replaceSubrange(&s, r, with: "")
 }
 func __String_insert(_ s: inout String, _ c: Character, at i: __StringIndex) {
@@ -1075,4 +1145,52 @@ func __tsRandomFloatIn(_ range: Range<Float>) -> Float {
 }
 func __tsRandomFloatIn(_ range: ClosedRange<Float>) -> Float {
     return Float(__tsRandomDouble(Double(range.lowerBound), Double(range.upperBound), true))
+}
+// `xs[from..<upTo].sort()`
+func __tsPartBounds(_ count: Int, _ from: Int, _ upTo: Int?, _ through: Int?) -> Range<Int> {
+    let end = upTo ?? through.map { $0 + 1 } ?? count
+    precondition(from >= 0 && from <= end && end <= count, "Array index is out of range")
+    return from..<end
+}
+func __tsPutPart<T>(_ xs: inout [T], _ from: Int, _ part: [T]) {
+    for i in 0..<part.count {
+        xs[from + i] = part[i]
+    }
+}
+func __Array___sortPart<T: Comparable>(_ xs: inout [T], from: Int = 0, upTo: Int? = nil, through: Int? = nil) {
+    let r = __tsPartBounds(xs.count, from, upTo, through)
+    var part = Array(xs[r.lowerBound..<r.upperBound])
+    part.sort()
+    __tsPutPart(&xs, r.lowerBound, part)
+}
+func __Array___sortPart<T>(
+    _ xs: inout [T], from: Int = 0, upTo: Int? = nil, through: Int? = nil, by isBefore: (T, T) throws -> Bool
+) rethrows {
+    let r = __tsPartBounds(xs.count, from, upTo, through)
+    var part = Array(xs[r.lowerBound..<r.upperBound])
+    try part.sort(by: isBefore)
+    __tsPutPart(&xs, r.lowerBound, part)
+}
+func __Array___reversePart<T>(_ xs: inout [T], from: Int = 0, upTo: Int? = nil, through: Int? = nil) {
+    let r = __tsPartBounds(xs.count, from, upTo, through)
+    var i = r.lowerBound
+    var j = r.upperBound - 1
+    while i < j {
+        xs.swapAt(i, j)
+        i += 1
+        j -= 1
+    }
+}
+func __Array___shufflePart<T>(_ xs: inout [T], from: Int = 0, upTo: Int? = nil, through: Int? = nil) {
+    let r = __tsPartBounds(xs.count, from, upTo, through)
+    var part = Array(xs[r.lowerBound..<r.upperBound])
+    part.shuffle()
+    __tsPutPart(&xs, r.lowerBound, part)
+}
+// `Bool("true")`
+func __Bool_init(_ text: String) -> Bool? {
+    return text == "true" ? true : text == "false" ? false : nil
+}
+func __Bool_init(_ x: Bool) -> Bool {
+    return x
 }

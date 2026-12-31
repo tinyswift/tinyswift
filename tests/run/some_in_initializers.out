@@ -1,0 +1,6 @@
+["the", "cat", "sat"] ["cat", "sat"]
+["a", "b"] true
+["1", "2.5"]
+cat sat ["the", "sat"] ["cat", "sat"]
+2
+[1, 2] 7!

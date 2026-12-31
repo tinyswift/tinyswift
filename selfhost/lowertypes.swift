@@ -504,8 +504,16 @@ extension Lower {
                 let x = i.cases[k]
                 var s = append(buffer, text((nested ? name + "." : "") + x.name))
                 if !x.payload.isEmpty {
-                    s = append(s, text("("))
-                    s = append(try showSlots(s, v, payloadStart(n, x.name), x.labels, x.payload), text(")"))
+                    // (A tuple alone has its own parentheses.)
+                    var alone = false
+                    if x.payload.count == 1 && x.labels[0].isEmpty {
+                        switch x.payload[0] {
+                        case .tuple, .void: alone = true
+                        default: break
+                        }
+                    }
+                    s = append(s, text(alone ? "" : "("))
+                    s = append(try showSlots(s, v, payloadStart(n, x.name), x.labels, x.payload), text(alone ? "" : ")"))
                 }
                 ends.append(edge(s))
                 resume(next)

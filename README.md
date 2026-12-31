@@ -7,7 +7,7 @@ WebAssembly.
 Every tinyswift program is also a valid Swift program. See
 [ROADMAP.md](ROADMAP.md) for the vision and milestones.
 
-> **Status:** early: 0.1.1 is the latest release. It has structs, enums,
+> **Status:** early: 0.1.2 is the latest release. It has structs, enums,
 > classes with ARC, generics, protocols, closures, typed throws,
 > `async`/`await` and actors on all CPU cores, noncopyable types and spans.
 > It lacks much that Swift programs use, such as macros and large parts of
@@ -720,7 +720,7 @@ try FileManager.default.removeItem(atPath: "greeting.txt")
 
 Under WASI, paths are relative to the first preopened directory
 (`wasmtime run --dir . prog.wasm`); WASI 0.2 components cannot use files
-yet. Programs that `tinyswift mcp` runs for an AI agent cannot touch files.
+yet, nor `TimeZone`, which reads the system's. Programs that `tinyswift mcp` runs for an AI agent cannot touch files.
 
 ### Time
 

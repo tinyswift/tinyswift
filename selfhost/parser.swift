@@ -257,6 +257,10 @@ func delayed(_ value: Expr) -> Expr {
     return Expr.closure(Closure(params: [], implicitParams: true, ret: nil, body: [body])).placed(like: value)
 }
 
+// The operators that make a statement an assignment.
+let assignmentMarks = [
+    "=", "+=", "-=", "*=", "/=", "%=", "&<<=", "&>>=", "<<=", ">>=", "&+=", "&-=", "&*=", "&=", "|=", "^=",
+]
 // The hidden stored property of a type whose `deinit` must not always run
 // (selfhost/initializers.swift).
 let discardedFlag = "$discarded"
@@ -524,12 +528,29 @@ struct Stmt {
     }
 }
 
+// `case pattern = value`; for `case let s as any P = value`, the condition
+// `let s = value as? any P`.
+func asked(_ pattern: Pattern, _ value: Expr) -> Cond {
+    if case .cast(let inner, let type) = pattern.kind, case .existential(let all) = type.kind, !all.isEmpty {
+        switch inner.kind {
+        case .wildcard:
+            return .expr(Expr.cast(value, "is", type).placed(value.at, end: value.end))
+        case .bind(let mutable, let name):
+            return .bind(mutable, name, Expr.cast(value, "as?", type).placed(value.at, end: value.end), inner.at)
+        default:
+            break
+        }
+    }
+    return .match(pattern, value)
+}
+
 // Types that only the programs that name one get (see more.swift).
 let moreNames = [
-    "AnyHashable", "TextOutputStream", "MemoryLayout", "Identifiable", "ObjectIdentifier", "AnyIterator", "AnySequence", "IteratorSequence",
+    "AnyHashable", "TextOutputStream", "MemoryLayout", "Identifiable", "ObjectIdentifier", "isKnownUniquelyReferenced", "AnyIterator", "AnySequence", "IteratorSequence",
     "UnfoldSequence", "UnfoldFirstSequence", "sequence", "numericCast", "withExtendedLifetime",
     "StringInterpolation", "DefaultStringInterpolation", "StringInterpolationProtocol",
-    "RandomNumberGenerator", "SystemRandomNumberGenerator",
+    "RandomNumberGenerator", "SystemRandomNumberGenerator", "unsafeBitCast", "withoutActuallyEscaping",
+    "_isDebugAssertConfiguration", "withCString", "utf16Offset", "@__Weakly", "@__Unownedly", "cString", "validatingCString",
 ]
 
 // Whether `t` is a literal with `\(x, label: y)` in it.
@@ -559,10 +580,16 @@ func interpolatesMore(_ t: Token) -> Bool {
 }
 
 let moreCollectionNames = ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement", "difference", "CollectionDifference"]
+// Foundation's types for dates and for decimal numbers (src/sema/dates.swift,
+// decimals.swift).
+let dateNames = ["TimeZone", "Calendar", "DateComponents", "DateFormatter", "Locale"]
+let decimalNames = ["Decimal", "NSNumber", "NSDecimalNumber", "NumberFormatter", "NSDecimalRound"]
 // The names that give or make asynchronous sequences.
 let asyncSequenceNames = [
     "AsyncStream", "AsyncThrowingStream", "AsyncSequence", "AsyncIteratorProtocol", "withTaskGroup", "withThrowingTaskGroup",
 ]
+// Foundation's URLs (src/sema/urls.swift).
+let urlNames = ["URL", "URLComponents", "URLQueryItem"]
 // What gives or names a buffer pointer (src/sema/buffers.swift).
 let bufferNames = [
     "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "UnsafeRawBufferPointer", "UnsafeMutableRawBufferPointer",
@@ -761,6 +788,8 @@ struct EnumCase {
     var name: String
     let labels: [String]
     let payload: [TypeRef]
+    // The default values of the payload.
+    let defaults: [Expr?]
     let raw: Expr?
     var indirect: Bool
     var at = noPlace
@@ -863,6 +892,11 @@ struct File {
     var more = false
     var moreCollections = false
     var buffers = false
+    // Whether it needs Foundation's `dates.swift` and `decimals.swift`.
+    var dates = false
+    var decimals = false
+    // And `urls.swift`.
+    var urls = false
     // Whether it needs `async_sequences.swift` and `task_locals.swift`.
     var asyncSequences = false
     var taskLocals = false
@@ -1349,10 +1383,19 @@ func parseTokens(
             if asyncSequenceNames.contains(word) {
                 file.asyncSequences = true
             }
+            if dateNames.contains(word) {
+                file.dates = true
+            }
+            if decimalNames.contains(word) {
+                file.decimals = true
+            }
+            if urlNames.contains(word) {
+                file.urls = true
+            }
             if bufferNames.contains(word) {
                 file.buffers = true
             }
-            if collectionProtocols.contains(word) {
+            if collectionProtocols.contains(word) || word == "RangeExpression" || word == "relative" {
                 file.collections = true
             }
         }
@@ -1370,7 +1413,8 @@ let noOpModifiers = ["dynamic", "_const", "__consuming"]
 
 // Other names of types, most of them those of C.
 let typeNames = [
-    "Float32": "Float", "Float64": "Double", "CBool": "Bool", "CDouble": "Double", "CFloat": "Float", "CInt": "Int32",
+    "Float32": "Float", "Float64": "Double", "CBool": "Bool", "CChar": "Int8", "CDouble": "Double",
+    "CFloat": "Float", "CInt": "Int32",
     "CLong": "Int", "CLongLong": "Int64", "CShort": "Int16", "CSignedChar": "Int8", "CUnsignedChar": "UInt8",
     "CUnsignedInt": "UInt32", "CUnsignedLong": "UInt", "CUnsignedLongLong": "UInt64", "CUnsignedShort": "UInt16",
 ]
@@ -2413,6 +2457,8 @@ struct Parser {
     // Inside conditions and `switch`/`for` heads, `{` starts the body,
     // not a trailing closure.
     var noTrailing = false
+    // In the expression of a pattern, which a `?` may follow (`case 1?:`).
+    var inPattern = false
     // Whether the type being parsed starts an expression.
     var inExpr = false
     // How many types the type being read is inside of, and itself.
@@ -3092,12 +3138,19 @@ struct Parser {
                 e = Expr.force(e).placed(e.at, end: lastEnd())
                 continue
             }
+            if isPunct("?") && tight && inPattern && [":", ",", ")", "where"].contains(punctAt(1)) {
+                break
+            }
             if isPunct("?") && tight {
                 _ = bump()
                 e = Expr.bind(e).placed(e.at, end: lastEnd())
                 chained = true
                 // `a?.b`, `a?[i]` or `f?(x)`.
                 let tightOpen = (isPunct("[") || isPunct("(")) && !token().spaceBefore
+                // `a? += b` changes what `a` holds, when it holds something.
+                if assignmentMarks.contains(punctAt(0)) {
+                    continue
+                }
                 if !isPunct(".") && !tightOpen {
                     throw ParseError(message: "expected '.', '[' or '(' after '?' in optional chain")
                 }
@@ -3114,7 +3167,13 @@ struct Parser {
                     _ = bump()
                     _ = bump()
                 }
-                var index = try subscriptIndex()
+                // (A range among several is a value like any other.)
+                let start = pos
+                var index = label.isEmpty ? try subscriptIndex() : try expr()
+                if label.isEmpty && isPunct(",") && !isPunctAt(1, "default") {
+                    pos = start
+                    index = try expr()
+                }
                 if !label.isEmpty || (isPunct(",") && !isPunctAt(1, "default")) {
                     var labels = [label]
                     var elems = [index]
@@ -3548,7 +3607,12 @@ struct Parser {
         var keys: [Expr] = []
         var values: [Expr] = []
         while !isPunct("]") {
-            let x = try expr()
+            var x = try expr()
+            // `a...` in front of the bracket, which a subscript takes as it is.
+            if isPunct("...") && isPunctAt(1, "]") {
+                _ = bump()
+                x = oneSided("PartialRangeFrom", x).placed(x.at, end: lastEnd())
+            }
             if (keys.isEmpty && elems.isEmpty && isPunct(":")) || !keys.isEmpty {
                 try expect(":", "between dictionary key and value")
                 keys.append(x)
@@ -3582,6 +3646,10 @@ struct Parser {
         if isIdent("@unchecked") && identAt(1) == "Sendable" {
             _ = bump()
             unchecked = true
+        }
+        // (The type and the protocol are another module's: it changes nothing.)
+        if isIdent("@retroactive") {
+            _ = bump()
         }
         return unaliased(try identName("protocol name"))
     }
@@ -4527,7 +4595,7 @@ struct Parser {
                 out.append(.typeDecl(try classDecl()))
                 try endOfStmt()
             } else {
-                if atWrapper() {
+                if atWrapper() && !identAt(0).hasPrefix("@__") {
                     throw ParseError(
                         message: "property wrappers are not yet supported in top-level code", at: here(), end: token().end)
                 }
@@ -5601,6 +5669,7 @@ struct Parser {
                     let place = nameAt
                     var labels: [String] = []
                     var payload: [TypeRef] = []
+                    var defaults: [Expr?] = []
                     if isPunct("(") && !token().newlineBefore {
                         _ = bump()
                         while !isPunct(")") {
@@ -5614,9 +5683,15 @@ struct Parser {
                                 label = unlabeled ? "" : identAt(0)
                                 _ = bump()
                                 _ = bump()
+                            } else if !keywordLabel(0).isEmpty && isPunctAt(1, ":") {
+                                // `case missing(for: String)`
+                                label = keywordLabel(0)
+                                _ = bump()
+                                _ = bump()
                             }
                             labels.append(label)
                             payload.append(try typeRef())
+                            defaults.append(eat("=") ? try expr() : nil)
                             if !eat(",") {
                                 break
                             }
@@ -5628,7 +5703,8 @@ struct Parser {
                         raw = try unary()
                     }
                     body.cases.append(
-                        EnumCase(name: cname, labels: labels, payload: payload, raw: raw, indirect: indirect, at: place))
+                        EnumCase(
+                            name: cname, labels: labels, payload: payload, defaults: defaults, raw: raw, indirect: indirect, at: place))
                     if !eat(",") {
                         break
                     }
@@ -5723,7 +5799,8 @@ struct Parser {
                 let start = here()
                 _ = bump()
                 var generics = try genericParams()
-                let params = try indexParams()
+                var params = try indexParams()
+                ownGenerics(&generics, &params)
                 try expect("->", "after subscript parameters")
                 let ty = try typeRef()
                 let requires = try whereClause(&generics, true)
@@ -5778,7 +5855,8 @@ struct Parser {
                 let forced = isPunct("!")
                 let failable = eat("?") || eat("!")
                 var generics = try genericParams()
-                let params = try funcParams()
+                var params = try funcParams()
+                ownGenerics(&generics, &params)
                 let isAsync = eatIdent("async")
                 var throwing = false
                 var throwsType: TypeRef? = nil
@@ -6757,8 +6835,9 @@ struct Parser {
                 if !eat("self") {
                     name = try identName("variable name")
                 }
-                if isPunct(":") {
-                    throw ParseError(message: "type annotations in conditions are not supported yet")
+                var type: TypeRef? = nil
+                if eat(":") {
+                    type = try typeRef()
                 }
                 var value = Expr.name(name)
                 if name == "self" {
@@ -6768,11 +6847,16 @@ struct Parser {
                 if eat("=") {
                     value = try expr()
                 }
+                if let t = type {
+                    // `if let x: T = v` is `if let x = v as T?`.
+                    let some = TypeRef.optional(t).placed(t.at, end: t.end)
+                    value = Expr.cast(value, "as", some).placed(value.at, end: value.end)
+                }
                 out.append(.bind(mutable, name, value, place))
             } else if eat("case") {
                 let p = try pattern("")
                 try expect("=", "after 'case' pattern")
-                out.append(.match(p, try expr()))
+                out.append(asked(p, try expr()))
             } else if isIdent("#available") || isIdent("#unavailable") {
                 // `#available(macOS 13, *)`: there are no versions to check here.
                 let available = isIdent("#available")
@@ -7181,7 +7265,7 @@ struct Parser {
             if atBranches() {
                 // On the next line, too.
                 return try branches { Stmt.returnStmt($0) }
-            } else if isPunct("}") || isPunct(";") || atEnd() || (token().newlineBefore && !atValue()) || eatUnit() {
+            } else if isPunct("}") || isPunct(";") || atEnd() || (token().newlineBefore && !atValue()) {
                 s = .returnStmt(nil)
             } else {
                 s = .returnStmt(try expr())
@@ -7249,15 +7333,19 @@ struct Parser {
             let marked = unsafeKeyword()
             let e = try expr()
             let op = punctAt(0)
-            let assignments = [
-                "=", "+=", "-=", "*=", "/=", "%=", "&<<=", "&>>=", "<<=", ">>=", "&+=", "&-=", "&*=", "&=", "|=", "^=",
-            ]
-            if assignments.contains(op) {
+            if assignmentMarks.contains(op) {
                 _ = bump()
                 if op == "=" && atBranches() {
                     return try branches { Stmt.assign(e, op, $0) }
                 }
-                s = .assign(e, op, try expr())
+                let value = try expr()
+                var (target, covered) = covering(e, value)
+                var first = withoutDefault(&target, op, &covered)
+                s = .assign(target, op, covered)
+                if !first.isEmpty {
+                    first.append(s.placed(start, end: lastEnd()))
+                    s = .block(first)
+                }
                 if marked {
                     // `unsafe` in front of an assignment covers both sides.
                     unsafeSpans.append((e.at, lastEnd()))
@@ -7583,7 +7671,7 @@ struct Parser {
 
     func optionalBase(_ p: Pattern) -> Bool {
         switch p.kind {
-        case .wildcard, .bind, .enumCase, .optionalSome, .tuple:
+        case .wildcard, .bind, .enumCase, .optionalSome, .tuple, .expr:
             return true
         default:
             return false
@@ -7646,6 +7734,9 @@ struct Parser {
             _ = bump()
             return .range(lo, try binary(Prec.range + 1), inclusive)
         }
+        let outer = inPattern
+        inPattern = true
+        defer { inPattern = outer }
         let lo = try binary(Prec.range + 1)
         if isPunct("...") && endsRange() {
             _ = bump()
@@ -7696,8 +7787,8 @@ struct Parser {
         _ = bump()
         while !isPunct(")") {
             var label = ""
-            if !identAt(0).isEmpty && isPunctAt(1, ":") {
-                label = identAt(0)
+            if !(identAt(0) + keywordLabel(0)).isEmpty && isPunctAt(1, ":") {
+                label = identAt(0).isEmpty ? keywordLabel(0) : identAt(0)
                 _ = bump()
                 _ = bump()
             }

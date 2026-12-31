@@ -340,6 +340,39 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
 * ✅ `CollectionDifference` (`difference(from:)`, `applying`,
   `inferringMoves`), and what a `Character` is (`isSymbol`,
   `isCurrencySymbol`, `hexDigitValue`, ...).
+* ✅ Tuples convert between types with and without labels, and compare up to
+  six elements.
+* ✅ `weak` and `unowned` properties of structs. (A program that changes an
+  `unowned let` is not rejected yet.)
+* ✅ Enums whose raw values are of any type that a literal can make
+  (`UInt8`, `Double`, `Character`, `Bool`, types of the program), default
+  values in the payloads of cases, `if let x: T = v`.
+* ✅ `case let s as any P where ...:` in `switch`, `catch` and `if case`.
+* ✅ `a? += b` changes what an optional holds. Arrays take a range that is a
+  value (`a[r]`, `a[r] = xs`), and `RangeExpression` has `relative(to:)`.
+  (`any RangeExpression<Int>` has no members yet.)
+* ✅ `case 1?:` and `case "a":` for optional values, `type(of:)` and
+  `Self.self` of objects whose class has subclasses,
+  `isKnownUniquelyReferenced`, `weak` and `unowned` variables outside of
+  types.
+* ✅ Strings are equal when they show the same text (`"\u{e9}" ==
+  "e\u{301}"`), also as keys, in `contains`, `hasPrefix` and `hasSuffix`,
+  and in the order of `<`.
+* ✅ The start value of `reduce(0) { $0 + $1.price }` takes its type from the
+  closure, `filter` gives an array where one is wanted, closures given to
+  initializers of generic types get their parameters' types from the other
+  arguments, `some P` in initializers and subscripts, and array literals of
+  tuples with `.member`, `[]` or `nil` in them.
+* ✅ Foundation's `URL`, `URLComponents`, `URLQueryItem`, and percent
+  encoding of strings. (No domain names outside ASCII; `URL` does not ask the
+  file system whether a path is a folder.)
+* ✅ Initializers as values: `Int.init`, `Box.init` and `Set.init` given to
+  generic functions. Default values may stand before a trailing closure.
+* ✅ Sets with sequences (`isSubset(of:)`, `symmetricDifference`, ...) and as
+  keys, C strings (`withCString`, `String(cString:)`), `print(to:)`,
+  `unsafeBitCast` and `withoutActuallyEscaping`.
+* ✅ More of Foundation: `Decimal`, `NSDecimalNumber`, `NumberFormatter`,
+  `Calendar`, `DateComponents` and `DateFormatter`, `ProcessInfo`, `NSLock`.
 * ✅ `Hasher`, `hash(into:)` and `hashValue`: types can write their own, and
   use enums with payloads, optionals, arrays, dictionaries and classes as
   keys. The compiler clones the hash function per type, so keys that do not

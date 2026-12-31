@@ -63,7 +63,7 @@ func parseLibrary(_ text: String) throws -> Library {
         } else if name == "testRunner" {
             library.testRunner = source + "\n"
         } else if !name.isEmpty {
-            library.parts[name] = try parseItems(source, operators: name == "arithmetic")
+            library.parts[name] = try parseItems(source, operators: name == "arithmetic" || name == "decimals")
         }
         name = String(line.split(separator: " ")[2])
         lines = []
@@ -430,9 +430,28 @@ extension Checker {
         if foundation {
             names += ["foundation", "foundationText", "format", "foundationData"]
         }
+        // (Not next to types of the program with one of the names.)
+        let ownsDates = dateNames.contains { own[$0] != nil }
+        let decimals = foundation && source.decimals && !ownsDates && !decimalNames.contains { own[$0] != nil }
+        if decimals || (foundation && source.dates && !ownsDates) {
+            names.append("dates")
+        }
+        if decimals {
+            names.append("decimals")
+        }
+        let urls = foundation && source.urls && !urlNames.contains { own[$0] != nil }
+        if urls {
+            names.append("urls")
+        }
         addsCoding = usesCodable(source, own)
         if addsCoding {
             names += foundation ? ["json", "foundationJSON"] : ["json"]
+            if decimals {
+                names.append("decimalsJSON")
+            }
+            if urls {
+                names.append("urlsJSON")
+            }
         }
         if source.collections && own["Collection"] == nil && own["Sequence"] == nil {
             names.append("collections")
@@ -444,9 +463,12 @@ extension Checker {
             }
             if foundation {
                 names.append("dataCollection")
+                if source.buffers {
+                    names.append("dataBuffers")
+                }
             }
         }
-        if conformsToNumbers(source.items) {
+        if decimals || conformsToNumbers(source.items) {
             names.append("arithmetic")
         }
         if source.more {
@@ -620,8 +642,36 @@ extension Checker {
         return nil
     }
 
-    // `a[i..<j] = xs` on an array as a call of the library, or nil.
+    // Whether `base[index]` is an array and a range that is a value.
+    mutating func isRangeOfArray(_ base: Expr, _ index: Expr) -> Bool {
+        switch index.kind {
+        case .paren(let inner):
+            return isRangeOfArray(base, inner)
+        case .name, .member:
+            break
+        case .call(let callee, _):
+            if case .name(let n) = callee, n.hasPrefix("__tsSliceIndex") {
+                return false
+            }
+        default:
+            return false
+        }
+        guard plainExpr(base), let t = try? expr(index, nil), conforms(t, "RangeExpression") else {
+            return false
+        }
+        guard let whole = try? expr(base, nil) else {
+            return false
+        }
+        return arrayElem(whole) != nil
+    }
+
+    // `a[i..<j] = xs` on an array as a call of the library, or nil; and
+    // `a[r] = xs`, where `r` is a range.
     mutating func sliceAssignment(_ target: Expr, _ value: Expr) -> Expr? {
+        if case .subscriptExpr(let base, let index) = target.kind, isRangeOfArray(base, index) {
+            let args = [unlabeled(index), Arg(label: "with", value: value)]
+            return Expr.call(.method(base, "replaceSubrange"), args).placed(like: target)
+        }
         guard case .subscriptExpr(let base, let index) = target.kind, case .call(.name(let marker), let bounds) = index.kind,
             marker.hasPrefix("__tsSliceIndex"), let t = try? expr(base, nil), arrayElem(t) != nil
         else {
@@ -1296,6 +1346,14 @@ extension Checker {
         }
     }
 
+    // Whether `filter` of a `t` gives a `t` where no array is wanted.
+    func filtersToItself(_ t: Ty) -> Bool {
+        if case .dict = t {
+            return true
+        }
+        return same(t, .string) || isSubstring(t) || display(t).hasPrefix("Set<")
+    }
+
     // Method calls on a receiver of type `rt` that stand for library calls,
     // or nil.
     mutating func libraryMethodOn(
@@ -1308,6 +1366,11 @@ extension Checker {
         if let pipe = asyncPipe(rt, name, args) {
             let made = Expr.call(.name(pipe), [unlabeled(checked(rt, recv))]).placed(like: recv)
             return try redirectMethod(made, name, args, labels, expected)
+        }
+        // `let some: [Character] = text.filter { ... }`: of its characters.
+        if name == "filter", labels == [""], let e = withoutOptionals(expected), arrayElem(e) != nil, filtersToItself(rt) {
+            let all = Expr.call(.name("Array"), [unlabeled(checked(rt, recv))]).placed(like: recv)
+            return try redirectMethod(all, name, args, labels, expected)
         }
         // An array of strings makes a string.
         let ofStrings = name == "joined" && same(rt, .array(.string))

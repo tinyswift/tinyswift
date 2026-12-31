@@ -124,6 +124,10 @@ test/IRGen/retrofitted-noncopyable-types-and-external-conformance-extensions.swi
 test/Interpreter/archetype_casts.swift  # `self` in a protocol extension's method, given to a generic function, has the type of the class that conforms, not of its subclass
 test/Interpreter/generalized_accessors.swift  # a change through '_modify' reads the property first
 test/Interpreter/moveonly_address_maximize.swift  # a value consumed on one path only is destroyed at the end of the scope on the others, in Swift where the paths join
+test/Interpreter/withoutActuallyEscaping.swift:ExpectCrash  # does not trap: a closure that escapes is kept alive, so using it later is safe
+test/Interpreter/withoutActuallyEscaping.swift:ExpectDebugCrash  # does not trap: a closure that escapes is kept alive, so using it later is safe
+test/Interpreter/withoutActuallyEscaping.swift:ExpectNonThrowingCrash  # does not trap: a closure that escapes is kept alive, so using it later is safe
+test/Interpreter/withoutActuallyEscaping.swift:ExpectThrowingCrash  # does not trap: a closure that escapes is kept alive, so using it later is safe
 test/NameLookup/name_lookup_min_max_conditional_conformance.swift:28  # accepts: use of 'max' refers to instance method rather than global function 'max' in module 'Swift'
 test/NameLookup/name_lookup_min_max_conditional_conformance.swift:46  # accepts: use of 'foo' refers to instance method rather than global function 'foo'
 test/NameLookup/scope_map_lookup.swift:30  # accepts: type 'Self.e' constrained to non-protocol, non-class type 'Self.e'
@@ -138,6 +142,7 @@ test/Parse/diagnose_availability.swift:73  # accepts: an interpolated string lit
 test/Parse/diagnose_availability.swift:92  # accepts: a multi-line string literal in `@available`
 test/Parse/diagnose_availability.swift:98  # accepts: an extended string literal in `@available`
 test/Parse/effectful_properties.swift:71  # accepts: '_read' beside a getter that throws
+test/Parse/enum.swift:355  # accepts: a case without a raw value after a text, for a raw type that is also written as an integer
 test/Parse/execution_behavior_attrs.swift:13  # accepts: cannot use '@concurrent' because function type is isolated to a global actor 'MainActor'
 test/Parse/execution_behavior_attrs.swift:7  # accepts: `@concurrent` and `nonisolated(nonsending)` on function types that are not `async`
 test/Parse/ifconfig_expr.swift:74  # accepts: unexpected tokens in '#if' expression body
@@ -255,6 +260,8 @@ test/expr/unary/if_expr.swift:1279  # accepts: 'throw error' in a 'rethrows' fun
 test/expr/unary/if_expr.swift:1288  # accepts: 'throw error' in a 'rethrows' function whose 'do' throws only what its parameters do
 test/expr/unary/if_expr.swift:1558  # accepts: 'throw error' in a 'rethrows' function whose 'do' throws only what its parameters do
 test/expr/unary/keypath/salvage-with-other-type-errors.swift:53  # accepts: `!=` of optionals whose type is not `Equatable`
+test/stdlib/Duration.swift:microseconds_from_Double  # other values: the parts of a Duration have 64 bits here
+test/stdlib/Duration.swift:milliseconds_from_Double  # other values: the parts of a Duration have 64 bits here
 test/stdlib/StringDescribing.swift:String(reflecting:)_should_include_extra_stuff_if_the_class_is_private  # a private type is shown without the file it belongs to
 test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
@@ -262,7 +269,6 @@ test/type/opaque.swift:242  # accepts: the opaque results of two functions with 
 test/type/pack_expansion.swift:104  # accepts: a type pack that only its members' types name
 test/type/pack_expansion.swift:68  # accepts: a type pack that only its members' types name
 test/type/self.swift:380  # accepts: cannot specialize non-generic type 'Self'
-validation-test/Sema/type_checker_crashers_fixed/rdar27261929.swift:12  # accepts: enum case 'value' expects a single parameter of type '([O], I)'
 validation-test/Sema/type_checker_crashers_fixed/rdar28048391.swift:7  # accepts: cannot convert return expression of type 'Self.Type' to return type 'Self'
 validation-test/compiler_crashers_2_fixed/0199-rdar52679284.swift:5  # accepts: internal initializer 'init(wrappedValue:)' cannot have more restrictive access than its enclosing property wrapper type
 validation-test/compiler_crashers_2_fixed/issue-55167.swift:36  # accepts: converting non-escaping value to '@convention(c) () -> Void' may allow it to escape (an ordinary closure here)

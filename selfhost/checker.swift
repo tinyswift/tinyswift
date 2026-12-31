@@ -656,7 +656,27 @@ struct CaseInfo {
     let name: String
     let labels: [String]
     let payload: [Ty]
+    // The default values of the payload.
+    let defaults: [Expr?]
     let indirect: Bool
+
+    // `args` with the default values that they leave out; `nil` if they are
+    // not those of the case.
+    func filled(_ args: [Arg]) -> [Arg]? {
+        var all: [Arg] = []
+        var given = 0
+        for k in 0..<payload.count {
+            if given < args.count && args[given].label == labels[k] {
+                all.append(args[given])
+                given += 1
+            } else if let d = defaults[k] {
+                all.append(Arg(label: labels[k], value: d))
+            } else {
+                return nil
+            }
+        }
+        return given == args.count ? all : nil
+    }
 }
 
 struct StructInfo {
@@ -852,6 +872,13 @@ func asWritten(_ passing: [Passing]) -> Bool {
     return passing.allSatisfy { $0 == .value || $0 == .data }
 }
 
+// How the message ends for a generic type that holds ever bigger instances
+// of itself.
+let tooDeep = "is nested too deeply"
+// How many instances of a generic type the signatures of its own methods
+// make from one, each bigger than the last.
+let maxGrowth = 3
+
 // Whether `t` is known to hold no function: a trailing closure belongs to
 // another parameter.
 func isData(_ t: TypeRef) -> Bool {
@@ -883,12 +910,28 @@ func callsMethod(_ e: Expr) -> Bool {
     }
 }
 
+// Whether a parameter with the default `e` takes no function, whatever its
+// type is.
+func isNoFunction(_ e: Expr) -> Bool {
+    switch e.kind {
+    case .int, .bigInt, .float, .bool, .str, .array, .dict, .implicitMember, .call(.implicit, _):
+        return true
+    case .call(.name(let n), _):
+        return n.first.map { $0.isUppercase } == true
+    case .name(let n):
+        // `#function`
+        return n.hasPrefix("#")
+    default:
+        return false
+    }
+}
+
 // How the parameters of `f` get their arguments (empty: all as written).
 func paramPassing(_ f: FuncDecl) -> [Passing] {
     var out: [Passing] = []
     var any = false
     for p in f.params {
-        let data = p.defaultValue != nil && isData(p.type)
+        let data = p.defaultValue.map { isData(p.type) || isNoFunction($0) } == true
         out.append(p.variadic ? .pack : p.autoclosure ? .autoclosure : data ? .data : .value)
         any = any || p.variadic || p.autoclosure || data
     }
@@ -1343,6 +1386,19 @@ func mismatch(_ got: Ty, _ want: Ty) -> CheckError {
     return CheckError(message: "cannot convert value of type '\(display(got))' to specified type '\(display(want))'")
 }
 
+// Whether `e` is a number whose type the context says: one that is written,
+// or the choice of one (`big ? 10 : 1`).
+func givesNumber(_ e: Expr) -> Bool {
+    switch e.kind {
+    case .paren(let inner):
+        return givesNumber(inner)
+    case .ternary(_, let a, let b):
+        return givesNumber(a) && givesNumber(b)
+    default:
+        return isLiteral(e)
+    }
+}
+
 // Literal expressions take their type from context.
 func isLiteral(_ e: Expr) -> Bool {
     switch e.kind {
@@ -1399,6 +1455,20 @@ func isImplicitMember(_ e: Expr) -> Bool {
     case .paren(let x), .member(let x, _), .field(let x, _), .subscriptExpr(let x, _), .force(let x), .bind(let x), .optional(let x),
             .call(.method(let x, _), _), .call(.value(let x), _):
         return isImplicitMember(x)
+    default:
+        return false
+    }
+}
+
+// Whether a part of the literal `e` is `.member`, or an empty literal.
+func hasOpenPart(_ e: Expr) -> Bool {
+    switch e.kind {
+    case .tuple(_, let parts):
+        return parts.contains { isImplicitMember($0) || isEmptyLiteral($0) || hasOpenPart($0) }
+    case .array(let elems):
+        return !elems.isEmpty && elems.allSatisfy { isImplicitMember($0) || isEmptyLiteral($0) || hasOpenPart($0) }
+    case .paren(let x):
+        return isImplicitMember(x) || isEmptyLiteral(x) || hasOpenPart(x)
     default:
         return false
     }
@@ -1786,7 +1856,7 @@ func isBuiltinTypeName(_ n: String) -> Bool {
 // The array methods a `Sequence` gets by collecting its elements.
 let sequenceMethods = [
     "map", "filter", "reduce", "forEach", "reversed", "sorted", "compactMap", "flatMap", "enumerated", "contains",
-    "allSatisfy", "first", "min", "max", "joined", "shuffled",
+    "allSatisfy", "first", "last", "min", "max", "joined", "shuffled",
 ]
 
 // What the library's functions for arrays do for other sequences, too.
@@ -2048,6 +2118,9 @@ struct Checker {
     var opaqueMembers: [String: OpaqueWork] = [:]
     // The instances of generic types whose members are being registered.
     var filling = 0
+    // The instances around the one whose members are being registered: the
+    // generic type and the name of each.
+    var around: [(String, String)] = []
     var inferring = false
     var inferred: Ty? = nil
     var inferredAt = noPlace
@@ -2886,7 +2959,11 @@ struct Checker {
     mutating func unifyElements(_ elems: [Expr]) throws -> Ty {
         // `.a` has the type of the others: `[E.b, .a]`.
         // (And `[]` that of the others: `[[1], []]`.)
-        let open = elems.map { isImplicitMember($0) || isEmptyLiteral($0) }
+        // (So have their parts: `[(1, E.b), (2, .a)]`.)
+        if let t = try tuplesWithNil(elems) {
+            return t
+        }
+        let open = elems.map { isImplicitMember($0) || isEmptyLiteral($0) || hasOpenPart($0) }
         let own = zip(open, elems).contains { !$0 && !isNilLiteral($1) }
         var types: [Ty] = []
         for (k, x) in elems.enumerated() {
@@ -2915,6 +2992,10 @@ struct Checker {
                 t = .double
             }
         }
+        // Those in a literal, too, as in `[[1], [2.5]]`.
+        for x in types {
+            t = joinedNumbers(t, x) ?? t
+        }
         var hasNil = false
         for x in types {
             if case .null = x {
@@ -2930,7 +3011,9 @@ struct Checker {
         }
         for k in 0..<elems.count {
             var have = types[k]
-            if !same(have, t) && isLiteral(elems[k]) {
+            if !same(have, t)
+                && (isLiteral(elems[k]) || (joinedNumbers(have, t).map { same($0, t) } == true && plainExpr(elems[k])))
+            {
                 have = try expr(elems[k], t)
             }
             if !convertible(have, t) {
@@ -2941,6 +3024,94 @@ struct Checker {
             }
         }
         return t
+    }
+
+    // The type of the tuples `elems` where some have a `nil`:
+    // `[(1, nil), (2, "b")]`. Nil if none has, or no other says of what type.
+    mutating func tuplesWithNil(_ elems: [Expr]) throws -> Ty? {
+        var labels: [String] = []
+        var types: [Ty?] = []
+        var nils: [Bool] = []
+        for x in elems {
+            guard case .tuple(let names, let values) = x.kind else {
+                return nil
+            }
+            for i in 0..<values.count {
+                if types.count <= i {
+                    labels.append(names[i])
+                    types.append(nil)
+                    nils.append(false)
+                }
+                if isNilLiteral(values[i]) {
+                    nils[i] = true
+                }
+            }
+        }
+        if !nils.contains(true) {
+            return nil
+        }
+        for x in elems {
+            guard case .tuple(_, let values) = x.kind else {
+                continue
+            }
+            for i in 0..<values.count {
+                let value = values[i]
+                if isImplicitMember(value) || isEmptyLiteral(value) || isNilLiteral(value) {
+                    continue
+                }
+                if let t = types[i], !isLiteral(value) || !same(t, .int) {
+                    continue
+                }
+                types[i] = try self.value(value, nil)
+            }
+        }
+        var all: [Ty] = []
+        for i in 0..<types.count {
+            guard let t = types[i] else {
+                return nil
+            }
+            all.append(nils[i] && optionalInner(t) == nil ? .optional(t) : t)
+        }
+        let t = Ty.tuple(labels, all)
+        for x in elems {
+            try exprOf(x, t)
+        }
+        return t
+    }
+
+    // The type of literals of the types `a` and `b` where the integers in one
+    // can become the floating-point numbers of the other: `(2.5, 1)` and
+    // `(2, 0)`. Nil if they differ in more than that.
+    func joinedNumbers(_ a: Ty, _ b: Ty) -> Ty? {
+        if same(a, b) {
+            return a
+        }
+        switch (a, b) {
+        case (.int, _) where isFloat(b):
+            return b
+        case (_, .int) where isFloat(a):
+            return a
+        case (.array(let x), .array(let y)):
+            return joinedNumbers(x, y).map { .array($0) }
+        case (.dict(let k, let x), .dict(let l, let y)):
+            guard let key = joinedNumbers(k, l), let value = joinedNumbers(x, y) else {
+                return nil
+            }
+            return .dict(key, value)
+        case (.tuple(let ls, let xs), .tuple(let ms, let ys)) where xs.count == ys.count:
+            var labels: [String] = []
+            var all: [Ty] = []
+            for k in 0..<xs.count {
+                guard let t = joinedNumbers(xs[k], ys[k]), ls[k] == ms[k] || ls[k].isEmpty || ms[k].isEmpty else {
+                    return nil
+                }
+                labels.append(ls[k].isEmpty ? ms[k] : ls[k])
+                all.append(t)
+            }
+            return .tuple(labels, all)
+        default:
+            return nil
+        }
     }
 
     // Objects of several classes are of the one that all inherit from.
@@ -2954,6 +3125,18 @@ struct Checker {
         return t
     }
 
+    // Whether two tuple types differ at most in labels that one of them
+    // leaves out.
+    func relabeled(_ have: Ty, _ want: Ty) -> Bool {
+        guard case .tuple(let ls, let xs) = have, case .tuple(let ms, let ys) = want, xs.count == ys.count, xs.count > 0 else {
+            return false
+        }
+        for k in 0..<xs.count where !same(xs[k], ys[k]) || (ls[k] != ms[k] && ls[k] != "" && ms[k] != "") {
+            return false
+        }
+        return true
+    }
+
     func convertible(_ have: Ty, _ want: Ty) -> Bool {
         if same(have, want) || upcastable(have, want) || erasable(have, want) {
             return true
@@ -2962,6 +3145,10 @@ struct Checker {
             return convertible(unitType, want)
         }
         if pathConversion(have, want) != nil {
+            return true
+        }
+        // A tuple is usable as one with or without labels.
+        if relabeled(have, want) {
             return true
         }
         // A mutable pointer is usable as an immutable one.
@@ -5451,11 +5638,7 @@ struct Checker {
             }
             more = try fillWitnesses()
         }
-        // A struct may not contain itself, except through an array.
-        var state: [String: Int] = [:]
-        for s in structOrder where !structs[s]!.isClass && !isNoncopyableStruct(.named(s)) {
-            try visit(s, &state)
-        }
+        try checkContainment()
         var own: [Item] = []
         for item in file.items where !isLibraryType(itemName(item)) {
             own.append(item)
@@ -5644,7 +5827,10 @@ struct Checker {
                     throw Unsupported(what: "this field")
                 }
                 do {
-                    try ownership(f.ownership, t)
+                    // (`__WeakHolder<T>`, with a stand-in for `T`.)
+                    if f.at != noPlace || isReference(t) {
+                        try ownership(f.ownership, t)
+                    }
                 } catch let error as CheckError {
                     throw error.within(f.at, end: f.end)
                 }
@@ -5724,7 +5910,8 @@ struct Checker {
                 raws.append(raw)
             }
             casePlaces["\(genericBase(name)).\(c.name)"] = c.at
-            info.cases.append(CaseInfo(name: c.name, labels: c.labels, payload: payload, indirect: c.indirect))
+            info.cases.append(CaseInfo(
+                name: c.name, labels: c.labels, payload: payload, defaults: c.defaults, indirect: c.indirect))
         }
         rawValues[name] = raws
         if info.cases.isEmpty && info.rawType != nil {
@@ -5926,6 +6113,18 @@ struct Checker {
             return .optional(types[0])
         case ("Dictionary", 2):
             return .dict(types[0], types[1])
+        case ("__Weakly", 1), ("__Unownedly", 1):
+            // `weak var x: Int?` in a struct.
+            var fits = isReference(types[0]) || hasUnknown(types[0])
+            if case .named(let n) = types[0], isStandIn(n) {
+                fits = true
+            }
+            if !fits {
+                throw CheckError(
+                    message: name == "__Weakly"
+                    ? "'weak' may only be applied to class types, not '\(display(types[0]))?'"
+                    : "'unowned' may only be applied to class types, not '\(display(types[0]))'", at: place, end: end)
+            }
         case ("UnsafeMutablePointer", 1), ("UnsafePointer", 1):
             let t = types[0]
             if case .named(let n) = t, !structs[n]!.isEnum, !structs[n]!.isClass {
@@ -6047,9 +6246,11 @@ struct Checker {
         for ch in inst where ch == "<" {
             nesting += 1
         }
-        if nesting > 32 {
+        let same = around.filter { $0.0 == name }
+        let grows = same.count >= maxGrowth && same[same.count - 1].1.utf8.count < inst.utf8.count
+        if grows || nesting > 32 {
             throw CheckError(
-                message: "generic type '\(name)' is nested too deeply", at: builtin == nil ? noPlace : typePlaces[name]!)
+                message: "generic type '\(name)' \(tooDeep)", at: builtin == nil ? noPlace : typePlaces[name]!)
                 .noted("a generic type cannot contain an instance of itself with a larger type argument")
         }
         if decl?.superclass != nil {
@@ -6089,6 +6290,8 @@ struct Checker {
             typeParams = params[k]
             conformances[made[k].name] = try metConformances(made[k].name, made[k].template)
         }
+        around.append((name, inst))
+        defer { around.removeLast() }
         for k in 0..<made.count {
             // Those nested furthest in come first.
             let i = made.count - 1 - k
@@ -6159,6 +6362,22 @@ struct Checker {
             try declareCases(inst, d)
         }
         methods = try takeGenericMethods(inst, methods, params)
+        if around.filter({ $0.0 == name }).count >= maxGrowth {
+            // `func many() -> Parser<[Output]>` in `Parser<Output>`: each
+            // instance has the method up to some depth.
+            var kept: [FuncDecl] = []
+            for f in methods {
+                do {
+                    _ = try signature(f, inst)
+                } catch let e as CheckError {
+                    if e.message.contains(tooDeep) {
+                        continue
+                    }
+                }
+                kept.append(f)
+            }
+            methods = kept
+        }
         try registerMethods(inst, methods)
         if structs[inst]!.isClass && !hasDesignated(inst, structs[inst]!) && !structs[inst]!.inits.contains(where: { $0.labels.isEmpty }) {
             structs[inst]!.inits.append(implicitInit(inst))
@@ -6321,7 +6540,19 @@ struct Checker {
         }
         // `typealias Pair = (T, T)` in the type says what a `Pair` argument tells about `T`.
         let aliases = genericAliases[name] ?? []
+        // Closures come last: the others may say what they take.
+        var order: [Int] = []
+        var closures: [Int] = []
         for k in 0..<min(args.count, paramTypes.count) {
+            if case .closure = args[k].value.kind {
+                closures.append(k)
+            } else {
+                order.append(k)
+            }
+        }
+        let plain = order.count
+        order += closures
+        for (i, k) in order.enumerated() {
             guard var pt = paramTypes[k] else {
                 continue
             }
@@ -6333,7 +6564,10 @@ struct Checker {
             for _ in aliases {
                 pt = replacedNames(pt, aliases)
             }
-            let t = try expr(args[k].value, nil)
+            let hint = i >= plain ? closureHint(pt, bound, names) : nil
+            nonescapingArg = hint != nil
+            defer { nonescapingArg = false }
+            let t = try expr(args[k].value, hint)
             do {
                 try unify(pt, t, names, &bound)
             } catch let error as CheckError {
@@ -7075,6 +7309,14 @@ struct Checker {
             return first
         }
         return withDefaults(cands, args, labels)
+    }
+
+    // A struct may not contain itself, except through an array.
+    func checkContainment() throws {
+        var state: [String: Int] = [:]
+        for s in structOrder where !structs[s]!.isClass && !isNoncopyableStruct(.named(s)) {
+            try visit(s, &state)
+        }
     }
 
     func visit(_ s: String, _ state: inout [String: Int]) throws {
@@ -8257,7 +8499,12 @@ struct Checker {
             if isNilLiteral(e) && optionalInner(ty) != nil {
                 return
             }
-            let t = try expr(e, ty)
+            let inner = optionalInner(ty)
+            let t = try expr(e, isLiteral(e) ? inner ?? ty : ty)
+            if let inner, same(t, inner), equatable(t) {
+                // `case "a":` of a `String?`.
+                return
+            }
             if !same(t, ty) {
                 throw CheckError(
                     message: "expression pattern of type '\(display(t))' cannot match values of type '\(display(ty))'", at: e.at, end: e.end)
@@ -8673,6 +8920,10 @@ struct Checker {
             if let i = optionalInner(bt), case .named(let n) = i, let info = structs[n], info.isClass {
                 isClass = true
             }
+            // `a? = b` changes `a` itself, also when it holds an object.
+            if case .name = newTarget.kind {
+                isClass = false
+            }
             if !isClass && !plainExpr(base) {
                 throw CheckError(
                     message: "assigning through '?' to part of this value is not supported yet", at: base.at, end: base.end)
@@ -8884,6 +9135,8 @@ struct Checker {
                 if !plainExpr(r) {
                     return false
                 }
+            case .name(keyPathName):
+                return true
             case .value(_):
                 return false
             default:
@@ -9678,6 +9931,10 @@ struct Checker {
                 throw CheckError(message: "value of type '\(display(bt))' has no subscripts")
             }
             let it = try expr(index, .int)
+            if conforms(it, "RangeExpression") {
+                // A range that is a value: `a[r]`.
+                return try redirectValue(.name("__tsSliceBy"), [unlabeled(base), unlabeled(index)], nil)
+            }
             if !same(it, .int) {
                 throw CheckError(
                     message: "cannot convert value of type '\(display(it))' to expected argument type 'Int'",
@@ -10139,7 +10396,7 @@ struct Checker {
         if c.payload.isEmpty {
             throw CheckError(message: "enum case '\(name)' has no associated values", at: namePlace)
         }
-        if c.labels != labels {
+        guard let args = c.filled(args) else {
             throw CheckError(
                 message:
                 "enum case '\(name)' expects arguments '(\(labelsText(c.labels)))', got '(\(labelsText(labels)))'")
@@ -10193,24 +10450,24 @@ struct Checker {
         }
         // An implicit member (`.north`) or a literal takes its type from the other side.
         let rightFirst =
-            (isLiteral(l) && !isLiteral(r)) || (isStrLiteral(l) && !isStrLiteral(r))
+            (givesNumber(l) && !givesNumber(r)) || (isStrLiteral(l) && !isStrLiteral(r))
             || (isArrayLiteral(l) && !isArrayLiteral(r))
         if wantsContext(l) || (rightFirst && !wantsContext(r)) {
             rt = try expr(r, hint)
             // `opt == 2`, `s.first == "a"`: the literal takes the optional's
             // wrapped type.
-            let rbase = isLiteral(l) || isStrLiteral(l) ? optionalInner(rt) ?? rt : rt
+            let rbase = givesNumber(l) || isStrLiteral(l) ? optionalInner(rt) ?? rt : rt
             let lchar = (same(rbase, .character) || same(rbase, .named("Unicode.Scalar"))) && isStrLiteral(l)
             lt = try expr(
                 l, wantsContext(l) || isNumeric(rbase) || isArrayLiteral(l) || lchar
                     || ((op != "+" || !isSubstring(rbase)) && literalLabel(l, rbase) != nil) ? rt : hint)
         } else {
             lt = try expr(l, hint)
-            let lbase = isLiteral(r) || isStrLiteral(r) ? optionalInner(lt) ?? lt : lt
+            let lbase = givesNumber(r) || isStrLiteral(r) ? optionalInner(lt) ?? lt : lt
             let own = (op != "+" || !isSubstring(lbase)) && literalLabel(r, lbase) != nil
             let rchar = (same(lbase, .character) || same(lbase, .named("Unicode.Scalar"))) && isStrLiteral(r)
             rt = try expr(
-                r, wantsContext(r) || (isLiteral(r) && isNumeric(lbase)) || isArrayLiteral(r) || rchar || own ? lt : hint)
+                r, wantsContext(r) || (givesNumber(r) && isNumeric(lbase)) || isArrayLiteral(r) || rchar || own ? lt : hint)
         }
         if comparison {
             lt = valueType(l, lt)
@@ -10247,6 +10504,15 @@ struct Checker {
         } else if same(rt, .int) && isLiteral(r) && isDate(lt) {
             // `date + 60`
             rt = try expr(r, .double)
+        }
+        // `(2.5, 1) > (2, 0)`
+        if case .tuple = lt, !same(lt, rt), let t = joinedNumbers(lt, rt) {
+            if !same(lt, t) && plainExpr(l) {
+                lt = try expr(l, t)
+            }
+            if !same(rt, t) && plainExpr(r) {
+                rt = try expr(r, t)
+            }
         }
         // `opt == nil`, `opt == value`: the other side becomes optional.
         if !same(lt, rt) && (op == "==" || op == "!=") {
@@ -10291,7 +10557,7 @@ struct Checker {
                 return t
             }
         }
-        if !same(lt, rt) && mixed == nil {
+        if !same(lt, rt) && mixed == nil && !relabeled(lt, rt) {
             throw CheckError(
                 message:
                 "binary operator '\(op)' cannot be applied to operands of type '\(display(lt))' and '\(display(rt))'"
@@ -10310,11 +10576,11 @@ struct Checker {
         if !simpleEq, let r = mixed ?? userOperator(op, lt, rt) {
             return r
         }
-        if ["<", "<=", ">", ">="].contains(op), case .tuple(_, let a) = lt, case .tuple(_, let b) = rt, a.count == b.count,
+        if ["<", "<=", ">", ">=", "==", "!="].contains(op), case .tuple(_, let a) = lt, case .tuple(_, let b) = rt, a.count == b.count,
             a.count >= 2 && a.count <= 6
         {
-            let less = op.hasPrefix("<") ? "less" : "greater"
-            let args = [checked(lt, l), checked(rt, r), .bool(op.hasSuffix("="))].map { unlabeled($0) }
+            let less = op == "==" || op == "!=" ? "equal" : op.hasPrefix("<") ? "less" : "greater"
+            let args = [checked(lt, l), checked(rt, r), .bool(op != "!=" && op.hasSuffix("="))].map { unlabeled($0) }
             return try redirectValue(.name("__Tuple_\(less)\(a.count)"), args, nil)
         }
         var ok = false
@@ -10838,16 +11104,63 @@ struct Checker {
         return r
     }
 
-    // Whether `f` makes an `Int` of one and an `elem`, for `reduce(0, f)`.
-    mutating func reducesToInt(_ f: Expr, _ elem: Ty) -> Bool {
-        let want = Ty.function([.int, elem], .int, "")
-        do {
-            let t = try expr(f, want)
-            try convert(t, want, f)
-            return true
-        } catch {
-            return false
+    // The type of `x` for the closure `{ $0 + x }`, the function of a
+    // `reduce` over `elem`s.
+    mutating func addedType(_ f: Expr, _ elem: Ty) -> Ty? {
+        guard case .closure(var c) = f.kind, c.body.count == 1 else {
+            return nil
         }
+        var right: Expr? = nil
+        switch c.body[0].kind {
+        case .expr(let e), .returnStmt(let e?):
+            if case .binary(_, _, let b) = e.kind {
+                right = b
+            }
+        default:
+            break
+        }
+        guard let added = right else {
+            return nil
+        }
+        c.body = [Stmt(kind: .expr(added), at: added.at)]
+        let whole = Expr.closure(c).placed(f.at, end: f.end)
+        guard let made = try? expr(whole, .function([.int, elem], .unknown, "")), case .function(_, let r, _) = made,
+            !hasUnknown(r)
+        else {
+            return nil
+        }
+        return r
+    }
+
+    // The type of a literal that `f` starts with, for `xs.reduce(0, f)`:
+    // `plain`, or another where `f` does not take and make that.
+    mutating func reducedType(_ f: Expr, _ elem: Ty, _ plain: Ty, _ literal: String) -> Ty? {
+        var all = [plain]
+        if let t = addedType(f, elem), isNumeric(t) || conforms(t, literal) {
+            all.append(t)
+        }
+        if isNumeric(elem) {
+            all.append(elem)
+        }
+        all += [.double, .sized("Float")]
+        for name in ["Decimal", "UInt", "UInt64", "Int64", "UInt32", "Int32", "UInt8"] {
+            if let t = numericByName(name) {
+                all.append(t)
+            } else if structs[name] != nil, conforms(.named(name), literal) {
+                all.append(.named(name))
+            }
+        }
+        for t in all where !same(plain, .double) || intInfo(t) == nil {
+            let want = Ty.function([t, elem], t, "")
+            do {
+                let made = try expr(f, want)
+                try convert(made, want, f)
+                return t
+            } catch {
+                continue
+            }
+        }
+        return nil
     }
 
     // Array methods that take a closure, such as `map` and `filter`.
@@ -10903,9 +11216,16 @@ struct Checker {
             var hint: Ty? = nil
             var given: Ty? = nil
             var result: Ty? = nil
+            var literal = "ExpressibleByFloatLiteral"
+            switch args[0].value.kind {
+            case .int, .bigInt:
+                literal = "ExpressibleByIntegerLiteral"
+            default:
+                break
+            }
             if let e = expected {
                 let plain = optionalInner(e) ?? e
-                given = isNumeric(plain) ? plain : nil
+                given = isNumeric(plain) || conforms(plain, literal) ? plain : nil
                 result = plain
             }
             // `.zero`, `[]` or a literal of a type of the program.
@@ -10926,13 +11246,19 @@ struct Checker {
                     hint = given
                 } else if isNumeric(elem) && combines(args[1].value) {
                     hint = elem
-                } else if isFloat(elem), !reducesToInt(args[1].value, elem) {
-                    hint = elem
+                } else if !own {
+                    hint = reducedType(args[1].value, elem, .int, literal)
                 }
             case .float:
                 hint = given ?? (isFloat(elem) && combines(args[1].value) ? elem : nil)
+                if hint == nil && !own {
+                    hint = reducedType(args[1].value, elem, .double, literal)
+                }
             default:
                 hint = open ? result : nil
+                if hint == nil && !own && isImplicitMember(args[0].value) {
+                    hint = addedType(args[1].value, elem)
+                }
             }
             if own && given == nil {
                 hint = elem
@@ -11661,7 +11987,7 @@ struct Checker {
                 }
             }
             if !isVariable(n) {
-                if ["Array", "Dictionary", "String", "Character"].contains(n) || numericByName(n) != nil,
+                if ["Array", "Dictionary", "String", "Character", "Bool"].contains(n) || numericByName(n) != nil,
                     let made = numberInit(libraryInit(n, args))
                 {
                     return try redirect(.name(made.0), made.1, expected)
@@ -11693,6 +12019,10 @@ struct Checker {
                 name = s
             }
         case .method(let recv, let m):
+            if m == "Index", case .name("String") = recv.kind, !isVariable("String") {
+                // `String.Index(utf16Offset: 3, in: s)`
+                return try redirect(.name("__StringIndex"), args, expected)
+            }
             switch recv.kind {
             case .name(let n):
                 if n == "super" && !isVariable(n) {
@@ -11830,7 +12160,8 @@ struct Checker {
         }
         // The built-in methods of an extended type, by themselves. (`max(a,
         // b)` stays the function.)
-        if let s = selfType, isBuiltinMethod(s, name) || isSequenceMethod(s, name) || isLibraryMethod(s, name),
+        let filters = name == "filter" && arrayElem(withoutOptionals(expected) ?? .int) != nil
+        if let s = selfType, filters && filtersToItself(.named(s)) || isBuiltinMethod(s, name) || isSequenceMethod(s, name) || isLibraryMethod(s, name),
             !((name == "min" || name == "max") && args.count > 1)
         {
             let at = access.nameAt
@@ -12021,6 +12352,9 @@ struct Checker {
             }
             let bytes = Ty.array(.sized("UInt8"))
             let t = try expr(args[0].value, bytes)
+            if case .named = t, !same(t, .named("Data")), conforms(t, "Sequence") {
+                return try redirect(.name("__tsStringOfBytes"), [Arg(label: "", value: args[0].value)], expected)
+            }
             if !same(t, bytes) && !same(t, .named("Data")) {
                 throw CheckError(
                     message: "'String(decoding:as:)' needs '[UInt8]' bytes, not '\(display(t))'", at: args[0].value.at, end: args[0].value.end)
@@ -12313,13 +12647,23 @@ struct Checker {
         var bound = outer
         var empty: Expr? = nil
         // Plain arguments first, then key paths; closures then see the
-        // parameter types those fixed, as in `apply(3) { $0 * 2 }`.
-        for turn in 0..<3 {
+        // parameter types those fixed, as in `apply(3) { $0 * 2 }`. What needs
+        // its type from the others, such as `.some(1)`, is last.
+        for turn in 0..<4 {
             let closures = turn == 2
             for k in 0..<args.count {
                 var its = isKeyPath(args[k].value) ? 1 : 0
                 if case .closure = args[k].value.kind {
                     its = 2
+                }
+                // `Int.init`, which the parameter types choose, too.
+                var ofType = false
+                if case .function = g.params[k].type.kind, case .member(let base, _) = args[k].value.kind, mayNameType(base) {
+                    ofType = true
+                    its = 2
+                }
+                if isImplicitMember(args[k].value) {
+                    its = 3
                 }
                 if its != turn {
                     continue
@@ -12332,6 +12676,9 @@ struct Checker {
                 let savedSelf = resolveSelf
                 resolveSelf = owner ?? resolveSelf
                 var hint = closures ? closureHint(p, bound, names) : partialType(p, bound, names)
+                if ofType, case .function(let takes, _, _)? = hint, takes.contains(where: { hasUnknown($0) }) {
+                    hint = nil
+                }
                 // `reduce(into: [:]) { $0[$1] = 1 }`: the closure says it.
                 if closures, let (r, literal) = unknownLiteral(p, g, args, bound), let want = hint {
                     resolveSelf = savedSelf
@@ -12393,7 +12740,15 @@ struct Checker {
                 // `\.name` for a `KeyPath<T, V>`: `T` may be known.
                 var path: (String, Ty?)? = nil
                 if turn == 1, case .generic(let family, let of) = p.kind, isPathType(family) {
-                    path = (family, partialType(of[0], bound, names))
+                    var root = partialType(of[0], bound, names)
+                    // `people.sorted(by: ascending(\.age))`: the result says it.
+                    if root == nil, let r = g.ret, let want = expected {
+                        var told = bound
+                        if (try? unify(r, want, names, &told)) != nil {
+                            root = partialType(of[0], told, names)
+                        }
+                    }
+                    path = (family, root)
                 }
                 resolveSelf = savedSelf
                 if case .function = p.kind, !g.params[k].escaping {
@@ -12750,7 +13105,7 @@ struct Checker {
             }
             // The library's handles for tasks and `Mutex` lock what they share.
             if isLibraryType(n), sharedHandles.contains(genericBase(n)) {
-                for (_, a) in typeMembers[n]?.params ?? [:] where !isSendable(a, seen + [n]) {
+                for a in typeArguments(n) where !isSendable(a, seen + [n]) {
                     return false
                 }
                 return true
@@ -13131,6 +13486,13 @@ struct Checker {
         if let range = literalBounds(recv, name, args, labels) {
             return try redirectMethod(range, name, args, labels, expected)
         }
+        // `xs[2...].reverse()`: a function of the array changes that part.
+        if name == "sort" || name == "reverse" || name == "shuffle", case .subscriptExpr(let base, let index) = recv.kind,
+            case .call(let c, let bounds) = index.kind, case .name(let m) = c, m.hasPrefix("__tsSliceIndex"),
+            arrayElem(try expr(base, nil)) != nil
+        {
+            return try redirectMethod(base, "__\(name)Part", bounds + args, bounds.map { $0.label } + labels, expected)
+        }
         if let t = try extensionCall(recv, name, args, labels, expected) {
             return t
         }
@@ -13386,10 +13748,8 @@ func overlaps(_ p: [String], _ q: [String]) -> Bool {
 }
 
 // `src/sema/throwing.rs` moves throwing calls to the root of statements
-// and rejects a `try` it cannot move: in the rest of an optional chain, an
-// `inout` argument, the target of an assignment, the condition of a
-// `repeat` or the
-// guard of a case.
+// and rejects a `try` it cannot move: in the rest of an optional chain, the
+// condition of a `repeat` or the guard of a case.
 func containsTry(_ e: Expr) -> Bool {
     switch e.kind {
     case .tryExpr:
@@ -13460,9 +13820,7 @@ func checkTry(_ e: Expr) throws {
     case .closure(let c):
         try checkTry(c.body)
     case .inOut(let x):
-        if containsTry(x) {
-            throw unsupportedTry(e.at)
-        }
+        try checkPathTry(x)
     case .optional(let x):
         // The value the chain starts from is always evaluated.
         if !(try checkChainTry(x)) {
@@ -13476,6 +13834,24 @@ func checkTry(_ e: Expr) throws {
         for x in children(e) {
             try checkTry(x)
         }
+    }
+}
+
+// The target of an assignment: what it starts at and indices may contain a
+// `try`.
+func checkPathTry(_ e: Expr) throws {
+    switch e.kind {
+    case .optional(let b), .bind(let b), .member(let b, _), .field(let b, _), .paren(let b), .force(let b):
+        try checkPathTry(b)
+    case .subscriptExpr(let b, let index):
+        try checkPathTry(b)
+        try checkTry(index)
+    case .subscriptDefault(let b, let key, let other):
+        try checkPathTry(b)
+        try checkTry(key)
+        try checkNoTry(other)
+    default:
+        try checkTry(e)
     }
 }
 
@@ -13535,7 +13911,7 @@ func checkTry(_ s: Stmt) throws {
     case .expr(let e), .throwStmt(let e), .tupleDecl(_, _, let e):
         try checkTry(e)
     case .assign(let target, _, let value):
-        try checkNoTry(target)
+        try checkPathTry(target)
         try checkTry(value)
     case .returnStmt(let e):
         if let x = e {
@@ -16663,6 +17039,9 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     var more = false
     var moreCollections = false
     var buffers = false
+    var dates = false
+    var decimals = false
+    var urls = false
     var asyncSequences = false
     var taskLocals = false
     var statics: [StaticDecl] = []
@@ -16686,6 +17065,9 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
         more = more || files[k].more
         moreCollections = moreCollections || files[k].moreCollections
         buffers = buffers || files[k].buffers
+        dates = dates || files[k].dates
+        decimals = decimals || files[k].decimals
+        urls = urls || files[k].urls
         asyncSequences = asyncSequences || files[k].asyncSequences
         taskLocals = taskLocals || files[k].taskLocals
         exposes += files[k].exposes
@@ -16746,7 +17128,7 @@ func moduleFile(_ names: [String], _ files: [File]) throws -> File {
     }
     return File(
         items: items, imports: imports, tests: tests, exposes: exposes, exposed: exposed, exposedAt: exposedAt,
-        cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, requiredInits: required, convenienceInits: convenience, mains: mains, inlineArrays: inlineArrays, codable: codable, collections: collections, more: more, moreCollections: moreCollections, buffers: buffers, asyncSequences: asyncSequences, taskLocals: taskLocals, access: access,
+        cdecls: cdecls, uncheckedSendable: unchecked, finalClasses: finals, requiredInits: required, convenienceInits: convenience, mains: mains, inlineArrays: inlineArrays, codable: codable, collections: collections, more: more, moreCollections: moreCollections, buffers: buffers, dates: dates, decimals: decimals, urls: urls, asyncSequences: asyncSequences, taskLocals: taskLocals, access: access,
         bodies: bodies, unsafeSpans: unsafeSpans, unsafeFunctions: unsafeFunctions, localTypes: files[0].localTypes, unavailable: files[0].unavailable, any: files[0].any, sources: files[0].sources, overloads: files[0].overloads)
 }
 

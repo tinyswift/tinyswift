@@ -943,6 +943,19 @@ extension Checker {
         }
     }
 
+    // The type arguments of the instance `n`, without the types nested in it.
+    func typeArguments(_ n: String) -> [Ty] {
+        var out: [Ty] = []
+        let around = n.hasSuffix(">") ? n : splitLastDot(n)?[0] ?? n
+        for (_, arg) in typeMembers[n]?.params ?? [:] {
+            if case .named(let inner) = arg, inner == n || inner.hasPrefix(n + ".") || inner.hasPrefix(around + ".") {
+                continue
+            }
+            out.append(arg)
+        }
+        return out
+    }
+
     // The narrowest of the types in `t`.
     func hiddenType(_ t: Ty) -> HiddenType? {
         var out: HiddenType? = nil
@@ -957,10 +970,8 @@ extension Checker {
                 }
                 seen.insert(n)
                 out = narrower(out, access.typeScope(genericBase(n)))
-                if n != genericBase(n), let m = typeMembers[n] {
-                    for (_, arg) in m.params {
-                        left.append(arg)
-                    }
+                if n != genericBase(n) {
+                    left += typeArguments(n)
                 }
             case .optional(let i), .array(let i):
                 left.append(i)

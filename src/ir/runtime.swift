@@ -1265,32 +1265,280 @@ func _tsWriteEscaped(_ s: Int) {
     _tsWrite(_intText(), 1)
 }
 
-func _tsStrEq(_ a: Int, _ b: Int) -> Bool {
-    let n = _tsStrCount(a)
-    return n == _tsStrCount(b) && _bytesEqual(a &+ 32, b &+ 32, n)
+/// Where the texts at `a` and `b` differ in their first `n` bytes, or `n`.
+func _firstDifference(_ a: Int, _ b: Int, _ n: Int) -> Int {
+    var i = 0
+    while i &+ 8 <= n && _tsLoad64(a &+ i) == _tsLoad64(b &+ i) {
+        i = i &+ 8
+    }
+    while i < n && _tsLoad8(a &+ i) == _tsLoad8(b &+ i) {
+        i = i &+ 1
+    }
+    return i
 }
 
-/// Swift orders strings by their Unicode scalars, which is the order of
-/// their UTF-8 bytes.
+/// Strings are equal, and in order, by their scalars in NFC. ASCII ends what
+/// is before it, and nothing before it changes it.
+func _tsStrEq(_ a: Int, _ b: Int) -> Bool {
+    return a == b || _sameText(a &+ 32, _tsStrCount(a), b &+ 32, _tsStrCount(b))
+}
+
+func _sameText(_ a: Int, _ na: Int, _ b: Int, _ nb: Int) -> Bool {
+    let i = _firstDifference(a, b, min(na, nb))
+    if i == na && i == nb {
+        return true
+    }
+    if (i < na && _tsLoad8(a &+ i) >= 0x80) || (i < nb && _tsLoad8(b &+ i) >= 0x80) {
+        return _compareTexts(a, na, b, nb, i) == 0
+    }
+    return false
+}
+
 func _tsStrLess(_ a: Int, _ b: Int) -> Bool {
     let na = _tsStrCount(a)
     let nb = _tsStrCount(b)
-    let n = min(na, nb)
     let p = a &+ 32
     let q = b &+ 32
-    var i = 0
-    while i &+ 8 <= n && _tsLoad64(p &+ i) == _tsLoad64(q &+ i) {
-        i = i &+ 8
+    let i = _firstDifference(p, q, min(na, nb))
+    let x = i < na ? Int(_tsLoad8(p &+ i)) : -1
+    let y = i < nb ? Int(_tsLoad8(q &+ i)) : -1
+    if x >= 0x80 || y >= 0x80 || (i &+ 1 < na && _tsLoad8(p &+ i &+ 1) >= 0xCC)
+        || (i &+ 1 < nb && _tsLoad8(q &+ i &+ 1) >= 0xCC) {
+        return _compareTexts(p, na, q, nb, i) < 0
     }
-    while i < n {
-        let x = _tsLoad8(p &+ i)
-        let y = _tsLoad8(q &+ i)
-        if x != y {
-            return x < y
+    return x < y
+}
+
+// ---- strings that are equal but encoded differently ---------------------------
+// Canonical equivalence (UAX #15). The table of what NFC may change
+// (`rt::normal_table`) is at 98304, in programs that compare strings, laid
+// out like the grapheme table. After its 8192 bytes come the scalars that
+// stand for others, one word each: the scalar, then one or two others from
+// bits 21 and 42, and at the top whether NFC keeps the others.
+
+func _normalTable() -> Int { 98304 }
+func _decompositions() -> Int { 106496 }
+
+/// 0 for a scalar that stays as it is in NFC, whatever is before it and
+/// unless something joins it: else its combining class, or 255.
+func _unsettled(_ cp: Int) -> Int {
+    if cp >= 0x3040 && cp < 0x3100 {
+        return cp == 0x3099 || cp == 0x309A ? 8 : 0
+    }
+    if cp < 0x300 || (cp >= 0x3400 && cp < 0xA000) || (cp >= 0xAC00 && cp <= 0xD7A3) {
+        return 0
+    }
+    return _rangeLookup(_normalTable(), cp)
+}
+
+func _combining(_ cp: Int) -> Int {
+    let v = _unsettled(cp)
+    return v == 255 ? 0 : v
+}
+
+/// Adds the scalars that `cp` stands for to the words at `buf`, of which
+/// there are `n`.
+func _decompose(_ cp: Int, _ buf: Int, _ n: Int) -> Int {
+    if cp >= 0xAC00 && cp <= 0xD7A3 {
+        let s = cp - 0xAC00
+        _tsStore64(buf + n * 8, UInt64(0x1100 + s / 588))
+        _tsStore64(buf + n * 8 + 8, UInt64(0x1161 + s % 588 / 28))
+        if s % 28 == 0 {
+            return n + 2
+        }
+        _tsStore64(buf + n * 8 + 16, UInt64(0x11A7 + s % 28))
+        return n + 3
+    }
+    var lo = 0
+    var hi = cp < 0xC0 ? -1 : Int(_tsLoad64(_decompositions())) - 1
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let w = _tsLoad64(_decompositions() + 8 + mid * 8)
+        let c = Int(w & 0x1F_FFFF)
+        if c < cp {
+            lo = mid + 1
+        } else if c > cp {
+            hi = mid - 1
+        } else {
+            let k = _decompose(Int((w >> 21) & 0x1F_FFFF), buf, n)
+            let b = Int((w >> 42) & 0x1F_FFFF)
+            return b == 0 ? k : _decompose(b, buf, k)
+        }
+    }
+    _tsStore64(buf + n * 8, UInt64(cp))
+    return n + 1
+}
+
+/// The scalar for `a` followed by `b`, or 0.
+func _compose(_ a: Int, _ b: Int) -> Int {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return 0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28
+    }
+    if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 {
+        return a + b - 0x11A7
+    }
+    let w = UInt64(a | b << 21)
+    let n = Int(_tsLoad64(_decompositions()))
+    var i = 1
+    while i <= n {
+        let x = _tsLoad64(_decompositions() &+ i &* 8)
+        if x >> 21 == w {
+            return Int(x & 0x1F_FFFF)
         }
         i = i &+ 1
     }
-    return na < nb
+    return 0
+}
+
+/// Starts reading the text from `p` to `end` in NFC: the state of
+/// `_nfcNext`, which is `p`, `end`, the count of scalars that wait at 32, and
+/// how many of them were read.
+func _nfcStart(_ which: Int, _ p: Int, _ end: Int) -> Int {
+    // (Where numbers are printed, too, but never at the same time.)
+    let s = _tsThread() + 9984 + 640 * which
+    _tsStore64(s, UInt64(p))
+    _tsStore64(s + 8, UInt64(end))
+    _tsStore64(s + 16, 0)
+    _tsStore64(s + 24, 0)
+    return s
+}
+
+/// The next scalar, or -1. (In a run of more than 60 scalars that combine,
+/// only neighbors do.)
+func _nfcNext(_ s: Int) -> Int {
+    let k = Int(_tsLoad64(s + 24))
+    if k < Int(_tsLoad64(s + 16)) {
+        _tsStore64(s + 24, UInt64(k + 1))
+        return Int(_tsLoad64(s + 32 + k * 8))
+    }
+    let p = Int(_tsLoad64(s))
+    let end = Int(_tsLoad64(s + 8))
+    if p >= end {
+        return -1
+    }
+    let (first, second) = _utf8Next(p, end)
+    if _unsettled(first) == 0 && _settledAt(second, end) {
+        _tsStore64(s, UInt64(second))
+        return first
+    }
+    let buf = s + 32
+    var n = _decompose(first, buf, 0)
+    var at = second
+    while at < end && n < 60 && !_settledAt(at, end) {
+        let (c, next) = _utf8Next(at, end)
+        n = _decompose(c, buf, n)
+        at = next
+    }
+    _tsStore64(s, UInt64(at))
+    var i = 1
+    while i < n {
+        let c = _tsLoad64(buf + i * 8)
+        let cc = _combining(Int(c))
+        var k = i
+        while cc != 0 && k > 0 && _combining(Int(_tsLoad64(buf + k * 8 - 8))) > cc {
+            _tsStore64(buf + k * 8, _tsLoad64(buf + k * 8 - 8))
+            k -= 1
+        }
+        _tsStore64(buf + k * 8, c)
+        i += 1
+    }
+    var start = -1
+    var w = 0
+    var last = 0
+    i = 0
+    while i < n {
+        let c = Int(_tsLoad64(buf + i * 8))
+        let cc = _combining(c)
+        i += 1
+        if start >= 0 && (w - 1 == start || (last != 0 && last < cc)) {
+            let made = _compose(Int(_tsLoad64(buf + start * 8)), c)
+            if made != 0 {
+                _tsStore64(buf + start * 8, UInt64(made))
+                continue
+            }
+        }
+        if cc == 0 {
+            start = w
+        }
+        last = cc
+        _tsStore64(buf + w * 8, UInt64(c))
+        w += 1
+    }
+    _tsStore64(s + 16, UInt64(w))
+    _tsStore64(s + 24, 1)
+    return Int(_tsLoad64(buf))
+}
+
+/// Whether the text ends at `p`, or has a scalar there that stays as it is.
+func _settledAt(_ p: Int, _ end: Int) -> Bool {
+    if p >= end {
+        return true
+    }
+    // (From E4 to E9 are Chinese characters.)
+    let b = _tsLoad8(p)
+    if b < 0xCC || (b >= 0xE4 && b <= 0xE9) {
+        return true
+    }
+    let (c, _) = _utf8Next(p, end)
+    return _unsettled(c) == 0
+}
+
+func _insideScalar(_ p: Int, _ end: Int) -> Bool {
+    return p < end && _tsLoad8(p) & 0xC0 == 0x80
+}
+
+/// -1, 0 or 1: compares two texts in NFC. They first differ at byte `from`,
+/// or one ends.
+func _compareTexts(_ a: Int, _ na: Int, _ b: Int, _ nb: Int, _ from: Int) -> Int {
+    var i = from
+    while i > 0 && (_insideScalar(a + i, a + na) || _insideScalar(b + i, b + nb)) {
+        i -= 1
+    }
+    let (x, p) = i < na ? _utf8Next(a + i, a + na) : (-1, a + na)
+    let (y, q) = i < nb ? _utf8Next(b + i, b + nb) : (-1, b + nb)
+    if _unsettled(x) == 0 && _unsettled(y) == 0 && _settledAt(p, a + na) && _settledAt(q, b + nb) {
+        return x < y ? -1 : x > y ? 1 : 0
+    }
+    // From the last scalar that nothing before it can join.
+    while i > 0 {
+        i -= 1
+        while i > 0 && _insideScalar(a + i, a + na) {
+            i -= 1
+        }
+        if _settledAt(a + i, a + na) {
+            break
+        }
+    }
+    let s = _nfcStart(0, a + i, a + na)
+    let t = _nfcStart(1, b + i, b + nb)
+    while true {
+        let x = _nfcNext(s)
+        let y = _nfcNext(t)
+        if x != y {
+            return x < y ? -1 : 1
+        }
+        if x < 0 {
+            return 0
+        }
+    }
+}
+
+/// Whether the text of the string `s` is in NFC as it is.
+func _isNFC(_ s: Int) -> Bool {
+    let end = s + 32 + _tsStrCount(s)
+    var p = s + 32
+    while p < end {
+        if _tsLoad8(p) < 0xCC {
+            p = p &+ 1
+        } else {
+            let (c, next) = _utf8Next(p, end)
+            if _unsettled(c) != 0 {
+                return false
+            }
+            p = next
+        }
+    }
+    return true
 }
 
 // ---- grapheme clusters ------------------------------------------------------
@@ -1528,23 +1776,92 @@ func _tsStrContains(_ s: Int, _ x: Int) -> Bool {
     }
     var i = 0
     while i + m <= n {
-        if _bytesEqual(s + 32 + i, x + 32, m) {
+        if _bytesEqual(s + 32 + i, x + 32, m) && _betweenChars(s, i) && _betweenChars(s, i + m) {
             return true
         }
         i += 1
     }
+    if _isNFC(s) && _isNFC(x) {
+        return false
+    }
+    i = 0
+    while i < n {
+        if _charsMatch(s, i, x) {
+            return true
+        }
+        i = _tsGraphemeEnd(s, i)
+    }
     return false
 }
 
-func _tsStrHasPrefix(_ s: Int, _ x: Int) -> Bool {
+/// Whether a character of `s` ends at byte `i`, which may be amid one only
+/// where a scalar outside of ASCII is around.
+func _betweenChars(_ s: Int, _ i: Int) -> Bool {
+    if i == 0 || i >= _tsStrCount(s) {
+        return true
+    }
+    if _tsLoad8(s + 32 + i) < 0x80 && _tsLoad8(s + 31 + i) < 0x80 {
+        return true
+    }
+    return _tsGraphemeEnd(s, _tsGraphemeStart(s, i)) == i
+}
+
+/// Whether the characters of `s` from byte `from` on start with those of `x`.
+func _charsMatch(_ s: Int, _ from: Int, _ x: Int) -> Bool {
+    let n = _tsStrCount(s)
     let m = _tsStrCount(x)
-    return m == 0 || (m <= _tsStrCount(s) && _bytesEqual(s + 32, x + 32, m))
+    var j = from
+    var k = 0
+    while j < n && k < m {
+        let jj = _tsGraphemeEnd(s, j)
+        let kk = _tsGraphemeEnd(x, k)
+        if !_sameText(s + 32 + j, jj - j, x + 32 + k, kk - k) {
+            return false
+        }
+        j = jj
+        k = kk
+    }
+    return k == m
+}
+
+func _tsStrHasPrefix(_ s: Int, _ x: Int) -> Bool {
+    let n = _tsStrCount(s)
+    let m = _tsStrCount(x)
+    let i = _firstDifference(s + 32, x + 32, min(n, m))
+    if i == m {
+        return _betweenChars(s, i)
+    }
+    if (i >= n || _tsLoad8(s + 32 + i) < 0x80) && _tsLoad8(x + 32 + i) < 0x80 {
+        return false
+    }
+    return _charsMatch(s, 0, x)
 }
 
 func _tsStrHasSuffix(_ s: Int, _ x: Int) -> Bool {
-    let n = _tsStrCount(s)
-    let m = _tsStrCount(x)
-    return m == 0 || (m <= n && _bytesEqual(s + 32 + n - m, x + 32, m))
+    var j = _tsStrCount(s)
+    var k = _tsStrCount(x)
+    while j > 0 && k > 0 && _tsLoad8(s + 31 + j) == _tsLoad8(x + 31 + k) {
+        j -= 1
+        k -= 1
+    }
+    if k == 0 {
+        return _betweenChars(s, j)
+    }
+    if (j == 0 || _tsLoad8(s + 31 + j) < 0x80) && _tsLoad8(x + 31 + k) < 0x80 {
+        return false
+    }
+    j = _tsStrCount(s)
+    k = _tsStrCount(x)
+    while j > 0 && k > 0 {
+        let jj = _tsGraphemeStart(s, j)
+        let kk = _tsGraphemeStart(x, k)
+        if !_sameText(s + 32 + jj, j - jj, x + 32 + kk, k - kk) {
+            return false
+        }
+        j = jj
+        k = kk
+    }
+    return k == 0
 }
 
 /// A copy of `s` with ASCII letters in upper or lower case.
@@ -1619,7 +1936,7 @@ func _tsNextPiece(_ s: Int, _ start: Int, _ sep: Int) -> (Int, Int) {
     }
     while i < n {
         let j = _tsGraphemeEnd(s, i)
-        if j - i == m && _bytesEqual(s + 32 + i, sep + 32, m) {
+        if _sameText(s + 32 + i, j - i, sep + 32, m) {
             return (i, j)
         }
         i = j
@@ -1648,11 +1965,19 @@ func _tsMix(_ v: Int) -> Int {
 
 func _tsStrHash(_ s: Int) -> Int {
     let n = _tsStrCount(s)
-    let p = s &+ 32
+    let (h, plain) = _hashText(s &+ 32, n)
+    return plain || _isNFC(s) ? h : _hashNormal(s &+ 32, n)
+}
+
+/// The hash of the bytes of a text, and whether they are all ASCII.
+func _hashText(_ p: Int, _ n: Int) -> (Int, Bool) {
     var h = UInt64(truncatingIfNeeded: n)
+    var all: UInt64 = 0
     var i = 0
     while i &+ 8 <= n {
-        h = (h ^ _tsLoad64(p &+ i)) &* 0x9E37_79B9_7F4A_7C15
+        let x = _tsLoad64(p &+ i)
+        all = all | x
+        h = (h ^ x) &* 0x9E37_79B9_7F4A_7C15
         h = h ^ (h >> 32)
         i = i &+ 8
     }
@@ -1660,6 +1985,55 @@ func _tsStrHash(_ s: Int) -> Int {
     while i < n {
         rest = rest << 8 | UInt64(_tsLoad8(p &+ i))
         i = i &+ 1
+    }
+    let plain = (all | rest) & 0x8080_8080_8080_8080 == 0
+    return (_tsMix(Int(truncatingIfNeeded: (h ^ rest) &* 0x9E37_79B9_7F4A_7C15)), plain)
+}
+
+/// The hash of a text that is not in NFC: that of the same in NFC.
+func _hashNormal(_ p: Int, _ n: Int) -> Int {
+    let s = _nfcStart(0, p, p + n)
+    var size = 0
+    while true {
+        let c = _nfcNext(s)
+        if c < 0 {
+            break
+        }
+        size += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4
+    }
+    _ = _nfcStart(0, p, p + n)
+    // As `_hashText` does it, from words of 8 bytes and what is left.
+    var h = UInt64(size)
+    var word: UInt64 = 0
+    var k = 0
+    while true {
+        let c = _nfcNext(s)
+        if c < 0 {
+            break
+        }
+        var more = c < 0x80 ? 0 : c < 0x800 ? 1 : c < 0x10000 ? 2 : 3
+        var byte = more == 0 ? c : ((0xF00 >> (more + 1)) & 0xFF) | c >> (6 * more)
+        while true {
+            word = word | UInt64(byte) << UInt64(8 * k)
+            k += 1
+            if k == 8 {
+                h = (h ^ word) &* 0x9E37_79B9_7F4A_7C15
+                h = h ^ (h >> 32)
+                word = 0
+                k = 0
+            }
+            if more == 0 {
+                break
+            }
+            more -= 1
+            byte = 0x80 | ((c >> (6 * more)) & 0x3F)
+        }
+    }
+    var rest: UInt64 = 0
+    while k > 0 {
+        k -= 1
+        rest = rest << 8 | (word & 0xFF)
+        word = word >> 8
     }
     return _tsMix(Int(truncatingIfNeeded: (h ^ rest) &* 0x9E37_79B9_7F4A_7C15))
 }

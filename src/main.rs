@@ -91,7 +91,8 @@ ENVIRONMENT:
     TINYSWIFT_CACHE_DIR  Where build and run keep executables for reuse
                          (default: $XDG_CACHE_HOME/tinyswift or
                          ~/.cache/tinyswift); TINYSWIFT_NO_CACHE turns the
-                         cache off
+                         cache off. What no build used for a week is
+                         removed, and the oldest files past 2 GB
     TINYSWIFT_REGISTRY   The package registry (an https URL or a directory)
                          for packages without one under [registries]
 ";
@@ -655,6 +656,7 @@ fn compiler() -> ExitCode {
     // reused (`build` copies it, `run` runs it).
     if let Some(entry) = cache_entry(&opts, &files) {
         if entry.exists() {
+            tinyswift::build_cache::used(&entry);
             if opts.cmd == "build" {
                 let (exe, _tmp) = exe_path(&opts);
                 if std::fs::copy(&entry, &exe).is_ok() {
@@ -970,6 +972,9 @@ fn finish(opts: &Opts, exe: &Path) -> ExitCode {
             let _ = std::fs::rename(&tmp, entry);
         }
         let _ = std::fs::remove_file(&tmp);
+        if let Some(dir) = cache_dir() {
+            tinyswift::build_cache::tidy(&dir);
+        }
     }
     if opts.cmd == "build" {
         return ExitCode::SUCCESS;

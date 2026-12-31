@@ -1169,7 +1169,7 @@ final class Resolver {
                 let payload = try typeRefs(c.payload)
                 cases.append(
                     EnumCase(
-                        name: c.name, labels: c.labels, payload: payload, raw: try maybeExpr(c.raw), indirect: c.indirect,
+                        name: c.name, labels: c.labels, payload: payload, defaults: try c.defaults.map { try maybeExpr($0) }, raw: try maybeExpr(c.raw), indirect: c.indirect,
                         at: c.at))
             }
             new.body = try members(d.body)

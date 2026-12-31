@@ -1,0 +1,27 @@
+arith a b c
+arr set cc i v
+arr += cc i v
+dict set cc key v
+dict default cc key v
+dict default new cc key v def
+sub set cc i j v set3
+sub += cc i j v set6
+init a b
+chain cc a dflt b k
+lits a b c k v
+logic a c
+?? a b
+cmp a b a b c d
+interp a b
+tuple a b y x
+swap i
+inout cc i b
+range a b c d
+slice lo hi
+arrays a b a b
+opt eq a b
+min a b c
+dget a b
+closure call f a b in
+ternary c a
+[2, 10, 0] 10 5 2 2 1

@@ -1,0 +1,31 @@
+append cc v
+add cc v
+dappend cc key v
+opt append cc key v
+none append cc
+nil chain cc
+chain cc i v
+slice set cc a b v
+[1, 0, 0, 4] 1
+[1, 2, 0, 4] 2
+[5, 2, 3, 9]
+[5, 7, 3, 9, 9]
+try set cc i v
+try += cc i v
+try default k v def
+try default 2 k v
+defaults def
+2 6 [3]
+inout cc i b
+[12, 2, 0, 4] ["q": 11] 1 ["k": [1, 1]]
+swap cc i cc
+self [3, 5] i v j v
+local none 
+local some v
+none 
+nil prop 
+some prop v
+nil class 
+nil class 2 
+nil arr 
+nil sort 

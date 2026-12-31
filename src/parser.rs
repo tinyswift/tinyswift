@@ -32,17 +32,22 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     crate::token_rules::check(&tokens)?;
     let (mut tokens, operators) = operators::resolve(tokens)?;
     let local_types = crate::local_types::rename(&mut tokens)?;
+    crate::raw_values::expand(&mut tokens)?;
     let wrappers = wrappers::find(&mut tokens)?;
+    crate::any_patterns::expand(&mut tokens);
     let builders = builders::find(&mut tokens)?;
     let any = find_any(&tokens);
     let codable = tokens.iter().any(|t| crate::sema::CODABLE.contains(&word_of(t)));
     let (more, more_collections, buffers) = crate::sema::more::uses(&tokens);
+    let (dates, decimals, urls) = crate::sema::more::uses_formats(&tokens);
     let task_locals = wrappers::uses_task_locals(&tokens);
     let async_sequences = tokens.iter().any(|t| crate::sema::ASYNC_SEQUENCES.contains(&word_of(t)));
     let collections = more_collections
         || buffers
         || crate::sema::more::uses_data(&tokens)
-        || tokens.iter().any(|t| crate::sema::COLLECTIONS.contains(&word_of(t)));
+        || tokens.iter().any(|t| {
+            crate::sema::COLLECTIONS.contains(&word_of(t)) || matches!(word_of(t), "RangeExpression" | "relative")
+        });
     let (mut access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
     let tokens = drop_access_modifiers(tokens);
@@ -72,6 +77,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         switch_depth: 0,
         labels: Vec::new(),
         no_trailing: false,
+        in_pattern: false,
         in_defer: false,
         yielding: None,
         saw_discard: false,
@@ -128,6 +134,9 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     program.more = more;
     program.more_collections = more_collections;
     program.buffers = buffers;
+    program.dates = dates;
+    program.urls = urls;
+    program.decimals = decimals;
     program.async_sequences = async_sequences;
     program.task_locals = task_locals;
     Ok(program)
@@ -626,10 +635,11 @@ pub const LIBRARY_MODULES: [&str; 3] = ["Foundation", "_Volatile", "Synchronizat
 const NO_OP_MODIFIERS: [&str; 3] = ["dynamic", "_const", "__consuming"];
 
 /// Other names of types, most of them those of C.
-const TYPE_NAMES: [(&str, &str); 15] = [
+const TYPE_NAMES: [(&str, &str); 16] = [
     ("Float32", "Float"),
     ("Float64", "Double"),
     ("CBool", "Bool"),
+    ("CChar", "Int8"),
     ("CDouble", "Double"),
     ("CFloat", "Float"),
     ("CInt", "Int32"),
@@ -882,6 +892,7 @@ fn primary_types(tokens: &[Token]) -> HashMap<String, Vec<String>> {
     for p in ["Sequence", "IteratorProtocol"].iter().chain(&crate::sema::COLLECTIONS) {
         out.insert(p.to_string(), vec!["Element".to_string()]);
     }
+    out.insert("RangeExpression".into(), vec!["Bound".into()]);
     for p in ASYNC_PROTOCOLS {
         out.insert(p.to_string(), vec!["Element".to_string(), "Failure".to_string()]);
     }
@@ -1133,6 +1144,8 @@ struct Parser {
     /// In a statement header (`if x {`), where `{` starts the body rather
     /// than a trailing closure.
     no_trailing: bool,
+    /// In the expression of a pattern, which a `?` may follow (`case 1?:`).
+    in_pattern: bool,
     /// Inside a `defer` body, which control flow may not leave.
     in_defer: bool,
     /// In a `_read` or (`true`) `_modify` accessor: where its `yield`s are.
@@ -1673,7 +1686,7 @@ impl Parser {
             {
                 items.push(Item::Struct(self.class_decl()?));
                 self.end_of_stmt()?;
-            } else if self.at_wrapper() {
+            } else if self.at_wrapper() && !matches!(self.peek(), Tok::Ident(n) if n.starts_with("@__")) {
                 let message = "property wrappers are not yet supported in top-level code";
                 return Err(Diagnostic::error(self.span(), message));
             } else if let Some((name, span, ty)) = self.computed_global()? {
@@ -1723,6 +1736,9 @@ impl Parser {
             task_locals: false,
             more_collections: false,
             buffers: false,
+            dates: false,
+            decimals: false,
+            urls: false,
             library_len: 0,
             unchecked_sendable: std::mem::take(&mut self.unchecked_sendable),
             final_classes: std::mem::take(&mut self.final_classes),
@@ -2418,18 +2434,23 @@ impl Parser {
                     } else {
                         self.ident("variable name")?
                     };
-                    if *self.peek() == Tok::Colon {
-                        return Err(Diagnostic::error(
-                            self.span(),
-                            "type annotations in conditions are not supported yet",
-                        ));
-                    }
+                    let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
                     let value = if self.eat(&Tok::Assign) {
                         self.expr()?
                     } else if name == "self" {
                         Expr::new(ExprKind::SelfRef, name_span)
                     } else {
                         Expr::new(ExprKind::Name(name.clone()), name_span)
+                    };
+                    // `if let x: T = v` is `if let x = v as T?`.
+                    let value = match ty {
+                        Some(t) => {
+                            let (at, span) = (t.span, value.span);
+                            let ty = TypeRef { kind: TypeRefKind::Optional(Box::new(t), false), span: at };
+                            let value = Box::new(value);
+                            Expr::new(ExprKind::Cast { value, kind: CastKind::As, ty, target: Type::Unknown }, span)
+                        }
+                        None => value,
                     };
                     out.push(Cond::Let { mutable, name, name_span, value, ty: Type::Unknown });
                 }
@@ -2438,7 +2459,7 @@ impl Parser {
                     let pattern = self.pattern(None)?;
                     self.expect(&Tok::Assign, "after 'case' pattern")?;
                     let value = self.expr()?;
-                    out.push(Cond::Case { pattern: Box::new(pattern), value });
+                    out.push(asked(pattern, value));
                 }
                 // `#available(macOS 13, *)`: there are no versions to check here.
                 Tok::Ident(n) if n == "#available" || n == "#unavailable" => {
@@ -2816,6 +2837,7 @@ impl Parser {
                     loop {
                         let (cname, span) = self.ident("enum case name")?;
                         let mut payload = Vec::new();
+                        let mut defaults = Vec::new();
                         if *self.peek() == Tok::LParen && !self.tok().newline_before {
                             self.bump();
                             while *self.peek() != Tok::RParen {
@@ -2832,9 +2854,16 @@ impl Parser {
                                         self.bump();
                                         (!unlabeled).then_some(l)
                                     }
+                                    // `case missing(for: String)`
+                                    (t, Tok::Colon) if keyword_label(&t).is_some() => {
+                                        self.bump();
+                                        self.bump();
+                                        keyword_label(&t)
+                                    }
                                     _ => None,
                                 };
                                 payload.push((label, self.type_ref()?));
+                                defaults.push(if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None });
                                 if !self.eat(&Tok::Comma) {
                                     break;
                                 }
@@ -2842,7 +2871,7 @@ impl Parser {
                             self.expect(&Tok::RParen, "to end associated values")?;
                         }
                         let raw = if self.eat(&Tok::Assign) { Some(self.unary()?) } else { None };
-                        body.cases.push(EnumCaseDecl { name: cname, span, payload, raw, indirect });
+                        body.cases.push(EnumCaseDecl { name: cname, span, payload, defaults, raw, indirect });
                         if !self.eat(&Tok::Comma) {
                             break;
                         }
@@ -2956,7 +2985,8 @@ impl Parser {
                 Tok::Ident(n) if n == "subscript" && matches!(self.peek_at(1), Tok::LParen | Tok::Lt) => {
                     let span = self.bump().span;
                     let mut generics = self.generic_params()?;
-                    let params = self.index_params()?;
+                    let mut params = self.index_params()?;
+                    own_generics(&mut generics, &mut params);
                     self.expect(&Tok::Arrow, "after subscript parameters")?;
                     let ty = self.type_ref()?;
                     let requires = self.where_clause(&mut generics, true)?;
@@ -3016,7 +3046,8 @@ impl Parser {
                     let forced = *self.peek() == Tok::Bang;
                     let failable = self.eat(&Tok::Question) || self.eat(&Tok::Bang);
                     let mut generics = self.generic_params()?;
-                    let params = self.params()?;
+                    let mut params = self.params()?;
+                    own_generics(&mut generics, &mut params);
                     let is_async = self.eat_word("async");
                     let mut throws = self.throws_clause()?;
                     let requires = self.where_clause(&mut generics, true)?;
@@ -3872,7 +3903,10 @@ impl Parser {
                 PatternKind::Range { lo, hi: self.binary(PREC_RANGE + 1)?, inclusive }
             }
             _ => {
-                let lo = self.binary(PREC_RANGE + 1)?;
+                let outer = std::mem::replace(&mut self.in_pattern, true);
+                let lo = self.binary(PREC_RANGE + 1);
+                self.in_pattern = outer;
+                let lo = lo?;
                 if *self.peek() == Tok::Closed && self.ends_range() {
                     let end = self.bump().span.end;
                     PatternKind::Range { lo, hi: Expr::no_bound(end), inclusive: true }
@@ -3889,7 +3923,11 @@ impl Parser {
         // `let x?` matches a non-nil optional.
         while matches!(
             p.kind,
-            PatternKind::Wildcard | PatternKind::Bind { .. } | PatternKind::EnumCase { .. } | PatternKind::Tuple(_)
+            PatternKind::Wildcard
+                | PatternKind::Bind { .. }
+                | PatternKind::EnumCase { .. }
+                | PatternKind::Tuple(_)
+                | PatternKind::Expr(_)
         ) && matches!(self.peek(), Tok::Question | Tok::QuestionQuestion)
             && !self.tok().space_before
         {
@@ -3939,6 +3977,11 @@ impl Parser {
                     self.bump();
                     self.bump();
                     Some(l)
+                }
+                (t, Tok::Colon) if keyword_label(&t).is_some() => {
+                    self.bump();
+                    self.bump();
+                    keyword_label(&t)
                 }
                 _ => None,
             };
@@ -4085,13 +4128,17 @@ impl Parser {
     }
 
     /// A protocol in a conformance list: `@unchecked Sendable` is
-    /// `Sendable`, noted in `unchecked`.
+    /// `Sendable`, noted in `unchecked`. (`@retroactive` says that the type
+    /// and the protocol are another module's, which changes nothing.)
     fn protocol_name(&mut self) -> Result<(String, Span)> {
         if matches!(self.peek(), Tok::Ident(a) if a == "@unchecked")
             && matches!(self.peek_at(1), Tok::Ident(p) if p == "Sendable")
         {
             self.bump();
             self.unchecked = true;
+        }
+        if matches!(self.peek(), Tok::Ident(a) if a == "@retroactive") {
+            self.bump();
         }
         let (written, span) = self.ident("protocol name")?;
         Ok((self.unaliased(written), span))
@@ -5607,7 +5654,6 @@ impl Parser {
                 }
                 let t = self.tok();
                 let ends = matches!(t.tok, Tok::RBrace | Tok::Semi | Tok::Eof) || t.newline_before && !self.at_value();
-                let ends = ends || self.eat_unit();
                 let value = if self.at_branches() {
                     // On the next line, too.
                     return self.branches(&mut |e| StmtKind::Return(Some(e)));
@@ -5720,16 +5766,7 @@ impl Parser {
                 let marked = self.unsafe_keyword();
                 let e = self.expr()?;
                 let marked = marked.then(|| self.unsafe_spans.len() - 1);
-                let op = match self.peek() {
-                    Tok::Assign => Some(AssignOp::Assign),
-                    Tok::PlusEq => Some(AssignOp::Compound(BinOp::Add)),
-                    Tok::MinusEq => Some(AssignOp::Compound(BinOp::Sub)),
-                    Tok::StarEq => Some(AssignOp::Compound(BinOp::Mul)),
-                    Tok::SlashEq => Some(AssignOp::Compound(BinOp::Div)),
-                    Tok::PercentEq => Some(AssignOp::Compound(BinOp::Rem)),
-                    Tok::OpEq(op) => Some(AssignOp::Compound(*op)),
-                    _ => None,
-                };
+                let op = self.assign_op();
                 match op {
                     Some(op) => {
                         self.bump();
@@ -5741,7 +5778,16 @@ impl Parser {
                         if let Some(i) = marked {
                             self.unsafe_spans[i] = self.unsafe_spans[i].to(value.span);
                         }
-                        StmtKind::Assign { target: e, op, value }
+                        let (mut target, mut value) = (e, value);
+                        crate::places::cover(&mut target, &mut value);
+                        let mut stmts = crate::places::without_default(&mut target, op, &mut value);
+                        let kind = StmtKind::Assign { target, op, value };
+                        if stmts.is_empty() {
+                            kind
+                        } else {
+                            stmts.push(Stmt { kind, span: start.to(self.prev_span()) });
+                            StmtKind::Block(Block { stmts })
+                        }
                     }
                     None => StmtKind::Expr(e),
                 }
@@ -5751,6 +5797,20 @@ impl Parser {
         self.vars_from = vars.map(|name| (from, name));
         self.end_of_stmt()?;
         Ok(Stmt { kind, span })
+    }
+
+    /// The assignment operator that comes next, if any.
+    fn assign_op(&self) -> Option<AssignOp> {
+        match self.peek() {
+            Tok::Assign => Some(AssignOp::Assign),
+            Tok::PlusEq => Some(AssignOp::Compound(BinOp::Add)),
+            Tok::MinusEq => Some(AssignOp::Compound(BinOp::Sub)),
+            Tok::StarEq => Some(AssignOp::Compound(BinOp::Mul)),
+            Tok::SlashEq => Some(AssignOp::Compound(BinOp::Div)),
+            Tok::PercentEq => Some(AssignOp::Compound(BinOp::Rem)),
+            Tok::OpEq(op) => Some(AssignOp::Compound(*op)),
+            _ => None,
+        }
     }
 
     fn if_stmt(&mut self) -> Result<Stmt> {
@@ -6314,6 +6374,13 @@ impl Parser {
                     e = Expr::new(ExprKind::ForceUnwrap(Box::new(e)), span);
                     continue;
                 }
+                Tok::Question
+                    if tight
+                        && self.in_pattern
+                        && matches!(self.peek_at(1), Tok::Colon | Tok::Comma | Tok::RParen | Tok::Where) =>
+                {
+                    break;
+                }
                 Tok::Question if tight => {
                     let end = self.bump().span;
                     let span = e.span.to(end);
@@ -6321,6 +6388,10 @@ impl Parser {
                     chained = true;
                     // `a?.b` or `a?[i]`.
                     let tight_open = matches!(self.peek(), Tok::LBracket | Tok::LParen) && !self.tok().space_before;
+                    // `a? += b` changes what `a` holds, when it holds something.
+                    if self.assign_op().is_some() {
+                        continue;
+                    }
                     if *self.peek() != Tok::Dot && !tight_open {
                         return Err(Diagnostic::error(
                             self.span(),
@@ -6339,7 +6410,13 @@ impl Parser {
                         self.bump();
                         label = Some(l);
                     }
-                    let mut index = self.subscript_index()?;
+                    // (A range among several is a value like any other.)
+                    let start = self.pos;
+                    let mut index = if label.is_some() { self.expr()? } else { self.subscript_index()? };
+                    if label.is_none() && *self.peek() == Tok::Comma && *self.peek_at(1) != Tok::Default {
+                        self.pos = start;
+                        index = self.expr()?;
+                    }
                     if label.is_some() || (*self.peek() == Tok::Comma && *self.peek_at(1) != Tok::Default) {
                         let mut elems = vec![(label, index)];
                         while self.eat(&Tok::Comma) {
@@ -6859,6 +6936,7 @@ impl Parser {
                                 switch_depth: 0,
                                 labels: Vec::new(),
                                 no_trailing: false,
+                                in_pattern: false,
                                 in_defer: false,
                                 yielding: None,
                                 saw_discard: false,
@@ -6951,7 +7029,13 @@ impl Parser {
                 let mut elems = Vec::new();
                 let mut pairs = Vec::new();
                 while *self.peek() != Tok::RBracket {
-                    let x = self.expr()?;
+                    let mut x = self.expr()?;
+                    // `a...` in front of the bracket, which a subscript takes
+                    // as it is.
+                    if *self.peek() == Tok::Closed && *self.peek_at(1) == Tok::RBracket {
+                        let span = x.span.to(self.bump().span);
+                        x = Self::one_sided("PartialRangeFrom", x, span);
+                    }
                     if pairs.is_empty() && elems.is_empty() && *self.peek() == Tok::Colon || !pairs.is_empty() {
                         self.expect(&Tok::Colon, "between dictionary key and value")?;
                         pairs.push((x, self.expr()?));
@@ -7238,6 +7322,30 @@ fn is_steady(e: &Expr) -> bool {
         ExprKind::Binary(_, a, b) => is_steady(a) && is_steady(b),
         _ => false,
     }
+}
+
+/// `case pattern = value`; for `case let s as any P = value`, the condition
+/// `let s = value as? any P`.
+fn asked(pattern: Pattern, value: Expr) -> Cond {
+    if let PatternKind::Cast(inner, ty, _) = &pattern.kind
+        && matches!(&ty.kind, TypeRefKind::Existential(all, _) if !all.is_empty())
+    {
+        let span = value.span;
+        let cast = |kind| {
+            let kind = ExprKind::Cast { value: Box::new(value.clone()), kind, ty: ty.clone(), target: Type::Unknown };
+            Expr::new(kind, span)
+        };
+        match &inner.kind {
+            PatternKind::Wildcard => return Cond::Expr(cast(CastKind::Is)),
+            PatternKind::Bind { name, mutable, .. } => {
+                let value = cast(CastKind::AsOptional);
+                let (name, name_span) = (name.clone(), inner.span);
+                return Cond::Let { mutable: *mutable, name, name_span, value, ty: Type::Unknown };
+            }
+            _ => {}
+        }
+    }
+    Cond::Case { pattern: Box::new(pattern), value }
 }
 
 /// What a key path is a call of (see `sema/key_paths.rs`).

@@ -21,6 +21,18 @@ func metatypeParam(_ t: TypeRef) -> String? {
     return nil
 }
 
+// Whether `e` is a variable, `self` or a property of one of them.
+func namesObject(_ e: Expr) -> Bool {
+    switch e.kind {
+    case .name(_), .selfRef:
+        return true
+    case .member(let b, _), .paren(let b):
+        return namesObject(b)
+    default:
+        return false
+    }
+}
+
 // `Inner` for the nested type `Outer.Inner`.
 func unqualified(_ n: String) -> String {
     var start = 0
@@ -148,7 +160,55 @@ extension Checker {
     // `T.self` as the result.
     mutating func typeAs(_ t: Ty, _ e: Expr) throws -> Expr {
         let meta = metatypeCall(try genericType(metatypeName, [t]), []).placed(like: e)
+        if param("__R") == nil {
+            return Expr(kind: .cast(meta, "as", written(try anyMetatype(.existential([]))))).placed(like: e)
+        }
         return Expr(kind: .cast(meta, "as", .name("__R"))).placed(like: e)
+    }
+
+    // `type(of: x).make()` where `x` may be an object of a subclass:
+    // `x is C ? C.make() : B.make()`.
+    mutating func memberOfClass(_ e: Expr) throws -> Expr? {
+        let base: Expr
+        let member: String
+        switch e.kind {
+        case .member(let b, let m), .call(.method(let b, let m), _):
+            base = b
+            member = m
+        default:
+            return nil
+        }
+        guard case .call(.name("type"), let args) = base.kind, args.count == 1, args[0].label == "of", !isVariable("type"),
+            functionsNamed("type").isEmpty, namesObject(args[0].value), case .named(let c) = try expr(args[0].value, nil),
+            structs[c]!.isClass
+        else {
+            return nil
+        }
+        var below = subclasses(c)
+        if below.isEmpty {
+            return nil
+        }
+        // What is stored belongs to one class.
+        var from: String? = c
+        while let s = from {
+            if structs[s]!.statics[member] != nil {
+                below = []
+            }
+            from = structs[s]!.superclass
+        }
+        func of(_ s: String) -> Expr {
+            let named = Expr.name(s).placed(like: base)
+            if case .call(_, let args) = e.kind {
+                return Expr(kind: .call(.method(named, member), args)).placed(like: e)
+            }
+            return Expr(kind: .member(named, member)).placed(like: e)
+        }
+        var made = of(c)
+        for s in below {
+            let test = Expr(kind: .cast(args[0].value, "is", written(.named(s)))).placed(like: e)
+            made = Expr(kind: .ternary(test, of(s), made)).placed(like: e)
+        }
+        return made
     }
 
     // `value is C.Type`, for the class whose type is `t` and its subclasses:
@@ -233,19 +293,12 @@ extension Checker {
         return t?.placed(e.at, end: e.end)
     }
 
-    // Throws if an object of the type `t` may be of a subclass, which `what`
-    // would have to tell.
-    func checkExact(_ what: String, _ t: Ty, _ e: Expr) throws {
-        if case .named(let n) = t, structs[n]!.isClass, structs.values.contains(where: { $0.superclass == n }) {
-            throw CheckError(
-                message: "'\(what)' for the class '\(display(t))', which has subclasses, is not supported yet", at: e.at,
-                end: e.end)
-        }
-    }
-
     // `X.self`, `type(of: x)` and members of `T.Type` values as what they
     // stand for.
     mutating func withTypes(_ e: Expr) throws -> Expr {
+        if let made = try memberOfClass(e) {
+            return made
+        }
         switch e.kind {
         case .optional(let x):
             // `Int?.self`
@@ -270,8 +323,9 @@ extension Checker {
                 }
                 throw error
             }
-            if case .name("Self") = base.kind {
-                try checkExact("Self.self", t, e)
+            // (Other members have copies in the subclasses.)
+            if inInit, case .name("Self") = base.kind, case .named(let c) = t, structs[c]!.isClass, !subclasses(c).isEmpty {
+                return Expr.call(.name("__tsClassType"), [unlabeled(Expr(kind: .selfRef))]).placed(like: e)
             }
             (typeAt, typeEnd) = (e.at, e.end)
             return metatypeCall(try genericType(metatypeName, [t]), []).placed(like: e)
@@ -295,7 +349,9 @@ extension Checker {
                     let sig = try opened(typeOfName, doing, e.at, e.end)
                     return try openedCall(sig, checked(t, args[0].value), []).placed(like: e)
                 }
-                try checkExact("type(of:)", t, e)
+                if case .named(let c) = t, structs[c]!.isClass, !subclasses(c).isEmpty {
+                    return Expr.call(.name("__tsClassType"), [unlabeled(args[0].value)]).placed(like: e)
+                }
                 (typeAt, typeEnd) = (e.at, e.end)
                 return metatypeCall(try genericType(metatypeName, [t]), args).placed(like: e)
             case .name(typeOfName):

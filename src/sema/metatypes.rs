@@ -118,7 +118,34 @@ impl Checker {
     fn type_held(&mut self, value: Expr, span: Span) -> Result<Expr> {
         let mut value = value;
         let t = self.expr(&mut value, None)?;
-        let mut subclasses = Vec::new();
+        let subclasses = self.subclasses(t);
+        let ret = match self.param("__R") {
+            Some(ret) => ret,
+            None => self.any_metatype(Type::existential(vec![]), span)?,
+        };
+        let mut made = self.type_as(t, ret, span)?;
+        for s in subclasses {
+            let test = self.is_object_of(&value, t, s, span)?;
+            let this = self.type_as(s, ret, span)?;
+            made = Expr::new(ExprKind::Ternary(Box::new(test), Box::new(this), Box::new(made)), span);
+        }
+        Ok(made)
+    }
+
+    /// Whether the checked `value` is an object of the class `s`, checked.
+    fn is_object_of(&mut self, value: &Expr, t: Type, s: Type, span: Span) -> Result<Expr> {
+        let target = TypeRef { kind: TypeRefKind::Name("__X".into()), span };
+        let value = Box::new(checked(value.clone(), t));
+        let test = ExprKind::Cast { value, kind: CastKind::Is, ty: target, target: s };
+        self.within_names(&HashMap::from([("__X".to_string(), s)]), |c| {
+            let mut test = Expr::new(test, span);
+            c.expr(&mut test, None).map(|t| checked(test, t))
+        })
+    }
+
+    /// The subclasses of the class `t`, those with the most superclasses
+    /// last.
+    fn subclasses(&self, t: Type) -> Vec<Type> {
         if let Type::Class(id) = t {
             let all = (0..self.structs.len() as u32).map(StructId);
             let depth = |mut s: StructId| {
@@ -131,27 +158,69 @@ impl Checker {
             let mut found: Vec<_> =
                 all.filter(|s| *s != id && self.is_subclass(*s, id)).map(|s| (depth(s), s)).collect();
             found.sort_by_key(|(n, s)| (*n, s.0));
-            subclasses = found.into_iter().map(|(_, s)| self.nominal_type(s)).collect();
+            return found.into_iter().map(|(_, s)| self.nominal_type(s)).collect();
         }
-        let ret = self.param("__R").expect("a result");
-        let mut made = self.type_as(t, ret, span)?;
+        Vec::new()
+    }
+
+    /// `type(of: x).make()` where `x` may be an object of a subclass:
+    /// `x is C ? C.make() : B.make()`.
+    fn member_of_class(&mut self, e: &mut Expr) -> Result<bool> {
+        fn names_object(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Name(_) | ExprKind::SelfRef => true,
+                ExprKind::Member(b, _, _) | ExprKind::Paren(b) => names_object(b),
+                _ => false,
+            }
+        }
+        fn base_of(e: &mut Expr) -> Option<(&mut Expr, &String)> {
+            match &mut e.kind {
+                ExprKind::Member(b, m, _) => Some((b, m)),
+                ExprKind::Call { callee: Callee::Method(b, m, _), .. } => Some((b, m)),
+                _ => None,
+            }
+        }
+        let span = e.span;
+        let Some((base, member)) = base_of(e) else { return Ok(false) };
+        let ExprKind::Call { callee: Callee::Name(n, _), args, .. } = &base.kind else { return Ok(false) };
+        let [Arg { label: Some(l), value }] = &args[..] else { return Ok(false) };
+        if n != "type"
+            || l != "of"
+            || self.lookup(n).is_some()
+            || self.funcs_named(n).next().is_some()
+            || !names_object(value)
+        {
+            return Ok(false);
+        }
+        let (mut value, member) = (value.clone(), member.clone());
+        let t = self.expr(&mut value, None)?;
+        let mut subclasses = self.subclasses(t);
+        if subclasses.is_empty() {
+            return Ok(false);
+        }
+        // What is stored belongs to one class.
+        let mut from = self.member_owner(t);
+        while let Some(id) = from {
+            if self.statics.contains_key(&(id, member.clone())) {
+                subclasses.clear();
+            }
+            from = self.struct_info(id).superclass;
+        }
+        let of = |c: &Self, s: Type| {
+            let mut one = e.clone();
+            let (base, _) = base_of(&mut one).expect("it has one");
+            let id = c.member_owner(s).expect("a class");
+            *base = Expr::new(ExprKind::Name(c.struct_info(id).name.clone()), base.span);
+            one
+        };
+        let mut made = of(self, t);
         for s in subclasses {
-            // (The last test is for those with the most superclasses.)
-            let target = TypeRef { kind: TypeRefKind::Name("__X".into()), span };
-            let test = ExprKind::Cast {
-                value: Box::new(checked(value.clone(), t)),
-                kind: CastKind::Is,
-                ty: target,
-                target: s,
-            };
-            let test = self.within_names(&HashMap::from([("__X".to_string(), s)]), |c| {
-                let mut test = Expr::new(test, span);
-                c.expr(&mut test, None).map(|t| checked(test, t))
-            })?;
-            let this = self.type_as(s, ret, span)?;
+            let test = self.is_object_of(&value, t, s, span)?;
+            let this = of(self, s);
             made = Expr::new(ExprKind::Ternary(Box::new(test), Box::new(this), Box::new(made)), span);
         }
-        Ok(made)
+        *e = made;
+        Ok(true)
     }
 
     /// `value is C.Type`, for the class whose type is `t` and its subclasses:
@@ -233,18 +302,6 @@ impl Checker {
         Some(TypeRef { kind, span: e.span })
     }
 
-    /// An error if an object of the type `t` may be of a subclass, which
-    /// `what` would have to tell.
-    fn check_exact(&self, what: &str, t: Type, span: Span) -> Result<()> {
-        if let Type::Class(id) = t
-            && self.structs.iter().any(|s| s.superclass == Some(id))
-        {
-            let message = format!("'{what}' for the class '{t}', which has subclasses, is not supported yet");
-            return Err(Diagnostic::error(span, message));
-        }
-        Ok(())
-    }
-
     /// Makes `X.self`, `type(of: x)` and members of `T.Type` values what
     /// they stand for.
     pub(super) fn rewrite_metatype(&mut self, e: &mut Expr) -> Result<()> {
@@ -256,6 +313,9 @@ impl Checker {
         {
             let ExprKind::OptionalEval(x) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
             *e = *x;
+        }
+        if self.member_of_class(e)? {
+            return Ok(());
         }
         match &mut e.kind {
             ExprKind::Member(base, m, _) if m == "self" => {
@@ -279,8 +339,14 @@ impl Checker {
                         }
                         (Err(d), _) => return Err(d),
                     };
-                    if matches!(&base.kind, ExprKind::Name(n) if n == "Self") {
-                        self.check_exact("Self.self", t, span)?;
+                    // (Other members have copies in the subclasses.)
+                    if self.in_init
+                        && matches!(&base.kind, ExprKind::Name(n) if n == "Self")
+                        && !self.subclasses(t).is_empty()
+                    {
+                        let args = vec![Arg { label: None, value: Expr::new(ExprKind::SelfRef, span) }];
+                        e.kind = library_members::library_call("__tsClassType".into(), args, span);
+                        return Ok(());
                     }
                     let meta = self.generic_type(METATYPE, vec![t], span)?;
                     e.kind = library_members::library_call(meta.to_string(), vec![], span);
@@ -318,7 +384,11 @@ impl Checker {
                     *e = checked(self.opened_call(&sig, value, vec![], span)?, ret);
                     return Ok(());
                 }
-                self.check_exact("type(of:)", t, span)?;
+                if !self.subclasses(t).is_empty() {
+                    let args = vec![Arg { label: None, value: checked(value, t) }];
+                    e.kind = library_members::library_call("__tsClassType".into(), args, span);
+                    return Ok(());
+                }
                 let meta = self.generic_type(METATYPE, vec![t], span)?;
                 let mut value = Expr::new(ExprKind::Checked(Box::new(value)), span);
                 value.ty = t;

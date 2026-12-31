@@ -1194,7 +1194,7 @@ func __tsSpan<Element>(_ items: [Element]) -> Span<Element> {
 
 // `Set`: the keys of a dictionary (iterated in insertion order, one of
 // the orders Swift allows).
-struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
+struct Set<Element: Hashable>: Sequence, Hashable, CustomStringConvertible {
     var __storage: [Element: Bool]
     init() {
         __storage = [:]
@@ -1317,6 +1317,24 @@ struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
         }
         return true
     }
+    func isSubset<S: Sequence>(of other: S) -> Bool where S.Element == Element {
+        return isSubset(of: Set<Element>(__tsCollect(other)))
+    }
+    func isSuperset<S: Sequence>(of other: S) -> Bool where S.Element == Element {
+        return Set<Element>(__tsCollect(other)).isSubset(of: self)
+    }
+    func isDisjoint<S: Sequence>(with other: S) -> Bool where S.Element == Element {
+        return isDisjoint(with: Set<Element>(__tsCollect(other)))
+    }
+    func symmetricDifference<S: Sequence>(_ other: S) -> Set<Element> where S.Element == Element {
+        return symmetricDifference(Set<Element>(__tsCollect(other)))
+    }
+    mutating func formIntersection<S: Sequence>(_ other: S) where S.Element == Element {
+        self = intersection(Set<Element>(__tsCollect(other)))
+    }
+    mutating func formSymmetricDifference<S: Sequence>(_ other: S) where S.Element == Element {
+        self = symmetricDifference(Set<Element>(__tsCollect(other)))
+    }
     func isStrictSubset(of other: Set<Element>) -> Bool {
         return count < other.count && isSubset(of: other)
     }
@@ -1344,6 +1362,14 @@ struct Set<Element: Hashable>: Sequence, Equatable, CustomStringConvertible {
     }
     static func == (a: Set<Element>, b: Set<Element>) -> Bool {
         return a.count == b.count && a.isSubset(of: b)
+    }
+    func hash(into hasher: inout Hasher) {
+        // (In any order.)
+        var all = 0
+        for e in __storage.keys {
+            all ^= __tsHashValue(e)
+        }
+        hasher.combine(all)
     }
     var description: String {
         return "\(Array(__storage.keys))"
@@ -1435,11 +1461,23 @@ func __tsShuffle<T>(_ xs: inout [T]) {
 func __tsTouched<T>(_ x: inout T) -> T {
     return x
 }
+func __tsStringOfBytes<S: Sequence>(_ bytes: S) -> String where S.Element == UInt8 {
+    return String(decoding: Array(bytes), as: UTF8.self)
+}
+// `a > b` and `a <= b` where the order of `a` and `b` matters.
+func __tsAbove<T: Comparable>(_ a: T, _ b: T) -> Bool {
+    return b < a
+}
+func __tsAtMost<T: Comparable>(_ a: T, _ b: T) -> Bool {
+    return !(b < a)
+}
 func __tsBetween<T: Comparable>(_ x: T, _ low: T, _ high: T) -> T {
     return x < low ? low : high < x ? high : x
 }
 protocol RangeExpression {
-    func __range() -> Range<Int>
+    associatedtype Bound: Comparable
+    func contains(_ element: Bound) -> Bool
+    func __within(_ low: Bound, _ high: Bound, _ after: (Bound) -> Bound) -> Range<Bound>
 }
 struct Range<Bound: Comparable>: Equatable, CustomStringConvertible {
     let lowerBound: Bound
@@ -1525,20 +1563,25 @@ extension Range: Sequence where Bound: __Integer {
         return __tsRange(lowerBound, n < count ? upperBound - Bound(n) : lowerBound)
     }
 }
-extension Range: RangeExpression where Bound == Int {
-    func __range() -> Range<Int> {
+extension Range: RangeExpression {
+    func __within(_ low: Bound, _ high: Bound, _ after: (Bound) -> Bound) -> Range<Bound> {
         return self
     }
+}
+extension Range where Bound == Int {
     func randomElement() -> Int? {
         return isEmpty ? nil : __tsRandomInt(lowerBound, upperBound, false)
     }
 }
 // One-sided ranges as values: `1...`, `..<1` and `...1`.
-struct PartialRangeFrom<Bound: Comparable> {
+struct PartialRangeFrom<Bound: Comparable>: RangeExpression {
     let lowerBound: Bound
     init(_ lowerBound: Bound) {
         precondition(lowerBound == lowerBound, "Range cannot have an unordered lower bound.")
         self.lowerBound = lowerBound
+    }
+    func __within(_ low: Bound, _ high: Bound, _ after: (Bound) -> Bound) -> Range<Bound> {
+        return __tsRange(lowerBound, high)
     }
     func contains(_ element: Bound) -> Bool {
         return lowerBound <= element
@@ -1571,21 +1614,27 @@ struct __IntsFrom: IteratorProtocol {
         return n
     }
 }
-struct PartialRangeUpTo<Bound: Comparable> {
+struct PartialRangeUpTo<Bound: Comparable>: RangeExpression {
     let upperBound: Bound
     init(_ upperBound: Bound) {
         precondition(upperBound == upperBound, "Range cannot have an unordered upper bound.")
         self.upperBound = upperBound
+    }
+    func __within(_ low: Bound, _ high: Bound, _ after: (Bound) -> Bound) -> Range<Bound> {
+        return __tsRange(low, upperBound)
     }
     func contains(_ element: Bound) -> Bool {
         return element < upperBound
     }
 }
-struct PartialRangeThrough<Bound: Comparable> {
+struct PartialRangeThrough<Bound: Comparable>: RangeExpression {
     let upperBound: Bound
     init(_ upperBound: Bound) {
         precondition(upperBound == upperBound, "Range cannot have an unordered upper bound.")
         self.upperBound = upperBound
+    }
+    func __within(_ low: Bound, _ high: Bound, _ after: (Bound) -> Bound) -> Range<Bound> {
+        return __tsRange(low, after(upperBound))
     }
     func contains(_ element: Bound) -> Bool {
         return element <= upperBound
@@ -1676,10 +1725,12 @@ extension ClosedRange: Sequence where Bound: __Integer {
         return __tsRange(lowerBound, n < count ? upperBound + 1 - Bound(n) : lowerBound)
     }
 }
-extension ClosedRange: RangeExpression where Bound == Int {
-    func __range() -> Range<Int> {
-        return __tsRange(lowerBound, upperBound + 1)
+extension ClosedRange: RangeExpression {
+    func __within(_ low: Bound, _ high: Bound, _ after: (Bound) -> Bound) -> Range<Bound> {
+        return __tsRange(lowerBound, after(upperBound))
     }
+}
+extension ClosedRange where Bound == Int {
     func randomElement() -> Int? {
         return __tsRandomInt(lowerBound, upperBound, true)
     }
@@ -1798,6 +1849,15 @@ struct Duration: Comparable, CustomStringConvertible {
     static func seconds(_ seconds: Int) -> Duration {
         return Duration(_nanoseconds: seconds * 1_000_000_000)
     }
+    static func seconds(_ seconds: Double) -> Duration {
+        return Duration(_nanoseconds: Int((seconds * 1_000_000_000).rounded()))
+    }
+    static func milliseconds(_ milliseconds: Double) -> Duration {
+        return Duration(_nanoseconds: Int((milliseconds * 1_000_000).rounded()))
+    }
+    static func microseconds(_ microseconds: Double) -> Duration {
+        return Duration(_nanoseconds: Int((microseconds * 1_000).rounded()))
+    }
     static func milliseconds(_ milliseconds: Int) -> Duration {
         return Duration(_nanoseconds: milliseconds * 1_000_000)
     }
@@ -1812,6 +1872,15 @@ struct Duration: Comparable, CustomStringConvertible {
     }
     static func - (a: Duration, b: Duration) -> Duration {
         return Duration(_nanoseconds: a._nanoseconds - b._nanoseconds)
+    }
+    static func / (a: Duration, b: Duration) -> Double {
+        return Double(a._nanoseconds) / Double(b._nanoseconds)
+    }
+    static func * (a: Duration, b: Double) -> Duration {
+        return Duration(_nanoseconds: Int((Double(a._nanoseconds) * b).rounded()))
+    }
+    static func / (a: Duration, b: Double) -> Duration {
+        return Duration(_nanoseconds: Int((Double(a._nanoseconds) / b).rounded()))
     }
     static func * (a: Duration, b: Int) -> Duration {
         return Duration(_nanoseconds: a._nanoseconds * b)
@@ -1870,6 +1939,9 @@ struct ContinuousClock {
     var minimumResolution: Duration {
         return .nanoseconds(1)
     }
+    static var now: ContinuousClock.Instant {
+        return ContinuousClock().now
+    }
     static var continuous: ContinuousClock {
         return ContinuousClock()
     }
@@ -1924,6 +1996,9 @@ struct SuspendingClock {
     }
     var minimumResolution: Duration {
         return .nanoseconds(1)
+    }
+    static var now: SuspendingClock.Instant {
+        return SuspendingClock().now
     }
     static var suspending: SuspendingClock {
         return SuspendingClock()
@@ -2511,6 +2586,28 @@ struct CharacterSet: Equatable, Sendable {
     static var lowercaseLetters: CharacterSet {
         return CharacterSet(_kind: 8)
     }
+    static var urlUserAllowed: CharacterSet {
+        return __url("!$&'()*+,-.;=_~")
+    }
+    static var urlPasswordAllowed: CharacterSet {
+        return __url("!$&'()*+,-.;=_~")
+    }
+    static var urlHostAllowed: CharacterSet {
+        return __url("!$&'()*+,-.:;=[]_~")
+    }
+    static var urlPathAllowed: CharacterSet {
+        return __url("!$&'()*+,-./:=@_~")
+    }
+    static var urlQueryAllowed: CharacterSet {
+        return __url("!$&'()*+,-./:;=?@_~")
+    }
+    static var urlFragmentAllowed: CharacterSet {
+        return __url("!$&'()*+,-./:;=?@_~")
+    }
+    static func __url(_ marks: String) -> CharacterSet {
+        return CharacterSet(
+            charactersIn: marks + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+    }
     var inverted: CharacterSet {
         var out = CharacterSet()
         out._parts = [self]
@@ -2832,6 +2929,77 @@ func __tsParseDate(_ text: String) -> Date? {
     let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
     return Date(timeIntervalSince1970: Double(days * 86400 + hour * 3600 + minute * 60 + second - offset))
 }
+@_extern(c) func getenv(_ name: UnsafePointer<Int8>) -> UnsafePointer<Int8>?
+@_extern(c) func getpid() -> Int32
+// The variables of the environment, by name. (A dictionary in Foundation.)
+struct __Environment {
+    subscript(name: String) -> String? {
+        let bytes = Array(name.utf8)
+        let copy = UnsafeMutablePointer<Int8>.allocate(capacity: bytes.count + 1)
+        for i in 0..<bytes.count {
+            copy[i] = Int8(bitPattern: bytes[i])
+        }
+        copy[bytes.count] = 0
+        defer {
+            copy.deallocate()
+        }
+        guard let p = getenv(copy) else {
+            return nil
+        }
+        var text: [UInt8] = []
+        var i = 0
+        while p[i] != 0 {
+            text.append(UInt8(bitPattern: p[i]))
+            i += 1
+        }
+        return String(decoding: text, as: UTF8.self)
+    }
+    subscript(name: String, default value: String) -> String {
+        return self[name] ?? value
+    }
+}
+func NSTemporaryDirectory() -> String {
+    let path = __Environment()["TMPDIR"] ?? "/tmp"
+    return path.hasSuffix("/") ? path : path + "/"
+}
+struct ProcessInfo {
+    static var processInfo: ProcessInfo {
+        return ProcessInfo()
+    }
+    var arguments: [String] {
+        return CommandLine.arguments
+    }
+    var environment: __Environment {
+        return __Environment()
+    }
+    var processName: String {
+        return String(arguments[0].split(separator: "/").last ?? "")
+    }
+    var processIdentifier: Int32 {
+        return getpid()
+    }
+    var systemUptime: Double {
+        return Double(__tsMonotonicNanos()) / 1e9
+    }
+}
+final class NSLock {
+    var __lock = 0
+    var name: String? = nil
+    init() {}
+    func lock() {
+        __tsMutexLock(self)
+    }
+    func unlock() {
+        __tsMutexUnlock(self)
+    }
+    func withLock<R>(_ body: () throws -> R) rethrows -> R {
+        lock()
+        defer {
+            unlock()
+        }
+        return try body()
+    }
+}
 struct ISO8601DateFormatter {
     init() {}
     func string(from date: Date) -> String {
@@ -2853,6 +3021,14 @@ const JSON: &str = include_str!("codable.swift");
 /// Foundation's `Data`.
 const FOUNDATION_DATA: &str = include_str!("data.swift");
 const DATA_COLLECTION: &str = include_str!("data_collection.swift");
+const DATA_BUFFERS: &str = include_str!("data_buffers.swift");
+
+/// Foundation's types for dates and for decimal numbers.
+const DATES: &str = include_str!("dates.swift");
+const URLS: &str = include_str!("urls.swift");
+const URLS_JSON: &str = include_str!("urls_json.swift");
+const DECIMALS: &str = include_str!("decimals.swift");
+const DECIMALS_JSON: &str = include_str!("decimals_json.swift");
 
 /// Foundation's JSON coders.
 const FOUNDATION_JSON: &str = r#"class JSONEncoder {
@@ -3157,10 +3333,29 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     if foundation {
         sources.extend([FOUNDATION, FOUNDATION_TEXT, FORMAT, FOUNDATION_DATA]);
     }
+    // (Not next to types of the program with one of the names.)
+    let free = |names: &[&str]| foundation && !names.iter().any(|n| own.contains(*n));
+    let decimals = program.decimals && free(&super::more::DECIMAL_NAMES) && free(&super::more::DATE_NAMES);
+    if decimals || program.dates && free(&super::more::DATE_NAMES) {
+        sources.push(DATES);
+    }
+    if decimals {
+        sources.push(DECIMALS);
+    }
+    let urls = program.urls && free(&super::more::URL_NAMES);
+    if urls {
+        sources.push(URLS);
+    }
     if uses_codable(program) {
         sources.push(JSON);
         if foundation {
             sources.push(FOUNDATION_JSON);
+        }
+        if decimals {
+            sources.push(DECIMALS_JSON);
+        }
+        if urls {
+            sources.push(URLS_JSON);
         }
     }
     if uses_collections(program) {
@@ -3174,8 +3369,11 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
         if foundation {
             sources.push(DATA_COLLECTION);
         }
+        if foundation && program.buffers {
+            sources.push(DATA_BUFFERS);
+        }
     }
-    if conforms_to_numbers(program) {
+    if decimals || conforms_to_numbers(program) {
         sources.push(ARITHMETIC);
     }
     if program.more {
@@ -3357,7 +3555,13 @@ pub(super) fn sources() -> String {
         ("json", JSON),
         ("foundationData", FOUNDATION_DATA),
         ("dataCollection", DATA_COLLECTION),
+        ("dataBuffers", DATA_BUFFERS),
         ("foundationJSON", FOUNDATION_JSON),
+        ("dates", DATES),
+        ("urls", URLS),
+        ("urlsJSON", URLS_JSON),
+        ("decimals", DECIMALS),
+        ("decimalsJSON", DECIMALS_JSON),
         ("volatile", VOLATILE),
         ("synchronization", SYNCHRONIZATION),
         ("concurrency", super::concurrency::PRELUDE),
