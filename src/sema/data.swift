@@ -51,7 +51,7 @@ struct Data: Hashable, CustomStringConvertible, CustomDebugStringConvertible, Se
         return __bytes.isEmpty
     }
     var description: String {
-        return __bytes.count == 1 ? "1 byte" : "\(__bytes.count) bytes"
+        return "\(__bytes.count) bytes"
     }
     var debugDescription: String {
         return description

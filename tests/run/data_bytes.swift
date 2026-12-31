@@ -2,7 +2,9 @@
 import Foundation
 
 var d = Data([1, 2, 3, 250])
-print(d, d.count, d[0], d[3], d.first ?? 0, d.last ?? 0)
+let first: UInt8 = d.first ?? 0
+let last: UInt8 = d.last ?? 0
+print(d, d.count, d[0], d[3], first, last)
 d.append(7)
 d.append(contentsOf: [8, 9])
 d.append(Data([10]))
