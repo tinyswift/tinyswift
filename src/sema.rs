@@ -5982,7 +5982,9 @@ impl Checker {
                 return Err(d);
             }
         }
-        if sig.ret != Type::Void && f.kind != FuncKind::Init && !block_returns(&f.body) {
+        // (`infer_result` reports an opaque result that nothing is returned for.)
+        let gives = !matches!(sig.ret, Type::Void | Type::Unknown);
+        if gives && f.kind != FuncKind::Init && !block_returns(&f.body) {
             let what = if owner.is_some() { "instance method" } else { "global function" };
             let end = f.body_end.unwrap_or(f.span.end);
             let at = last_value(&f.body, sig.ret).unwrap_or(Span::new(end.saturating_sub(1), end));

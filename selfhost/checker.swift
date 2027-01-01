@@ -7850,7 +7850,9 @@ struct Checker {
         case .void:
             return
         default:
-            if !never.blockReturns(body) {
+            // (`inferResult` reports an opaque result that nothing is
+            // returned for.)
+            if !isOpaqueUnknown(sig.ret) && !never.blockReturns(body) {
                 let what = owner == nil ? "global function" : "instance method"
                 throw CheckError(
                     message: "missing return in \(what) expected to return '\(display(sig.ret))'",

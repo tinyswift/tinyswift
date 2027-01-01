@@ -13,11 +13,13 @@ pub(super) struct Work {
     params: HashMap<String, Type>,
     /// Whether the type's other bodies are checked already, or about to be.
     pub(super) waiting: bool,
+    /// Whether its body is being looked at.
+    open: bool,
 }
 
 impl Work {
     pub(super) fn new(f: &FuncDecl, owner: Option<(StructId, bool)>) -> Work {
-        Work { f: f.clone(), owner, params: HashMap::new(), waiting: false }
+        Work { f: f.clone(), owner, params: HashMap::new(), waiting: false, open: false }
     }
 }
 
@@ -56,7 +58,7 @@ impl Checker {
         if self.filling || !self.ready {
             return Ok(Type::Unknown);
         }
-        self.infer_result(&Work { f: f.clone(), owner, params: self.type_params.clone(), waiting: false })?
+        self.infer_result(&Work { f: f.clone(), owner, params: self.type_params.clone(), waiting: false, open: false })?
     }
 
     /// Notes which of `methods`, those of the new instance `id`, have an
@@ -64,7 +66,7 @@ impl Checker {
     pub(super) fn note_opaque(&mut self, id: StructId, methods: &[FuncDecl]) {
         for m in methods.iter().filter(|m| is_opaque(m)) {
             let params = self.member_params(m, &self.type_params);
-            let work = Work { f: m.clone(), owner: Some((id, m.mutating)), params, waiting: false };
+            let work = Work { f: m.clone(), owner: Some((id, m.mutating)), params, waiting: false, open: false };
             self.opaque_members.insert(m.symbol.clone(), work);
         }
     }
@@ -78,9 +80,18 @@ impl Checker {
         };
         let symbol = symbol.clone();
         let Some(work) = self.opaque_members.get(&symbol).cloned() else { return Ok(Type::Unknown) };
-        let t = self.infer_result(&work)??;
+        if work.open {
+            // Its own body calls it.
+            return Ok(Type::Unknown);
+        }
+        self.opaque_members.get_mut(&symbol).unwrap().open = true;
+        let found = self.infer_result(&work);
+        if let Some(work) = self.opaque_members.get_mut(&symbol) {
+            work.open = false;
+        }
+        let t = found??;
         self.set_result(&symbol, t);
-        if let Some(Work { f, owner, params, waiting: true }) = self.opaque_members.remove(&symbol) {
+        if let Some(Work { f, owner, params, waiting: true, .. }) = self.opaque_members.remove(&symbol) {
             self.pending.push((f, params, owner));
         }
         e.ty = t;
@@ -97,7 +108,7 @@ impl Checker {
         }
         let mut t = sig.ret;
         if t == Type::Unknown {
-            let work = Work { f: m.clone(), owner, params: self.type_params.clone(), waiting: false };
+            let work = Work { f: m.clone(), owner, params: self.type_params.clone(), waiting: false, open: false };
             let Ok(found) = self.infer_result(&work)? else { return Ok(t) };
             t = found;
         }
@@ -140,7 +151,7 @@ impl Checker {
                 sig.decl == m.name_span && sig.owner.is_some_and(|(o, _)| o == id) && sig.ret != Type::Unknown
             });
             let Some(symbol) = known.map(|sig| sig.symbol.clone()) else { continue };
-            if let Some(Work { f, owner, params, waiting: true }) = self.opaque_members.remove(&symbol) {
+            if let Some(Work { f, owner, params, waiting: true, .. }) = self.opaque_members.remove(&symbol) {
                 self.pending.push((f, params, owner));
             }
         }

@@ -101,6 +101,12 @@ extension Checker {
         guard let key = opaqueMember(t), let work = opaqueMembers[key] else {
             return t
         }
+        if opaqueOpen.contains(key) {
+            // Its own body calls it.
+            return opaqueUnknown
+        }
+        opaqueOpen.append(key)
+        defer { opaqueOpen.removeLast() }
         let (found, failure) = try inferResult(work)
         guard let known = found else {
             throw failure!

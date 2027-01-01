@@ -68,6 +68,11 @@ jobs:
         env:
           TINYSWIFT_FUZZ_SEED: ${{ github.run_number }}
           TINYSWIFT_FUZZ_ITERS: 500
+          TINYSWIFT_FUZZ_TRACE: ${{ runner.temp }}/mutant.swift
+      # A stack overflow ends the process before it can say which program it
+      # was: one of these.
+      - if: failure()
+        run: tail -n +1 "${{ runner.temp }}"/mutant.swift.*
 
   difftest:
     name: Differential testing
