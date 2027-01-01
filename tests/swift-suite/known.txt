@@ -107,7 +107,6 @@ test/Generics/conditional_conformances.swift:492  # accepts: a member whose cond
 test/Generics/constrained_type_witnesses.swift:15  # accepts: type 'S1<T>' does not conform to protocol 'P'
 test/Generics/constrained_type_witnesses.swift:24  # accepts: type 'S2<T>' does not conform to protocol 'P'
 test/Generics/constrained_type_witnesses.swift:74  # accepts: type 'S8' does not conform to protocol 'P'
-test/Generics/generic_types.swift:202  # accepts: 'T' is not a member type of generic struct 'XParam<Int>'
 test/Generics/inheritance.swift:59  # accepts: raw type 'T' is not expressible by a literal
 test/Generics/inheritance.swift:62  # accepts: 'SE2<T>' declares raw type 'T', but does not conform to RawRepresentable
 test/Generics/materializable_restrictions.swift:15  # accepts: a closure whose parameter is 'inout' only where its type is wanted

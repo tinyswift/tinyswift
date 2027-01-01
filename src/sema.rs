@@ -3029,10 +3029,16 @@ impl Checker {
                 self.open_args = false;
                 return r;
             }
-            TypeRefKind::Member(outer, member) => {
-                let outer = self.resolve_type(outer)?;
+            TypeRefKind::Member(written, member) => {
+                let outer = self.resolve_type(written)?;
                 if outer == Type::Unknown {
                     return Ok(outer);
+                }
+                if let TypeRefKind::Generic(n, _) = &written.kind
+                    && self.only_parameter(n, outer, member, t.span)
+                {
+                    let message = format!("'{member}' is not a member type of '{outer}'");
+                    return Err(Diagnostic::error(t.span, message));
                 }
                 return self.member_type(outer, member, t.span);
             }

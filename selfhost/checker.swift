@@ -2884,6 +2884,9 @@ struct Checker {
             return .function(pts, asResult(try resolve(result)), effectsOf(effects.hasPrefix("async"), throwing, error))
         case .member(let outer, let m):
             let base = try resolve(outer)
+            if case .generic(let n, _) = outer.kind, onlyParameter(n, base, m, t.at) {
+                throw CheckError(message: "'\(m)' is not a member type of '\(display(base))'", at: t.at, end: t.end)
+            }
             return hasUnknown(base) ? base : try memberType(base, m, t.at, t.end)
         case .opaque:
             throw CheckError(message: "'some' types are only supported for function parameters and results")
@@ -4736,6 +4739,23 @@ struct Checker {
             }
         }
         return nil
+    }
+
+    // Whether `member` of the instance `t` of the program's generic type `n`
+    // is a parameter of that and no associated type: `Box<Int>.T`.
+    func onlyParameter(_ n: String, _ t: Ty, _ member: String, _ at: Int) -> Bool {
+        guard at != noPlace, let d = genericDecl(n), d.generics.contains(where: { $0.name == member }) else {
+            return false
+        }
+        if hasUnknown(t) || (member == "Element" && conforms(t, "Sequence")) {
+            return false
+        }
+        for (p, d) in protocols where d.assoc.contains(where: { $0.name == member }) {
+            if conforms(t, p) {
+                return false
+            }
+        }
+        return true
     }
 
     // The type that type `name` binds to the associated type (or alias)
@@ -11493,6 +11513,9 @@ struct Checker {
             if let g = c.guardExpr {
                 try cond(g)
             }
+            // (`let error = error as NSError` is another variable.)
+            scopes.append([:])
+            defer { scopes.removeLast() }
             for s in c.body {
                 try stmt(s)
             }

@@ -320,6 +320,7 @@ impl Checker {
                         ty,
                         target: Type::Unknown,
                     };
+                    let bound = name.clone();
                     let kind = StmtKind::VarDecl {
                         name,
                         name_span: p.span,
@@ -328,6 +329,11 @@ impl Checker {
                         init: Some(Expr::new(kind, c.span)),
                         resolved: Type::Unknown,
                     };
+                    let again = |s: &Stmt| matches!(&s.kind, StmtKind::VarDecl { name, .. } if *name == bound);
+                    if c.body.stmts.iter().any(again) {
+                        let stmts = std::mem::take(&mut c.body.stmts);
+                        c.body.stmts.push(Stmt { kind: StmtKind::Block(Block { stmts }), span: c.span });
+                    }
                     c.body.stmts.insert(0, Stmt { kind, span: p.span });
                     c.pattern = Some(Pattern { kind: PatternKind::Wildcard, span: p.span });
                 }
@@ -375,7 +381,8 @@ impl Checker {
         if let Some(g) = &mut c.guard {
             self.cond(g)?;
         }
-        self.block_in_current_scope(&mut c.body)
+        // (`let error = error as NSError` is another variable.)
+        self.block(&mut c.body)
     }
 }
 

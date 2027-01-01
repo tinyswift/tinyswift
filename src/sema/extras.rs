@@ -27,6 +27,7 @@ const NS_STRINGS: &str = "nsStrings";
 const NS_REGEX: &str = "nsRegex";
 const MODULES: &str = "moduleFunctions";
 const DURATIONS: &str = "durations";
+const DURATION_LOCALES: &str = "durationLocales";
 const SCALARS: &str = "scalarProperties";
 const WASM_MATH: &str = "wasmMath";
 const MORE_MATH: &str = "moreMath";
@@ -109,7 +110,7 @@ const SCALAR_NAMES: [&str; 3] = ["unicodeScalars", "Unicode", "UnicodeScalar"];
 const DURATION_NAMES: [&str; 6] =
     ["Duration", "ContinuousClock", "SuspendingClock", "measure", "minuteSecond", "hourMinuteSecond"];
 
-pub(super) const ALL: [Extra; 28] = [
+pub(super) const ALL: [Extra; 29] = [
     Extra {
         section: "units",
         source: include_str!("units.swift"),
@@ -232,6 +233,12 @@ pub(super) const ALL: [Extra; 28] = [
     },
     Extra { section: DURATIONS, source: include_str!("durations.swift"), foundation: true, names: &["formatted"] },
     Extra {
+        section: DURATION_LOCALES,
+        source: include_str!("duration_locales.swift"),
+        foundation: true,
+        names: &["formatted"],
+    },
+    Extra {
         section: ERRORS,
         source: include_str!("ns_errors.swift"),
         foundation: true,
@@ -266,7 +273,10 @@ pub(crate) fn uses(tokens: &[Token]) -> Vec<&'static str> {
         NORMAL_FORMS => names(tokens, &NORMAL_FORM_NAMES, false),
         NO_NORMAL_FORMS => !names(tokens, &NORMAL_FORM_NAMES, false),
         DATE_FORMATS => names(tokens, x.names, true) && names(tokens, &["Date"], false),
-        DURATIONS => names(tokens, x.names, true) && names(tokens, &DURATION_NAMES, false),
+        DURATIONS | DURATION_LOCALES => {
+            let located = x.section == DURATIONS || names(tokens, &["Locale"], false);
+            located && names(tokens, x.names, true) && names(tokens, &DURATION_NAMES, false)
+        }
         WASM_MATH => {
             let of_module = names(tokens, &crate::module_names::FOUNDATION, false);
             of_module || names(tokens, &MATH[5..], false) || names(tokens, &MORE_MATH_NAMES, false)

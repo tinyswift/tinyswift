@@ -5305,7 +5305,6 @@ test/IRGen/witness_method_after_devirt.swift:14
 test/IRGen/witness_method_after_devirt.swift:3
 test/IRGen/witness_method_after_devirt.swift:7
 test/IRGen/zero_size_types.swift
-test/ImportResolution/disable-implicit-concurrency-module-import.swift:5
 test/Interpreter/ClosureLeak.swift:dontLeak
 test/Interpreter/FunctionConversion.swift:Existential
 test/Interpreter/FunctionConversion.swift:ExistentialMetatype

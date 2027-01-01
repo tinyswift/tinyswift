@@ -27,7 +27,10 @@ extension Date {
         var __minute = false
         var __second = false
         init() {}
-        init(date: DateStyle? = nil, time: TimeStyle? = nil, timeZone: TimeZone = .current) {
+        init(
+            date: DateStyle? = nil, time: TimeStyle? = nil, locale: Locale = .current,
+            calendar: Calendar = .current, timeZone: TimeZone = .current
+        ) {
             self.timeZone = timeZone
             __set(date ?? (time == nil ? .numeric : .omitted), time ?? (date == nil ? .shortened : .omitted))
         }
@@ -44,6 +47,8 @@ extension Date {
             __second = time == .standard || time == .complete
         }
         static var dateTime: FormatStyle { return FormatStyle() }
+        // (There are only American texts.)
+        func locale(_ locale: Locale) -> FormatStyle { return self }
         func year() -> FormatStyle { var s = self; s.__year = .numeric; return s }
         func month(_ w: Symbol.Width = .abbreviated) -> FormatStyle { var s = self; s.__month = w.__w; return s }
         func day(_ w: Symbol.Width = .defaultDigits) -> FormatStyle { var s = self; s.__day = w.__w; return s }

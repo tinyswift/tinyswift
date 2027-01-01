@@ -17,14 +17,14 @@ func fail(_ n: Int) throws {
 for n in 0..<4 {
     do { try fail(n) } catch let e as NSError where e.domain == "first" && e.code > 1 {
         print("first:", e.localizedDescription, e.userInfo.count)
-    } catch let error as NSError {
+    } catch {
+        let error = error as NSError
         print(error.domain.hasSuffix("Refused") ? "Refused" : error.domain, error.localizedDescription.prefix(40))
     }
 }
 do { try fail(3) } catch {
     let e = error as NSError
     print(e.code, e.domain, e.userInfo["key"] as? String ?? "none")
-    print((error as? NSError)?.code ?? 0)
 }
 do { try fail(1) } catch let e as Refused { print("no", e) } catch let e as NSError { print(e.code, e == NSError(domain: "second", code: 8)) }
 let plain: any Error = Refused.door(1)

@@ -45,6 +45,7 @@ let libraryExtras = [
     Extra(section: "noPatterns", foundation: true, names: []),
     Extra(section: "dateIntervals", foundation: true, names: ["DateInterval"]),
     Extra(section: "durations", foundation: true, names: ["formatted"]),
+    Extra(section: "durationLocales", foundation: true, names: ["formatted"]),
     Extra(
         section: "foundationErrors", foundation: true,
         names: ["NSError", "CustomNSError", "CocoaError", "NSLocalizedDescriptionKey", "NSLocalizedFailureReasonErrorKey", "NSLocalizedRecoverySuggestionErrorKey", "NSUnderlyingErrorKey", "NSCocoaErrorDomain", "NSPOSIXErrorDomain", "NSURLErrorDomain"]),
@@ -78,6 +79,12 @@ func extraSections(_ tokens: [Token]) -> [String] {
     for x in libraryExtras {
         if x.section == "processes" || (x.section == "files" && processes) {
             if processes {
+                out.append(x.section)
+            }
+            continue
+        }
+        if x.section == "durationLocales" {
+            if out.contains("durations") && words.contains("Locale") {
                 out.append(x.section)
             }
             continue
