@@ -275,10 +275,7 @@ impl Checker {
             if store { &[Some("of"), Some(offset_label), Some("as")] } else { &[Some(offset_label), Some("as")] };
         expect_args(name, args, want, nspan)?;
         let of = args.pop().expect("checked arguments").value;
-        let tr = match &of.kind {
-            ExprKind::Member(base, m, _) if m == "self" => type_refs::type_ref_of(base),
-            _ => None,
-        };
+        let tr = type_refs::type_in_self(&of);
         let Some(tr) = tr else {
             return Err(Diagnostic::error(of.span, "expected a type, as in 'UInt8.self'"));
         };

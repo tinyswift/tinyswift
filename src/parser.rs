@@ -17,6 +17,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
 
 /// Parses with the source at hand, which `#expect` quotes in its messages.
 pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::SourceFile>>) -> Result<Program> {
+    let conditions = source.as_ref().map(|f| f.conditions.clone()).unwrap_or_default();
     let tokens = match &source {
         Some(f) => crate::conditional::resolve(tokens, &f.conditions, &f.modules)?,
         None => crate::conditional::resolve(tokens, &Default::default(), &[])?,
@@ -35,6 +36,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let local_types = crate::local_types::rename(&mut tokens)?;
     crate::raw_values::expand(&mut tokens)?;
     let wrappers = wrappers::find(&mut tokens)?;
+    wrappers::parameters(&mut tokens, &wrappers);
     crate::any_patterns::expand(&mut tokens);
     crate::library_aliases::expand(&mut tokens);
     let builders = builders::find(&mut tokens)?;
@@ -45,11 +47,16 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let regex_builder = crate::regex::imports_builder(&tokens);
     let regex = regex_builder || crate::sema::more::uses_regex(&tokens);
     let mirrors = crate::sema::more::uses_mirrors(&tokens);
-    let queues = crate::sema::more::uses_queues(&tokens);
+    let key_paths = crate::sema::more::uses_key_paths(&tokens);
+    let extras = crate::sema::extras::uses(&tokens);
+    let (sets, notifies, counts) = crate::sema::extras::needs(&extras);
+    let (dispatch, threads) = crate::sema::more::uses_queues(&tokens);
+    let (threads, more, decimals) = (threads || notifies, more || notifies, decimals || counts);
     let (more, more_collections) = (more || mirrors, more_collections || mirrors);
     let task_locals = wrappers::uses_task_locals(&tokens);
     let async_sequences = tokens.iter().any(|t| crate::sema::ASYNC_SEQUENCES.contains(&word_of(t)));
     let collections = more_collections
+        || sets
         || buffers
         || regex
         || crate::sema::more::uses_data(&tokens)
@@ -58,6 +65,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
         });
     let (mut access, bodies) = access_marks(&tokens);
     let (main_actor, main_actor_elsewhere) = main_actor_marks(&tokens);
+    let sendable_names = crate::token_rules::sendable_names(&tokens);
     let tokens = drop_access_modifiers(tokens);
     let (tokens, unsafe_decls) = take_safety_attributes(tokens);
     let primaries = primary_types(&tokens);
@@ -147,17 +155,37 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     program.regex = regex;
     program.regex_builder = regex_builder;
     program.mirrors = mirrors;
-    (program.dispatch, program.threads) = queues;
+    program.key_paths = key_paths;
+    (program.dispatch, program.threads) = (dispatch, threads);
+    program.extras = extras;
+    program.conditions = conditions;
     program.decimals = decimals;
     program.async_sequences = async_sequences;
     program.task_locals = task_locals;
+    program.sendable_names = sendable_names;
     Ok(program)
 }
 
 /// The first `Any`, `any P` or cast: what makes a value of any type one.
 fn find_any(tokens: &[Token]) -> Option<Span> {
     tokens.iter().enumerate().find_map(|(i, t)| match &t.tok {
-        Tok::Ident(n) if matches!(n.as_str(), "Any" | "AnyHashable" | "is" | "Mirror" | "dump") => Some(t.span),
+        Tok::Ident(n)
+            if matches!(
+                n.as_str(),
+                "Any"
+                    | "AnyHashable"
+                    | "is"
+                    | "Mirror"
+                    | "dump"
+                    | "FileManager"
+                    | "FileHandle"
+                    | "Pipe"
+                    | "executableURL"
+            ) =>
+        {
+            Some(t.span)
+        }
+        Tok::Ident(n) if crate::sema::more::KEY_PATH_NAMES.contains(&n.as_str()) => Some(t.span),
         Tok::Ident(n) if n == "as" => {
             let after = matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Question | Tok::Bang));
             let bound = i > 1 && matches!(tokens[i - 2].tok, Tok::Let | Tok::Var);
@@ -817,7 +845,7 @@ pub fn has_branch_values(s: &Stmt) -> bool {
 
 /// `ends` says where blocks end, by where their last statements start.
 fn check_branches(s: &Stmt, ends: &HashMap<usize, Span>) -> Result<()> {
-    let block = |b: &Block, what: &str| match b.stmts.as_slice() {
+    let block = |b: &Block, what: &str| match &b.stmts[crate::any_patterns::bindings(b)..] {
         [Stmt { kind: StmtKind::Expr(_) | StmtKind::Throw(_), .. }] => Ok(()),
         [s @ Stmt { kind: StmtKind::If { .. } | StmtKind::Switch { .. }, .. }] => check_branches(s, ends),
         [] => Err(Diagnostic::error(s.span, format!("expected expression in branch of '{what}' expression"))),
@@ -851,7 +879,7 @@ fn misplaced_branches(word: &str, span: Span) -> Diagnostic {
 /// Replaces the values of the branches (see `has_branch_values`) by what
 /// `make` makes of them. These statements have the span of the value.
 pub fn use_branch_values(s: &mut Stmt, make: &mut dyn FnMut(Expr) -> StmtKind) {
-    let mut block = |b: &mut Block| match &mut b.stmts[0] {
+    let mut block = |b: &mut Block| match b.stmts.last_mut().expect("a branch") {
         s @ Stmt { kind: StmtKind::Expr(_), .. } => {
             let kind = std::mem::replace(&mut s.kind, StmtKind::Break(None));
             let StmtKind::Expr(e) = kind else { unreachable!() };
@@ -893,6 +921,15 @@ fn new_value(name: String, ty: TypeRef, span: Span) -> Param {
     }
 }
 
+/// Those of Swift's own protocols that have one.
+const PRIMARY: [(&str, &str); 5] = [
+    ("RangeExpression", "Bound"),
+    ("RawRepresentable", "RawValue"),
+    ("Identifiable", "ID"),
+    ("Strideable", "Stride"),
+    ("SetAlgebra", "Element"),
+];
+
 /// The associated types that `protocol P<A, B>` names in its header, for
 /// each such protocol in `tokens`: what `P<Int, Bool>` is about.
 fn primary_types(tokens: &[Token]) -> HashMap<String, Vec<String>> {
@@ -904,7 +941,9 @@ fn primary_types(tokens: &[Token]) -> HashMap<String, Vec<String>> {
     for p in ["Sequence", "IteratorProtocol"].iter().chain(&crate::sema::COLLECTIONS) {
         out.insert(p.to_string(), vec!["Element".to_string()]);
     }
-    out.insert("RangeExpression".into(), vec!["Bound".into()]);
+    for (p, m) in PRIMARY {
+        out.insert(p.to_string(), vec![m.to_string()]);
+    }
     for p in ASYNC_PROTOCOLS {
         out.insert(p.to_string(), vec!["Element".to_string(), "Failure".to_string()]);
     }
@@ -1746,6 +1785,7 @@ impl Parser {
             more: false,
             async_sequences: false,
             task_locals: false,
+            sendable_names: Vec::new(),
             more_collections: false,
             buffers: false,
             dates: false,
@@ -1754,6 +1794,9 @@ impl Parser {
             regex: false,
             regex_builder: false,
             mirrors: false,
+            key_paths: false,
+            extras: Vec::new(),
+            conditions: Default::default(),
             dispatch: false,
             threads: false,
             library_len: 0,
@@ -2087,10 +2130,11 @@ impl Parser {
             if self.eat(&Tok::Colon) {
                 let value = self.type_ref()?;
                 let end = self.expect(&Tok::RBracket, "to end dictionary type")?;
-                TypeRef { kind: TypeRefKind::Dict(Box::new(elem), Box::new(value)), span: start.to(end) }
+                let kind = TypeRefKind::Dict(Box::new(elem), Box::new(value));
+                self.member_types(TypeRef { kind, span: start.to(end) })?
             } else {
                 let end = self.expect(&Tok::RBracket, "to end array type")?;
-                TypeRef { kind: TypeRefKind::Array(Box::new(elem)), span: start.to(end) }
+                self.member_types(TypeRef { kind: TypeRefKind::Array(Box::new(elem)), span: start.to(end) })?
             }
         } else if matches!(self.peek(), Tok::Ident(n) if n == "any")
             && *self.peek_at(1) == Tok::LParen
@@ -2142,7 +2186,7 @@ impl Parser {
                 self.expect(&Tok::Comma, "between dictionary key and value types")?;
                 let v = Box::new(self.type_ref()?);
                 let end = self.close_angle()?;
-                TypeRef { kind: TypeRefKind::Dict(k, v), span: span.to(end) }
+                self.member_types(TypeRef { kind: TypeRefKind::Dict(k, v), span: span.to(end) })?
             } else if matches!(name.as_str(), "Array" | "Optional")
                 && *self.peek() == Tok::Lt
                 && !self.tok().space_before
@@ -2151,7 +2195,7 @@ impl Parser {
                 let arg = Box::new(self.type_ref()?);
                 let end = self.close_angle()?;
                 let kind = if name == "Array" { TypeRefKind::Array(arg) } else { TypeRefKind::Optional(arg, false) };
-                TypeRef { kind, span: span.to(end) }
+                self.member_types(TypeRef { kind, span: span.to(end) })?
             } else if *self.peek() == Tok::Lt && !self.tok().space_before {
                 self.bump();
                 let mut args = vec![self.type_ref()?];
@@ -2595,14 +2639,6 @@ impl Parser {
         if std::mem::replace(&mut self.saw_discard, saw_discard) {
             return Err(Diagnostic::error(name_span, "'discard' requires a deinitializer"));
         }
-        if let Some(m) = body.methods.iter().find(|m| m.consuming)
-            && !noncopyable
-        {
-            return Err(Diagnostic::error(
-                m.name_span,
-                "'consuming' methods are only supported in noncopyable structs and enums",
-            ));
-        }
         if indirect {
             if let Some(c) = body.cases.iter().find(|c| c.indirect) {
                 return Err(Diagnostic::error(c.span, "enum case in 'indirect' enum cannot also be 'indirect'"));
@@ -2924,7 +2960,7 @@ impl Parser {
                         if !mutable {
                             return Err(Diagnostic::error(self.span(), LET_OBSERVED));
                         }
-                        let inferred = default.as_ref().and_then(value_type);
+                        let inferred = default.as_ref().and_then(|e| self.value_type(e));
                         let Some(ty) = ty.clone().or(inferred) else {
                             let message = "a property with observers needs a type annotation here";
                             return Err(Diagnostic::error(fspan, message));
@@ -3010,8 +3046,9 @@ impl Parser {
                     if *self.peek() != Tok::LBrace {
                         return Err(Diagnostic::error(self.span(), "expected '{' to start subscript body"));
                     }
-                    let mut plain =
-                        !is_static && generics.is_empty() && params.iter().all(|p| p.default.is_none() && !p.variadic);
+                    let mut plain = !is_static
+                        && generics.is_empty()
+                        && params.iter().all(|p| p.default.is_none() && !p.variadic && !p.autoclosure);
                     let from = body.methods.len();
                     self.computed(&mut body, "subscript".into(), span, ty, false, params)?;
                     let getter = &body.methods[from];
@@ -3035,15 +3072,11 @@ impl Parser {
                 Tok::Ident(n)
                     if (n == "consuming" || n == "borrowing") && !is_static && *self.peek_at(1) == Tok::Func =>
                 {
-                    let t = self.bump();
-                    if kind != Kind::Struct && kind != Kind::Enum {
-                        return Err(Diagnostic::error(
-                            t.span,
-                            format!("'{n}' methods are only supported in noncopyable structs and enums"),
-                        ));
-                    }
+                    let consuming = n == "consuming";
+                    self.bump();
+                    // (It makes a difference where a type can not be copied.)
                     let mut f = self.func(false, true)?;
-                    f.consuming = n == "consuming";
+                    f.consuming = consuming;
                     body.methods.push(f);
                     self.end_of_stmt()?;
                 }
@@ -3264,7 +3297,7 @@ impl Parser {
             }
             for f in s.fields.iter().filter(|f| names.contains(&f.name)) {
                 let known = s.methods.iter().any(|m| m.name_span == f.name_span);
-                let ty = f.ty.clone().or_else(|| f.default.as_ref().and_then(value_type));
+                let ty = f.ty.clone().or_else(|| f.default.as_ref().and_then(|e| self.value_type(e)));
                 if let (false, Some(ty)) = (known, ty) {
                     let mut body = TypeBody::default();
                     self.around_stored(&mut body, &f.name, f.name_span, &ty, f.span, [None; 2]);
@@ -3339,7 +3372,7 @@ impl Parser {
             self.after.truncate(seen.2);
             v.init = Some(self.toks[start..self.pos].to_vec());
             if v.ty.is_empty() {
-                v.ty = value_type(&value).and_then(|t| type_tokens(&t)).unwrap_or_default();
+                v.ty = self.value_type(&value).and_then(|t| type_tokens(&t)).unwrap_or_default();
             }
         }
         if *self.peek() == Tok::LBrace && !self.tok().newline_before {
@@ -3406,7 +3439,7 @@ impl Parser {
                     _ => None,
                 };
             } else if f.ty.is_none() {
-                f.ty = f.default.as_ref().and_then(value_type);
+                f.ty = f.default.as_ref().and_then(|e| self.value_type(e));
             }
             fields.push(f);
         }
@@ -3553,7 +3586,7 @@ impl Parser {
         self.used_params = seen.0;
         self.unsafe_spans.truncate(seen.1);
         self.after.truncate(seen.2);
-        let Some(ty) = ty.or_else(|| value_type(&value).and_then(|t| type_tokens(&t))) else {
+        let Some(ty) = ty.or_else(|| self.value_type(&value).and_then(|t| type_tokens(&t))) else {
             return Err(Diagnostic::error(span, "a 'lazy' variable needs a type annotation here"));
         };
         let hidden = format!("ts__lazy_{}", name.0);
@@ -3574,6 +3607,67 @@ impl Parser {
         Ok(())
     }
 
+    /// The type of the value `e`, if that is plain to see.
+    fn value_type(&self, e: &Expr) -> Option<TypeRef> {
+        let name = match &e.kind {
+            ExprKind::Int(_) => "Int",
+            ExprKind::Float(_) => "Double",
+            ExprKind::Bool(_) => "Bool",
+            ExprKind::Str(_) => "String",
+            ExprKind::Unary(UnOp::Neg, x) => return self.value_type(x),
+            ExprKind::Call { callee: Callee::Type(t), .. } => return Some(t.clone()),
+            ExprKind::Call { callee: Callee::Name(n, _), .. } if n.starts_with(char::is_uppercase) => n,
+            // `State.idle` and `Event.key("a")` are of that type, most of the time.
+            ExprKind::Member(base, member, _) | ExprKind::Call { callee: Callee::Method(base, member, _), .. } => {
+                let ExprKind::Name(n) = &base.kind else { return None };
+                if !n.starts_with(char::is_uppercase) {
+                    return None;
+                }
+                self.static_type(n, member)?
+            }
+            ExprKind::ArrayLit(elems) => {
+                let kind = TypeRefKind::Array(Box::new(self.value_type(elems.first()?)?));
+                return Some(TypeRef { kind, span: e.span });
+            }
+            _ => return None,
+        };
+        Some(named_type(name, e.span))
+    }
+
+    /// The name of the type of `owner.member`: what a `static let member` of
+    /// the program says, or else `owner`.
+    fn static_type<'a>(&'a self, owner: &'a str, member: &str) -> Option<&'a str> {
+        let word = |k: usize| match self.toks.get(k).map(|t| &t.tok) {
+            Some(Tok::Ident(n)) => n.as_str(),
+            _ => "",
+        };
+        let declared = |k: &usize| {
+            matches!(self.toks[*k].tok, Tok::Let | Tok::Var | Tok::Func)
+                && word(k + 1) == member
+                && *k > 0
+                && word(k - 1) == "static"
+        };
+        let Some(k) = (0..self.toks.len()).find(declared) else { return Some(owner) };
+        let ends = |k: usize| {
+            self.toks.get(k).is_none_or(|t| {
+                t.newline_before || matches!(t.tok, Tok::LBrace | Tok::RBrace | Tok::Assign | Tok::Semi | Tok::Comma)
+            })
+        };
+        let named = |t: &'a str| if t == "Self" { owner } else { t };
+        match (&self.toks.get(k + 2)?.tok, &self.toks.get(k + 3)?.tok) {
+            (Tok::Colon, Tok::Ident(t)) if ends(k + 4) => Some(named(t)),
+            (Tok::Assign, Tok::Int(_)) if ends(k + 4) => Some("Int"),
+            (Tok::Assign, Tok::Float(_)) if ends(k + 4) => Some("Double"),
+            (Tok::Assign, Tok::Str(_)) if ends(k + 4) => Some("String"),
+            (Tok::Assign, Tok::True | Tok::False) if ends(k + 4) => Some("Bool"),
+            (Tok::Assign, Tok::Ident(t)) if t.starts_with(char::is_uppercase) => {
+                let called = self.toks.get(k + 4).is_some_and(|t| t.tok == Tok::LParen && !t.newline_before);
+                called.then(|| named(t))
+            }
+            _ => None,
+        }
+    }
+
     /// `lazy var name: T = value`: a hidden optional stored property, set
     /// by a getter the first time it is read.
     fn lazy_property(&mut self, in_class: bool, body: &mut TypeBody) -> Result<()> {
@@ -3584,7 +3678,7 @@ impl Parser {
         let ty = if self.eat(&Tok::Colon) { Some(self.type_ref()?) } else { None };
         self.expect(&Tok::Assign, "to give the 'lazy' property its value")?;
         let value = self.expr()?;
-        let Some(ty) = ty.or_else(|| value_type(&value)) else {
+        let Some(ty) = ty.or_else(|| self.value_type(&value)) else {
             return Err(Diagnostic::error(at, "a 'lazy' property needs a type annotation here"));
         };
         let span = start.to(self.prev_span());
@@ -3932,6 +4026,20 @@ impl Parser {
                 let subpatterns = self.subpatterns(bind)?;
                 PatternKind::EnumCase { type_name: None, case, subpatterns, resolved: None }
             }
+            // `Tree<Int>.leaf(let x)` is `.leaf(let x) as Tree<Int>`.
+            Tok::Ident(n)
+                if n.starts_with(|c: char| c.is_ascii_uppercase())
+                    && *self.peek_at(1) == Tok::Lt
+                    && let Some(t) = self.type_before_case() =>
+            {
+                self.bump();
+                let at = self.span();
+                let (case, _) = self.ident("enum case name")?;
+                let subpatterns = self.subpatterns(bind)?;
+                let kind = PatternKind::EnumCase { type_name: None, case, subpatterns, resolved: None };
+                let inner = Pattern { kind, span: at.to(self.prev_span()) };
+                PatternKind::Cast(Box::new(inner), t, [Type::Unknown; 2])
+            }
             Tok::Ident(n)
                 if n.starts_with(|c: char| c.is_ascii_uppercase())
                     && *self.peek_at(1) == Tok::Dot
@@ -3991,6 +4099,7 @@ impl Parser {
                 | PatternKind::EnumCase { .. }
                 | PatternKind::Tuple(_)
                 | PatternKind::Expr(_)
+                | PatternKind::Cast(..)
         ) && matches!(self.peek(), Tok::Question | Tok::QuestionQuestion)
             && !self.tok().space_before
         {
@@ -4000,6 +4109,22 @@ impl Parser {
             }
         }
         Ok(p)
+    }
+
+    /// The generic type here, if a case of it follows.
+    fn type_before_case(&mut self) -> Option<TypeRef> {
+        let start = self.pos;
+        if self.toks[start + 1].space_before {
+            return None;
+        }
+        if let Ok(t) = self.type_ref()
+            && *self.peek() == Tok::Dot
+            && matches!(self.peek_at(1), Tok::Ident(_))
+        {
+            return Some(t);
+        }
+        self.pos = start;
+        None
     }
 
     /// Whether the `(` here starts a tuple pattern rather than a
@@ -4098,14 +4223,6 @@ impl Parser {
             return Err(Diagnostic::error(
                 body.methods[i].name_span,
                 format!("deinitializer cannot be declared in struct '{name}' that conforms to 'Copyable'"),
-            ));
-        }
-        if let Some(m) = body.methods.iter().find(|m| m.consuming)
-            && !noncopyable
-        {
-            return Err(Diagnostic::error(
-                m.name_span,
-                "'consuming' methods are only supported in noncopyable structs and enums",
             ));
         }
         // An initializer that replaces `self` does the same for the object
@@ -5421,7 +5538,7 @@ impl Parser {
         let kind = match self.peek().clone() {
             Tok::Let | Tok::Var if *self.peek_at(1) == Tok::LParen => {
                 let mutable = self.bump().tok == Tok::Var;
-                self.bump();
+                vars = Some(self.bump().span.start);
                 let mut names = Vec::new();
                 while *self.peek() != Tok::RParen {
                     names.push(match self.peek().clone() {
@@ -5488,7 +5605,10 @@ impl Parser {
                         self.end_of_stmt()?;
                         return Ok(s);
                     }
-                    let init = if assigned { Some(self.expr()?) } else { None };
+                    let mut init = if assigned { Some(self.expr()?) } else { None };
+                    if let (None, Some(e)) = (&ty, &mut init) {
+                        crate::closure_types::infer(e);
+                    }
                     let (ty, init) = Self::opaque_value(ty, init);
                     if ty.is_none() && init.is_none() {
                         return Err(Diagnostic::error(name_span, "type annotation missing in pattern"));
@@ -5505,7 +5625,7 @@ impl Parser {
                         if self.same_access.last().is_some_and(|s| s.1 == name_span.start) {
                             return Err(several_computed(start));
                         }
-                        let Some(ty) = ty.or_else(|| value_type(value)) else {
+                        let Some(ty) = ty.or_else(|| self.value_type(value)) else {
                             let message = "a variable with observers needs a type annotation here";
                             return Err(Diagnostic::error(name_span, message));
                         };
@@ -5595,6 +5715,7 @@ impl Parser {
                 // `for case P in`, `for var x in`, `for x: T in` and nested
                 // patterns: the body takes the element apart.
                 let mut first = Vec::new();
+                let mut written = None;
                 let general = matches!(self.peek(), Tok::Case | Tok::Var | Tok::Let)
                     || *self.peek_at(1) == Tok::Colon
                     || *self.peek() == Tok::LParen && self.nested_loop_pattern();
@@ -5610,9 +5731,8 @@ impl Parser {
                     let mut value = element();
                     if self.eat(&Tok::Colon) {
                         let ty = self.type_ref()?;
-                        let kind =
-                            ExprKind::Cast { value: Box::new(value), kind: CastKind::As, ty, target: Type::Unknown };
-                        value = Expr::new(kind, var_span);
+                        written = Some(ty.clone());
+                        value = value.converted(ty);
                     }
                     let kind = match &mut pattern.kind {
                         PatternKind::Bind { name, mutable, .. } => StmtKind::VarDecl {
@@ -5681,6 +5801,20 @@ impl Parser {
                     }
                     None => None,
                 };
+                // `for x: Int64 in [1, 2]`: the literals have the type, too.
+                let mut hi = hi;
+                if let Some(t) = written {
+                    let number = |e: &Expr| matches!(e.kind, ExprKind::Int(_) | ExprKind::Float(_));
+                    if matches!(&lo.kind, ExprKind::ArrayLit(_)) && hi.is_none() {
+                        let span = t.span;
+                        lo = lo.converted(TypeRef { kind: TypeRefKind::Array(Box::new(t)), span });
+                    } else if number(&lo)
+                        && let Some(h) = hi.take_if(|h| number(h))
+                    {
+                        lo = lo.converted(t.clone());
+                        hi = Some(h.converted(t));
+                    }
+                }
                 let filter = if self.eat(&Tok::Where) { Some(self.trailing(false, Self::expr)?) } else { None };
                 self.loop_depth += 1;
                 let mut body = self.block()?;
@@ -5839,7 +5973,14 @@ impl Parser {
                     Some(op) => {
                         self.bump();
                         if op == AssignOp::Assign && self.at_branches() {
-                            return self.branches(&mut |value| StmtKind::Assign { target: e.clone(), op, value });
+                            return self.branches(&mut |mut value| {
+                                // `state = if busy { .busy } else { state }` is no mistake.
+                                if matches!(value.kind, ExprKind::Name(_) | ExprKind::Member(..)) {
+                                    let span = value.span;
+                                    value = Expr::new(ExprKind::Paren(Box::new(value)), span);
+                                }
+                                StmtKind::Assign { target: e.clone(), op, value }
+                            });
                         }
                         let value = self.expr()?;
                         // `unsafe` in front of an assignment covers both sides.
@@ -6388,11 +6529,15 @@ impl Parser {
         Ok(Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span))
     }
 
-    /// After the type `e`: `Int?.none` and `Optional<Int>.some(1)`, which are
-    /// `nil as Int?` and `1 as Int?`.
+    /// After the type `e`: `Int?.none`, `Int?(1)` and `Optional<Int>.some(1)`,
+    /// which are `nil as Int?` and `1 as Int?`.
     fn optional_case(&mut self, e: &Expr) -> Result<Option<Expr>> {
         let (ty, dot) = match &e.kind {
-            ExprKind::Name(n) if *self.peek() == Tok::Question && n.starts_with(|c: char| c.is_ascii_uppercase()) => {
+            ExprKind::Name(n)
+                if *self.peek() == Tok::Question
+                    && !self.tok().space_before
+                    && n.starts_with(|c: char| c.is_ascii_uppercase()) =>
+            {
                 let of = Box::new(named_type(n, e.span));
                 (TypeRef { kind: TypeRefKind::Optional(of, false), span: e.span }, 1)
             }
@@ -6406,15 +6551,19 @@ impl Parser {
             },
             _ => return Ok(None),
         };
+        let labeled = matches!(self.peek_at(dot + 1), Tok::Ident(_)) && *self.peek_at(dot + 2) == Tok::Colon;
+        let tight = self.toks.get(self.pos + dot).is_some_and(|t| !t.space_before);
+        let made = tight && *self.peek_at(dot) == Tok::LParen && *self.peek_at(dot + 1) != Tok::RParen && !labeled;
         let case = match self.peek_at(dot + 1) {
+            _ if made => "some".to_string(),
             Tok::Ident(n) if *self.peek_at(dot) == Tok::Dot => n.clone(),
             _ => return Ok(None),
         };
-        let some = case == "some" && *self.peek_at(dot + 2) == Tok::LParen;
+        let some = made || case == "some" && *self.peek_at(dot + 2) == Tok::LParen;
         if case != "none" && !some {
             return Ok(None);
         }
-        for _ in 0..dot + 2 {
+        for _ in 0..if made { dot } else { dot + 2 } {
             self.bump();
         }
         let mut value = Expr::new(ExprKind::Nil, self.prev_span());
@@ -6458,6 +6607,19 @@ impl Parser {
                         && matches!(self.peek_at(1), Tok::Colon | Tok::Comma | Tok::RParen | Tok::Where) =>
                 {
                     break;
+                }
+                // `a??.b`, where `a` is an optional optional.
+                Tok::QuestionQuestion
+                    if tight
+                        && matches!(self.peek_at(1), Tok::Dot | Tok::LBracket)
+                        && !self.toks[self.pos + 1].space_before =>
+                {
+                    let end = self.bump().span;
+                    let span = e.span.to(end);
+                    let inner = Expr::new(ExprKind::BindOptional(Box::new(e)), span);
+                    e = Expr::new(ExprKind::BindOptional(Box::new(inner)), span);
+                    chained = true;
+                    continue;
                 }
                 Tok::Question if tight => {
                     let end = self.bump().span;
@@ -6885,7 +7047,7 @@ impl Parser {
                     if depth == 0 {
                         let next = (self.pos + i + 1).min(self.toks.len() - 1);
                         return match &self.toks[next].tok {
-                            Tok::In | Tok::LParen => true,
+                            Tok::In | Tok::LParen | Tok::Underscore => true,
                             Tok::Ident(_) => !self.toks[next].newline_before,
                             _ => false,
                         };
@@ -7685,25 +7847,6 @@ fn type_tokens(t: &TypeRef) -> Option<Vec<Token>> {
         }
         _ => None,
     }
-}
-
-/// The type of the value `e`, if that is plain to see.
-fn value_type(e: &Expr) -> Option<TypeRef> {
-    let name = match &e.kind {
-        ExprKind::Int(_) => "Int",
-        ExprKind::Float(_) => "Double",
-        ExprKind::Bool(_) => "Bool",
-        ExprKind::Str(_) => "String",
-        ExprKind::Unary(UnOp::Neg, x) => return value_type(x),
-        ExprKind::Call { callee: Callee::Type(t), .. } => return Some(t.clone()),
-        ExprKind::Call { callee: Callee::Name(n, _), .. } if n.starts_with(char::is_uppercase) => n,
-        ExprKind::ArrayLit(elems) => {
-            let kind = TypeRefKind::Array(Box::new(value_type(elems.first()?)?));
-            return Some(TypeRef { kind, span: e.span });
-        }
-        _ => return None,
-    };
-    Some(named_type(name, e.span))
 }
 
 /// The function that stands for the calls of an initializer `init?`:

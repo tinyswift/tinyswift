@@ -684,7 +684,7 @@ extension Checker {
                     what = "subscript"
                 } else if m.kind == "getter" || m.kind == "staticGetter" {
                     what = "property '\(m.name)'"
-                } else if m.kind == "init" {
+                } else if m.kind == "init" || isNamed(m.name, failableName) {
                     what = "initializer 'init(\(labelsText(paramLabels(m))))'"
                 }
                 throw CheckError(message: "\(what) must be \(why)", at: m.nameAt)

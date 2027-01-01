@@ -6,6 +6,7 @@
 //! `WritableKeyPath` or `ReferenceWritableKeyPath`, which holds that closure
 //! and, if what it leads to can be set, one that does.
 
+use super::opening::checked;
 use super::subscripts::call_of;
 use super::*;
 use crate::parser::KEY_PATH;
@@ -13,14 +14,17 @@ use crate::parser::KEY_PATH;
 const READ: &str = "KeyPath";
 const WRITE: &str = "WritableKeyPath";
 const REFERENCE: &str = "ReferenceWritableKeyPath";
+/// One that does not say what it leads to, and one that says nothing.
+const PARTIAL: &str = "PartialKeyPath";
+const ANY: &str = "AnyKeyPath";
 
 /// Whether a key path of the type `have` is one of the type `want` too.
 pub(super) fn is_kind_of(have: &str, want: &str) -> bool {
-    matches!((have, want), (WRITE | REFERENCE, READ) | (REFERENCE, WRITE))
+    matches!((have, want), (WRITE | REFERENCE, READ) | (REFERENCE, WRITE) | (READ | WRITE | REFERENCE, PARTIAL))
 }
 
 fn is_family(name: &str) -> bool {
-    [READ, WRITE, REFERENCE].contains(&name)
+    [READ, WRITE, REFERENCE, PARTIAL].contains(&name)
 }
 
 /// The names of the functions of `items` that take key paths (that of the
@@ -29,6 +33,8 @@ pub(super) fn takers(items: &[Item]) -> HashSet<String> {
     fn is_path(t: &TypeRef) -> bool {
         match &t.kind {
             TypeRefKind::Generic(n, _) => is_family(n),
+            TypeRefKind::Name(n) => n == ANY,
+            TypeRefKind::Array(t) => is_path(t),
             TypeRefKind::Optional(t, _) => is_path(t),
             _ => false,
         }
@@ -123,6 +129,72 @@ fn applied(c: &Closure, base: &Expr) -> Expr {
     e
 }
 
+/// `.a[1].b` for the key path `c`: with the values of its indices.
+fn path_text(c: &Closure, span: Span) -> Expr {
+    let StmtKind::Expr(body) = &c.body.stmts[0].kind else { unreachable!("made by the parser") };
+    fn add(e: &Expr, held: &[(String, Expr)], parts: &mut Vec<InterpPart>) {
+        let lit = |parts: &mut Vec<InterpPart>, s: &str| match parts.last_mut() {
+            Some(InterpPart::Lit(before)) => before.push_str(s),
+            _ => parts.push(InterpPart::Lit(s.into())),
+        };
+        let index = |parts: &mut Vec<InterpPart>, i: &Expr| match &i.kind {
+            ExprKind::Name(n) => match held.iter().find(|(h, _)| h == n) {
+                // (`.first` alone says no type.)
+                Some((_, Expr { kind: ExprKind::ImplicitMember(m, ..), .. })) => lit(parts, &format!(".{m}")),
+                Some((_, value)) => parts.push(InterpPart::Expr(value.clone())),
+                None => {}
+            },
+            _ => parts.push(InterpPart::Expr(i.clone())),
+        };
+        match &e.kind {
+            ExprKind::Subscript(x, i) => {
+                add(x, held, parts);
+                lit(parts, "[");
+                match &i.kind {
+                    ExprKind::Tuple(all) => {
+                        for (l, i) in all {
+                            lit(parts, &format!("{}: ", l.as_deref().unwrap_or("_")));
+                            index(parts, i);
+                            lit(parts, ", ");
+                        }
+                    }
+                    _ => index(parts, i),
+                }
+                lit(parts, "]");
+            }
+            ExprKind::DictDefault(x, i, default) => {
+                add(x, held, parts);
+                lit(parts, "[");
+                index(parts, i);
+                lit(parts, ", default: ");
+                index(parts, default);
+                lit(parts, "]");
+            }
+            ExprKind::Member(x, m, _) => {
+                add(x, held, parts);
+                lit(parts, &format!(".{}", source_name(m)));
+            }
+            ExprKind::TupleField(x, k) => {
+                add(x, held, parts);
+                lit(parts, &format!(".{k}"));
+            }
+            ExprKind::ForceUnwrap(x) => {
+                add(x, held, parts);
+                lit(parts, "!");
+            }
+            ExprKind::BindOptional(x) => {
+                add(x, held, parts);
+                lit(parts, "?");
+            }
+            ExprKind::OptionalEval(x) => add(x, held, parts),
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    add(body, &c.capture_list, &mut parts);
+    Expr::new(ExprKind::Str(parts), span)
+}
+
 impl Checker {
     /// Key paths among the arguments of the call `e` become closures, unless
     /// the function takes key paths; `x[keyPath: k]` becomes `k.__read(x)`.
@@ -192,29 +264,146 @@ impl Checker {
         Ok(Some(Stmt { kind: StmtKind::Expr(call), span: target.span }))
     }
 
-    /// `KeyPath` and `[Root, Value]` if `t` is a key path.
+    /// `KeyPath` and `[Root, Value]` if `t` is a key path. (Or
+    /// `PartialKeyPath` and `[Root]`, or `AnyKeyPath`.)
     fn family(&self, t: Type) -> Option<(String, Vec<Type>)> {
         let Type::Struct(id) = t.optional_inner().unwrap_or(t) else { return None };
+        if self.struct_info(id).name == ANY && self.type_places.get(ANY).is_none_or(|p| stdlib::is_library(*p)) {
+            return Some((ANY.into(), Vec::new()));
+        }
         self.instance_args.get(&id).filter(|(n, _)| is_family(n)).cloned()
     }
 
     /// The checked key path `e` as one of the type `want`, if it is a kind of
     /// that.
     pub(super) fn plain_key_path(&mut self, e: &mut Expr, want: Type) -> Result<bool> {
-        let (Some((have, _)), Some((name, _))) = (self.family(e.ty), self.family(want)) else { return Ok(false) };
-        if e.ty.optional_inner().is_some() || want.optional_inner().is_some() || !is_kind_of(&have, &name) {
+        let (Some((have, args)), Some((name, _))) = (self.family(e.ty), self.family(want)) else { return Ok(false) };
+        if e.ty.optional_inner().is_some() || want.optional_inner().is_some() {
             return Ok(false);
         }
-        let span = e.span;
-        let mut checked = Expr::new(ExprKind::Checked(Box::new(e.clone())), span);
-        checked.ty = e.ty;
-        let mut call = Expr::new(ExprKind::Member(Box::new(checked), format!("__as{name}"), span), span);
+        let mut call = match name.as_str() {
+            ANY | PARTIAL if have != name && have != ANY => self.erased_key_path(e.clone(), &have, &args, &name),
+            _ if is_kind_of(&have, &name) => {
+                let what = checked(e.clone(), e.ty);
+                Expr::new(ExprKind::Member(Box::new(what), format!("__as{name}"), e.span), e.span)
+            }
+            _ => return Ok(false),
+        };
         let t = self.expr(&mut call, None)?;
         strip_checked(&mut call);
         if t == want {
             *e = call;
         }
         Ok(t == want)
+    }
+
+    /// The checked key path `path`, a `have` with the types `args`, as a
+    /// `PartialKeyPath` or `AnyKeyPath`.
+    fn erased_key_path(&mut self, path: Expr, have: &str, args: &[Type], name: &str) -> Expr {
+        let (span, ty) = (path.span, path.ty);
+        let cast = |of: &str, kind, ty| {
+            let value = Box::new(Expr::new(ExprKind::Name(of.into()), span));
+            Expr::new(ExprKind::Cast { value, kind, ty, target: Type::Unknown }, span)
+        };
+        let any = TypeRef { kind: TypeRefKind::Name("Any".into()), span };
+        let closure = |from: TypeRef, body: Expr| {
+            let mut c = Closure::of(body);
+            (c.params, c.implicit_params) = (vec![("$x".into(), Some(from), span)], false);
+            Arg { label: None, value: Expr::new(ExprKind::Closure(Box::new(c)), span) }
+        };
+        let call = |name: &str, args| {
+            let callee = Callee::Name(name.into(), span);
+            Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span)
+        };
+        let held = || cast("$x", CastKind::As, any.clone());
+        let root = self.written(args[0], span);
+        let mut path = checked(path, ty);
+        if have != PARTIAL {
+            if have != READ {
+                path = Expr::new(ExprKind::Member(Box::new(path), format!("__as{READ}"), span), span);
+            }
+            let value = self.written(args[1], span);
+            let whole = TypeRef { kind: TypeRefKind::Generic(READ.into(), vec![root.clone(), value.clone()]), span };
+            let args = vec![Arg { label: None, value: path }, closure(value, held()), closure(whole, held())];
+            path = call("__tsPartialKeyPath", args);
+        }
+        if name == PARTIAL {
+            return path;
+        }
+        let whole = TypeRef { kind: TypeRefKind::Generic(PARTIAL.into(), vec![root.clone()]), span };
+        let from = closure(any.clone(), cast("$x", CastKind::AsOptional, root));
+        call("__tsAnyKeyPath", vec![Arg { label: None, value: path }, from, closure(whole, held())])
+    }
+
+    /// The cast of the key path `value`, of the type `from`, to the key path
+    /// type `to`.
+    pub(super) fn cast_key_path(
+        &mut self,
+        value: &Expr,
+        (kind, span): (CastKind, Span),
+        from: Type,
+        to: Type,
+    ) -> Option<Expr> {
+        let ((have, args), (name, wanted)) = (self.family(from)?, self.family(to)?);
+        if name == ANY || to.optional_inner().is_some() || have == PARTIAL && name == PARTIAL {
+            return None;
+        }
+        let member = |x: Expr, m: &str| Expr::new(ExprKind::Member(Box::new(x), m.into(), span), span);
+        let ask = |x: Expr, ty: TypeRef| {
+            Expr::new(
+                ExprKind::Cast { value: Box::new(x), kind: CastKind::AsOptional, ty, target: Type::Unknown },
+                span,
+            )
+        };
+        let mut path = checked(value.clone(), from);
+        let optional = from.optional_inner().is_some();
+        if optional {
+            path = Expr::new(ExprKind::BindOptional(Box::new(path)), span);
+        }
+        let wants: Vec<TypeRef> = wanted.iter().map(|t| self.written(*t, span)).collect();
+        let mut asked = if name == PARTIAL {
+            if have != ANY {
+                return None;
+            }
+            ask(member(path, "__partial"), TypeRef { kind: TypeRefKind::Generic(PARTIAL.into(), wants), span })
+        } else {
+            if args == wanted && have != READ && name == READ {
+                member(path, &format!("__as{READ}"))
+            } else if args == wanted {
+                if have != READ {
+                    path = member(path, &format!("__as{READ}"));
+                }
+                if name == READ {
+                    return None;
+                }
+                member(path, if name == WRITE { "__asWritable" } else { "__asReference" })
+            } else {
+                let whole = TypeRef { kind: TypeRefKind::Generic(READ.into(), wants), span };
+                let held = match have.as_str() {
+                    PARTIAL | ANY => member(path, "__path"),
+                    READ => path,
+                    _ => member(path, &format!("__as{READ}")),
+                };
+                let mut asked = ask(held, whole);
+                if name != READ {
+                    asked = Expr::new(ExprKind::BindOptional(Box::new(asked)), span);
+                    asked = member(asked, if name == WRITE { "__asWritable" } else { "__asReference" });
+                    asked = Expr::new(ExprKind::OptionalEval(Box::new(asked)), span);
+                }
+                asked
+            }
+        };
+        if optional {
+            asked = Expr::new(ExprKind::OptionalEval(Box::new(asked)), span);
+        }
+        Some(match kind {
+            CastKind::AsForced => Expr::new(ExprKind::ForceUnwrap(Box::new(asked)), span),
+            CastKind::Is => {
+                let nil = Expr::new(ExprKind::Nil, span);
+                Expr::new(ExprKind::Binary(BinOp::Ne, Box::new(asked), Box::new(nil)), span)
+            }
+            _ => asked,
+        })
     }
 
     /// The key path `e`: the closure if that is what is expected, or an
@@ -226,31 +415,54 @@ impl Checker {
             e.kind = ExprKind::Closure(Box::new(c));
             return self.expr(e, expected).map(Some);
         }
+        let span = e.span;
         let family = expected.and_then(|t| self.family(t));
-        let root = family.as_ref().map(|(_, args)| args[0]);
-        let (name, root, value, get) = self.path_parts(&c, root, family.as_ref().map(|(n, _)| n.as_str()), e.span)?;
-        let value = family.map_or(value, |(_, args)| args[1]);
-        let made = self.generic_type(&name, vec![root, value], e.span)?;
+        let root = family.as_ref().and_then(|(_, args)| args.first().copied());
+        let wanted = family.as_ref().map(|(n, _)| n.as_str());
+        let (kind, root, natural, get) = self.path_parts(&c, root, wanted, span)?;
+        let value = family.as_ref().and_then(|(_, args)| args.get(1).copied()).unwrap_or(natural);
+        let name = if wanted == Some(READ) { READ } else { &kind };
+        let made = self.generic_type(name, vec![root, value], span)?;
         let Type::Struct(id) = made else { unreachable!("a library struct") };
-        let mut args = vec![Arg { label: Some("__get".into()), value: get }];
-        if name != READ {
-            let set = self.path_setter(&c, root, value, name == WRITE, e.span);
-            args.push(Arg { label: Some("__set".into()), value: set });
+        let label = |l: &str, value| Arg { label: Some(l.into()), value };
+        let nil = || Expr::new(ExprKind::Nil, span);
+        let mut args = vec![label("__get", get), label("__id", path_text(&c, span))];
+        match name {
+            WRITE => {
+                args.push(label("__set", self.path_setter(&c, root, value, true, span)));
+                args.push(label("__ref", nil()));
+            }
+            REFERENCE => args.push(label("__set", self.path_setter(&c, root, value, false, span))),
+            _ => {
+                let setter = |of: &str| match kind == of && value == natural {
+                    true => self.path_setter(&c, root, value, of == WRITE, span),
+                    false => nil(),
+                };
+                args.push(label("__set", setter(WRITE)));
+                args.push(label("__ref", setter(REFERENCE)));
+            }
         }
-        let callee = Callee::Name(self.struct_info(id).name.clone(), e.span);
+        let callee = Callee::Name(self.struct_info(id).name.clone(), span);
         e.kind = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
-        self.expr(e, None).map(Some)
+        let t = self.expr(e, None)?;
+        e.ty = t;
+        if let (Some(PARTIAL | ANY), Some(want)) = (wanted, expected) {
+            self.plain_key_path(e, want)?;
+        }
+        Ok(Some(e.ty))
     }
 
     /// The type of the key path `e` with the root `root`, unless it is
     /// written in it, as a `family`.
     pub(super) fn key_path_type(&mut self, e: &Expr, root: Option<Type>, family: &str) -> Result<Type> {
         let c = literal(e).expect("a key path").clone();
-        let (name, root, value, _) = self.path_parts(&c, root, Some(family), e.span)?;
-        self.generic_type(&name, vec![root, value], e.span)
+        let (_, root, value, _) = self.path_parts(&c, root, Some(family), e.span)?;
+        let args = if family == PARTIAL { vec![root] } else { vec![root, value] };
+        self.generic_type(family, args, e.span)
     }
 
-    /// The class of the key path `c` (`family` if given), its root and value
+    /// The class of the key path `c` (`family` if that says more than that it
+    /// is a key path), its root and value
     /// types and the closure that reads the value.
     fn path_parts(
         &mut self,
@@ -278,7 +490,7 @@ impl Checker {
         let t = self.expr(&mut probe, None);
         self.boxed = saved;
         let value = t?.func_parts().expect("a closure").1;
-        if let Some(name) = family {
+        if let Some(name @ (WRITE | REFERENCE)) = family {
             return Ok((name.to_string(), root, value, get));
         }
         let mut name = READ;

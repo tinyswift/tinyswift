@@ -45,8 +45,6 @@ extension Lower {
                     try assignment(targets[k], "=", held(part))
                 }
                 drop(v)
-            } else if let sum = c.clockSum(target, o, value) {
-                try assignment(target, "=", sum)
             } else {
                 try assignment(target, o, value)
             }
@@ -285,8 +283,8 @@ extension Lower {
         guard let taken = c.takeBound(target, name) else {
             throw missing("this assignment")
         }
-        let (rest, base0) = taken
-        let base = c.containsBind(base0) ? Expr.optional(base0) : base0
+        let (rest0, base) = taken
+        let rest = c.containsBind(rest0) ? Expr.optional(rest0) : rest0
         let depth = f.env.count
         let v = try lower(base, nil)
         let none = branch(isSome(v))
@@ -398,6 +396,9 @@ extension Lower {
             no += try pattern(sub, inner, &bound)
             return no
         case .cast(let sub, let ref):
+            if try c.isCase(sub) && same(c.resolveValue(ref), v.ty) {
+                return try pattern(sub, v, &bound)
+            }
             if optionalInner(v.ty) != nil {
                 var no = [branch(isSome(v))]
                 let inner = payload(v)
@@ -822,8 +823,9 @@ extension Lower {
         f.handlers.append(Handler(scopes: scopes.count, pending: f.pending.count))
         c.throwCtx.append(ThrowCtx(kind: "doAll", ty: try c.thrownType(catches)))
         try block(body)
-        let thrown = c.caughtTypes[c.catchKey(catches)]
-        c.throwCtx.removeLast()
+        // (The library's own functions are not checked before.)
+        let seen = c.throwCtx.removeLast().caught
+        let thrown = catches[0].at == noPlace ? seen : c.caughtTypes[c.catchKey(catches)]
         let h = f.handlers.removeLast()
         var ends = [edge()]
         if h.edges.isEmpty {

@@ -1,0 +1,6 @@
+d 0 b 1 c 2 a 3 
+false 4 true
+["brown=5", "fox=3", "quick=5", "the=3"] 3 nil true
+["c", "a"] nil
+["c"]
+[2, 3, 4, 8, 9, 10, 14, 15, 16] true true

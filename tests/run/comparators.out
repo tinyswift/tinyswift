@@ -1,0 +1,8 @@
+["a", "c", "b"]
+["c", "a", "b"]
+["c", "b", "a"]
+["b", "a", "c"]
+["y", "z", "x"] ["x", "z", "y"]
+["a", "bb", "ccc"] ["ccc", "bb", "a"]
+true false true true
+true

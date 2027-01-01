@@ -1,0 +1,8 @@
+fib 610
+3 3 [1, two, [3]]
+7
+error: line 0: division by zero
+error: line 1: expected ')'
+error: line 1: unexpected '@'
+error: line 0: no 'zz'
+error: line 1: open string

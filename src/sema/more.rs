@@ -38,8 +38,15 @@ const NAMES: [&str; 29] = [
     "cString",
     "validatingCString",
 ];
-const COLLECTION_TYPES: [&str; 6] =
-    ["KeyValuePairs", "ContiguousArray", "Repeated", "repeatElement", "difference", "CollectionDifference"];
+const COLLECTION_TYPES: [&str; 7] = [
+    "KeyValuePairs",
+    "ContiguousArray",
+    "CollectionOfOne",
+    "Repeated",
+    "repeatElement",
+    "difference",
+    "CollectionDifference",
+];
 
 /// Foundation's calendar, time zones and formatters of dates
 /// (`dates.swift`).
@@ -89,6 +96,10 @@ const THREAD_NAMES: [&str; 12] = [
 pub(super) const REGEX_NAMES: [&str; 3] = ["Regex", "RegexComponent", "AnyRegexOutput"];
 
 /// What shows the parts of values (`mirror.swift`).
+/// What `key_paths.swift` and `comparators.swift` declare.
+pub(crate) const KEY_PATH_NAMES: [&str; 6] =
+    ["PartialKeyPath", "AnyKeyPath", "KeyPathComparator", "SortComparator", "SortOrder", "ComparableComparator"];
+
 const MIRROR_NAMES: [&str; 3] = ["Mirror", "dump", "CustomReflectable"];
 
 /// What gives or names a buffer pointer (`buffers.swift`).
@@ -135,7 +146,9 @@ pub(crate) fn uses_data(tokens: &[Token]) -> bool {
 /// for URLs.
 pub(crate) fn uses_formats(tokens: &[Token]) -> (bool, bool, bool) {
     let named = |names: &[&str]| tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(n) if names.contains(&n.as_str())));
-    (named(&DATE_NAMES), named(&DECIMAL_NAMES), named(&URL_NAMES))
+    let urls =
+        named(&URL_NAMES) || named(&["temporaryDirectory", "homeDirectoryForCurrentUser", "executableURL", "Pipe"]);
+    (named(&DATE_NAMES), named(&DECIMAL_NAMES), urls)
 }
 
 /// Whether `tokens` name something of Dispatch, and one of the threads and
@@ -155,6 +168,11 @@ pub(crate) fn uses_mirrors(tokens: &[Token]) -> bool {
     let named = |t: &Token, name: &str| matches!(&t.tok, Tok::Ident(n) if n == name);
     let own = tokens.windows(2).any(|w| w[0].tok == Tok::Func && named(&w[1], "dump"));
     MIRROR_NAMES.iter().any(|n| !(own && *n == "dump") && tokens.iter().any(|t| named(t, n)))
+}
+
+/// Whether `tokens` name something of `KEY_PATH_NAMES`.
+pub(crate) fn uses_key_paths(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(n) if KEY_PATH_NAMES.contains(&n.as_str())))
 }
 
 /// Whether `tokens` name a regular expression.

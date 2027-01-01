@@ -653,3 +653,26 @@ struct URLComponents: Hashable, Sendable, CustomStringConvertible {
     }
     var description: String { return string ?? "" }
 }
+
+// Files at URLs.
+struct __DataWritingOptions: OptionSet, Sendable {
+    let rawValue: UInt
+    init(rawValue: UInt) { self.rawValue = rawValue }
+    static let atomic = __DataWritingOptions(rawValue: 1)
+}
+extension Data {
+    typealias WritingOptions = __DataWritingOptions
+
+    init(contentsOf url: URL) throws {
+        self.init(Array(try __tsContentsOfFile(url.path).utf8))
+    }
+    func write(to url: URL, options: __DataWritingOptions = []) throws {
+        try __tsWriteString(__tsStringFromBytes(__bytes), url.path)
+    }
+}
+func __tsContentsOfURL(_ url: URL) throws -> String {
+    return String(decoding: Array(try __tsContentsOfFile(url.path).utf8), as: UTF8.self)
+}
+func __tsWriteStringTo(_ s: String, _ url: URL) throws {
+    try __tsWriteString(s, url.path)
+}

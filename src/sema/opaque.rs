@@ -92,11 +92,15 @@ impl Checker {
     pub(super) fn member_result(&mut self, m: &FuncDecl, id: StructId) -> Result<Type> {
         let owner = Some((id, m.mutating));
         let sig = self.signature(m, owner)?;
-        if sig.ret != Type::Unknown || !self.ready || self.filling {
+        if !self.ready || self.filling {
             return Ok(sig.ret);
         }
-        let work = Work { f: m.clone(), owner, params: self.type_params.clone(), waiting: false };
-        let Ok(t) = self.infer_result(&work)? else { return Ok(Type::Unknown) };
+        let mut t = sig.ret;
+        if t == Type::Unknown {
+            let work = Work { f: m.clone(), owner, params: self.type_params.clone(), waiting: false };
+            let Ok(found) = self.infer_result(&work)? else { return Ok(t) };
+            t = found;
+        }
         self.set_result(&sig.symbol, t);
         Ok(t)
     }
@@ -118,6 +122,45 @@ impl Checker {
             }
         }
         Ok(false)
+    }
+
+    /// Finds the types behind the opaque results that are associated types of
+    /// the new instance `id`, and what its members' types say with them.
+    pub(super) fn settle_members(&mut self, id: StructId) -> Result<()> {
+        let Some(protos) = self.conformances.get(&id).cloned() else { return Ok(()) };
+        let vague = |sig: &FuncSig| sig.params.iter().chain([&sig.ret]).any(|t| t.mentions(Type::Unknown));
+        let is_new = |s: &Self, sig: &FuncSig| vague(sig) && !s.opaque_members.contains_key(&sig.symbol);
+        if self.awaits_opaque(id, &protos)? {
+            return Ok(());
+        }
+        let Some(decls) = self.type_decls.get(&id) else { return Ok(()) };
+        let (methods, params) = (decls.methods.clone(), decls.params.clone());
+        for m in methods.iter().filter(|m| is_opaque(m)) {
+            let known = self.methods.values().chain(self.all_sigs.values()).find(|sig| {
+                sig.decl == m.name_span && sig.owner.is_some_and(|(o, _)| o == id) && sig.ret != Type::Unknown
+            });
+            let Some(symbol) = known.map(|sig| sig.symbol.clone()) else { continue };
+            if let Some(Work { f, owner, params, waiting: true }) = self.opaque_members.remove(&symbol) {
+                self.pending.push((f, params, owner));
+            }
+        }
+        for m in methods.iter().filter(|m| !is_opaque(m)) {
+            let owner = Some((id, m.mutating));
+            let known = self.methods.values().chain(self.all_sigs.values());
+            let mut known = known.filter(|sig| sig.owner.is_some_and(|(o, _)| o == id));
+            if !known.any(|sig| sig.decl == m.name_span && is_new(self, sig)) {
+                continue;
+            }
+            let saved = std::mem::replace(&mut self.type_params, params.clone());
+            let sig = self.signature(m, owner);
+            self.type_params = saved;
+            let FuncSig { symbol, params, ret, .. } = sig?;
+            let all = self.funcs.values_mut().chain(self.methods.values_mut()).chain(self.all_sigs.values_mut());
+            for sig in all.chain(self.method_overloads.values_mut().flatten()).filter(|sig| sig.symbol == symbol) {
+                (sig.params, sig.ret) = (params.clone(), ret);
+            }
+        }
+        Ok(())
     }
 
     /// What the type parameters around the member `m` stand for: `params`,

@@ -136,7 +136,9 @@ func drive(_ args: [String], _ backend: String) -> Int32 {
         let o = try parseOptions(args)
         json = o.json
         sources = try readSources(o)
-        let program = try compile(sources, o, try parseLibrary(librarySource(backend)))
+        var library = try parseLibrary(librarySource(backend))
+        library.conditions = conditions(o)
+        let program = try compile(sources, o, library)
         if o.library {
             return try buildLibrary(backend, o, program)
         }

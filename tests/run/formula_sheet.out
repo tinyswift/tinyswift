@@ -1,0 +1,12 @@
+A1 = 3.00
+A2 = 7.00
+A3 = 3.50
+B1 ! divide by zero
+C1 ! cycle: C1 -> C2 -> C1
+D1 ! syntax: expected a value at 5
+D2 ! no cell nope()
+D3 ! syntax: unexpected '5' at 19
+Z9 ! no cell Z9
+9
+14.0 12
+failure(no cell A1)

@@ -1,0 +1,13 @@
+print("Hello, World, x".split(separator: ", "), "a,b,c".split(separator: ","))
+print("a--b----c".split(separator: "--", omittingEmptySubsequences: false), "a--b--c".split(separator: "--", maxSplits: 1))
+print([1, 2, 3, 4].split(separator: [2, 3]).map(Array.init), [1, 0, 2].split(separator: 0).count)
+print([1, 2, 3].contains([2, 3]), [1, 2, 3].contains(2), [1, 2, 3].contains([3, 2]))
+let s = "x=1=2"
+print(s[s.firstRange(of: "=")!], s.ranges(of: "=").count, s[s.startIndex..<s.firstRange(of: "=2")!.lowerBound])
+print("a.b.c".ranges(of: ".").count, [1, 2, 1, 1].ranges(of: [1]), [1, 1, 1].ranges(of: [1, 1]))
+print("prefix-x".trimmingPrefix("prefix-"), [1, 1, 2].trimmingPrefix(while: { $0 == 1 }), "  x".trimmingPrefix(while: \.isWhitespace))
+print("a-b-c".replacing("-", with: "+"), "aXbXc".replacing("X", with: "", maxReplacements: 1), s.dropFirst(2).replacing("=", with: ": "))
+var a = [1, 2, 3, 4, 2, 3]; a.replace([2, 3], with: [9]); print(a, a.replacing([9], with: []))
+var t = "one two two"; t.replace("two", with: "2"); print(t); t.trimPrefix("one "); print(t)
+print("e\u{301}e".ranges(of: "e").count, "a\n\nb\nc".split(separator: "\n\n").map { $0.split(separator: "\n").count })
+let sep = " - "; print("a - b".split(separator: sep), "a - b".split(separator: sep).first!)

@@ -228,6 +228,7 @@ struct Funcs {
     fclose: FuncId,
     remove: FuncId,
     open_file: FuncId,
+    write_file: FuncId,
     clock_gettime: FuncId,
     /// The target's `clockid_t` numbers, by [`Op::Now`] clock.
     clock_ids: [i64; 2],
@@ -340,6 +341,7 @@ impl<'m> Gen<'m> {
             fclose: decl("fclose", Linkage::Import, &[I64], &[I32])?,
             remove: decl("remove", Linkage::Import, &[I64], &[I32])?,
             open_file: decl("ts_rt_open_file", Linkage::Local, &[I64, I64], &[I64])?,
+            write_file: decl("ts_rt_write_file", Linkage::Local, &[I64, I64, I64], &[I64])?,
             clock_gettime: decl("clock_gettime", Linkage::Import, &[I32, I64], &[I32])?,
             clock_ids: [0, 1],
             mmap: decl("mmap", Linkage::Import, &[I64, I64, I32, I32, I32, I64], &[I64])?,
@@ -781,7 +783,32 @@ impl<'m> Gen<'m> {
             drop(h);
             fb.finalize(cfg);
         }
-        self.define(self.funcs.open_file, "open_file")
+        self.define(self.funcs.open_file, "open_file")?;
+
+        // write_file(file, p, n): how many bytes it wrote. A file of 1 or 2
+        // is standard output or error, which all output so far comes before.
+        self.ctx.func.signature = sig(&self.module, &[I64, I64, I64], &[I64]);
+        {
+            let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut h = Helpers::new(&mut self.module, &mut fb, &self.funcs, self.buf, self.outpos);
+            let params = h.entry();
+            let (standard, file) = (h.fb.create_block(), h.fb.create_block());
+            let is_standard = h.fb.ins().icmp_imm_u(IntCC::UnsignedLessThan, params[0], 3);
+            h.fb.ins().brif(is_standard, standard, &[], file, &[]);
+            h.fb.switch_to_block(standard);
+            h.call(h.funcs.flush, &[]);
+            let fd = h.fb.ins().ireduce(I32, params[0]);
+            let r = h.call(h.funcs.write, &[fd, params[1], params[2]])[0];
+            h.fb.ins().return_(&[r]);
+            h.fb.switch_to_block(file);
+            let one = h.fb.ins().iconst(I64, 1);
+            let r = h.call(h.funcs.fwrite, &[params[1], one, params[2], params[0]])[0];
+            h.fb.ins().return_(&[r]);
+            h.fb.seal_all_blocks();
+            drop(h);
+            fb.finalize(cfg);
+        }
+        self.define(self.funcs.write_file, "write_file")
     }
 
     /// `main`: reserve linear memory, copy the static data in, run the
@@ -1837,11 +1864,14 @@ impl FnGen<'_, '_, '_> {
                 let f = self.h.funcs.open_file;
                 Some(self.h.call(f, &[p, mode])[0])
             }
-            Op::FileRead(h, a, n) | Op::FileWrite(h, a, n) => {
+            Op::FileRead(h, a, n) => {
                 let (file, p, n) = (self.v(*h), self.addr(*a), self.v(*n));
                 let one = self.h.fb.ins().iconst(I64, 1);
-                let f = if matches!(inst.op, Op::FileRead(..)) { self.h.funcs.fread } else { self.h.funcs.fwrite };
-                Some(self.h.call(f, &[p, one, n, file])[0])
+                Some(self.h.call(self.h.funcs.fread, &[p, one, n, file])[0])
+            }
+            Op::FileWrite(h, a, n) => {
+                let (file, p, n) = (self.v(*h), self.addr(*a), self.v(*n));
+                Some(self.h.call(self.h.funcs.write_file, &[file, p, n])[0])
             }
             Op::FileClose(h) => {
                 let file = self.v(*h);

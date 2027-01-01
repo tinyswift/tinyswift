@@ -1,0 +1,10 @@
+Int
+t0 -> t0
+(t3 -> t3) -> t3 -> t3
+error: infinite(0, t0 -> t1)
+error: mismatch(Int, Bool)
+error: unbound("y")
+Int -> Int
+["5", "4", "3", "2", "1"] 36 9 [0]
+underflow(at: 0)
+limit

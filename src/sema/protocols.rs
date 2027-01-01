@@ -209,6 +209,25 @@ impl Checker {
             })
             .collect();
 
+        for i in &program.items {
+            let Item::Struct(s) = i else { continue };
+            if let (true, Some((up, _))) = (s.is_class, &s.superclass)
+                && self.user_classes.contains(up)
+            {
+                self.class_types.superclasses.insert(s.name.clone(), up.clone());
+            }
+        }
+        for i in &program.items {
+            if let Item::Struct(s) = i
+                && s.is_class
+            {
+                let of_type =
+                    |f: &&FuncDecl| matches!(f.kind, FuncKind::Static | FuncKind::StaticGetter | FuncKind::Init);
+                let members = s.methods.iter().filter(of_type).cloned().collect();
+                self.class_types.members.insert(s.name.clone(), members);
+            }
+        }
+
         // Protocol inheritance must name protocols and must not be circular.
         let mut names: Vec<String> = self.protocols.keys().cloned().collect();
         names.sort_by_key(|n| (self.protocols[n].name_span.start, n.clone()));
@@ -359,6 +378,7 @@ impl Checker {
             if classes.contains(&ext.target)
                 && let Some(f) = (ext.methods.iter())
                     .find(|m| m.kind == FuncKind::Init && !self.convenience_spans.contains(&m.name_span.start))
+                    .filter(|m| !stdlib::is_library(m.name_span))
             {
                 let text = format!(
                     "designated initializer cannot be declared in an extension of '{}'; did you mean this to be a convenience initializer?",
@@ -755,7 +775,7 @@ impl Checker {
         }
         for c in &info.cases {
             for (_, t) in &c.payload {
-                if !self.is_sendable(*t, &mut vec![id]) {
+                if !self.is_sendable_member(&c.name, *t, id) {
                     return Err(Diagnostic::error(
                         span,
                         format!(
@@ -773,7 +793,7 @@ impl Checker {
                     format!("stored property '{}' of 'Sendable'-conforming class '{name}' is mutable", f.name),
                 ));
             }
-            if !self.is_sendable(f.ty, &mut vec![id]) {
+            if !self.is_sendable_member(&f.name, f.ty, id) {
                 return Err(Diagnostic::error(
                     span,
                     format!(
@@ -1108,6 +1128,7 @@ impl Checker {
                     "CustomStringConvertible" => {
                         t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Bool)
                     }
+                    "Error" => t == Type::any_error(),
                     _ => false,
                 };
         };
@@ -1132,6 +1153,35 @@ impl Checker {
             c = self.struct_info(x).superclass;
         }
         false
+    }
+
+    /// Whether a `Sendable` type `id` may hold a `t` in its property or enum
+    /// case `name`: functions must be declared `@Sendable`.
+    fn is_sendable_member(&self, name: &str, t: Type, id: StructId) -> bool {
+        let marked = || self.sendable_names.contains(name.trim_start_matches('$'));
+        self.is_sendable(t, &mut vec![id]) || (self.functions_in(t, &mut vec![id]) && marked())
+    }
+
+    /// Whether values of type `t` hold functions, other than in objects.
+    pub(super) fn functions_in(&self, t: Type, seen: &mut Vec<StructId>) -> bool {
+        if let Some(e) = t.array_elem().or(t.optional_inner()) {
+            return self.functions_in(e, seen);
+        }
+        if let Some((k, v)) = t.dict_types() {
+            return self.functions_in(k, seen) || self.functions_in(v, seen);
+        }
+        if let Some(elems) = t.tuple_elems() {
+            return elems.iter().any(|(_, e)| self.functions_in(*e, seen));
+        }
+        let (Type::Struct(id) | Type::Enum(id)) = t else { return matches!(t, Type::Func(_)) };
+        if seen.contains(&id) {
+            return false;
+        }
+        seen.push(id);
+        let info = self.struct_info(id);
+        !info.name.starts_with("__")
+            && (info.fields.iter().any(|f| self.functions_in(f.ty, seen))
+                || info.cases.iter().any(|c| c.payload.iter().any(|p| self.functions_in(p.1, seen))))
     }
 
     /// Whether values of type `t` may be shared across concurrency

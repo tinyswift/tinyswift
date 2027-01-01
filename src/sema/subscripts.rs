@@ -9,6 +9,40 @@ use super::*;
 use crate::parser::SUBSCRIPT_SETTER;
 
 impl Checker {
+    /// `x[k, default: d]` where `x` is no dictionary: a subscript with two
+    /// arguments.
+    pub(super) fn own_default_subscript(&mut self, e: &mut Expr) {
+        let ExprKind::DictDefault(base, ..) = &e.kind else { return };
+        if !self.member_names.contains(method_values::OWN_DEFAULT) {
+            return;
+        }
+        let saved = self.boxed.clone();
+        let known = self.expr(&mut (**base).clone(), None);
+        self.boxed = saved;
+        if !known.is_ok_and(|t| self.member_owner(t).is_some() && t.dict_types().is_none()) {
+            return;
+        }
+        let ExprKind::DictDefault(base, key, value) = std::mem::replace(&mut e.kind, ExprKind::Nil) else {
+            unreachable!()
+        };
+        let index = ExprKind::Tuple(vec![(None, *key), (Some("default".into()), *value)]);
+        e.kind = ExprKind::Subscript(base, Box::new(Expr::new(index, e.span)));
+    }
+
+    /// The type of the literal `base` in `["+": 1, "-": 2][c]` with a `c` that
+    /// is no `String`: its keys are what `c` is.
+    pub(super) fn keys_of_index(&mut self, base: &Expr, index: &Expr) -> Option<Type> {
+        let ExprKind::DictLit(pairs) = &base.kind else { return None };
+        if pairs.is_empty() || !pairs.iter().all(|(k, _)| matches!(k.kind, ExprKind::Str(_))) {
+            return None;
+        }
+        let saved = self.boxed.clone();
+        let (key, all) = (self.expr(&mut index.clone(), None), self.expr(&mut base.clone(), None));
+        self.boxed = saved;
+        let (key, (_, value)) = (key.ok()?, all.ok()?.dict_types()?);
+        (key != Type::String).then(|| Type::dict(key, value))
+    }
+
     /// `x[i..<j]` on a type `t` of the program or the library: its subscript
     /// takes a range. A `Collection` has none for other ranges, such as
     /// `x[i...]`, but functions in `collections.swift`.

@@ -5,7 +5,7 @@ struct S {
         func show<T>(_ x: T) {
             print(self.n, x)
         }
-        show("a")
+        ["a"].forEach(show)
     }
 }
 S().f()

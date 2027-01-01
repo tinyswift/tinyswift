@@ -63,6 +63,25 @@ struct ContiguousArray<Element>: RandomAccessCollection, MutableCollection, Rang
 }
 extension ContiguousArray: Equatable where Element: Equatable {}
 extension ContiguousArray: Hashable where Element: Hashable {}
+struct CollectionOfOne<Element>: RandomAccessCollection, MutableCollection, CustomDebugStringConvertible {
+    typealias Index = Int
+    var __element: Element
+    init(_ element: Element) { __element = element }
+    var startIndex: Int { 0 }
+    var endIndex: Int { 1 }
+    var count: Int { 1 }
+    subscript(position: Int) -> Element {
+        get {
+            precondition(position == 0, "Index out of range")
+            return __element
+        }
+        set {
+            precondition(position == 0, "Index out of range")
+            __element = newValue
+        }
+    }
+    var debugDescription: String { "CollectionOfOne(\(String(reflecting: __element)))" }
+}
 struct Repeated<Element>: RandomAccessCollection {
     typealias Index = Int
     let count: Int

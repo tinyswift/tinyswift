@@ -369,8 +369,9 @@ impl<'a> Roots<'a> {
 }
 
 /// The expression in `text`, parsed by the compiler's parser.
+/// (With a type, so that a closure keeps its parameters as written.)
 fn parse_expr(text: &str) -> Option<Expr> {
-    let program = tinyswift::parser::parse(lex(&format!("let __e = {text}\n")).ok()?).ok()?;
+    let program = tinyswift::parser::parse(lex(&format!("let __e: Int = {text}\n")).ok()?).ok()?;
     match <[Item; 1]>::try_from(program.items).ok()? {
         [Item::Stmt(Stmt { kind: StmtKind::VarDecl { init: Some(e), .. }, .. })] => Some(e),
         _ => None,
@@ -825,15 +826,18 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 71] = [
+const CHECKER: [&str; 74] = [
     "lexer.swift",
     "localtypes.swift",
+    "captured.swift",
+    "closuretypes.swift",
     "fallthrough.swift",
     "observers.swift",
     "yields.swift",
     "wrappers.swift",
     "rawvalues.swift",
     "regex.swift",
+    "extras.swift",
     "regextypes.swift",
     "protocolstatics.swift",
     "functionvalues.swift",
@@ -2147,12 +2151,15 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
             "conditional.swift",
             "tokenrules.swift",
             "localtypes.swift",
+            "captured.swift",
+            "closuretypes.swift",
             "fallthrough.swift",
             "observers.swift",
             "yields.swift",
             "wrappers.swift",
             "rawvalues.swift",
             "regex.swift",
+            "extras.swift",
             "anypatterns.swift",
             "places.swift",
             "builders.swift",

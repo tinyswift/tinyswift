@@ -528,6 +528,9 @@ impl Checker {
                     .and_then(|id| self.struct_info(id).type_args.as_ref())
                     .is_some_and(|(name, ts)| *name == n && all(ts, ws))
             }
+            TypeRefKind::Existential(ps, same) if same.is_empty() => t
+                .existential_protos()
+                .is_some_and(|have| have.len() == ps.len() && ps.iter().all(|(p, _)| have.contains(p))),
             _ => false,
         }
     }

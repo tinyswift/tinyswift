@@ -714,9 +714,23 @@ fn concrete_composites() -> Vec<(TyId, Composite)> {
                 Composite::Existential(_) => Type::Existential(*id),
                 Composite::Pointer(..) | Composite::InOut(_) => Type::Pointer(*id),
             };
-            !t.mentions(Type::Unknown) && !t.mentions(Type::Nil)
+            !t.mentions(Type::Unknown) && !t.mentions(Type::Nil) && !holds_void(t)
         })
         .collect()
+}
+
+/// Whether `t` holds a `Void` itself, where values have the type `()`: one
+/// that the checker only tried.
+fn holds_void(t: Type) -> bool {
+    let held = match t.optional_inner().or(t.array_elem()) {
+        Some(x) => vec![x],
+        None => match (t.dict_types(), t.tuple_elems()) {
+            (Some((k, v)), _) => vec![k, v],
+            (_, Some(es)) => es.into_iter().map(|e| e.1).collect(),
+            _ => Vec::new(),
+        },
+    };
+    held.into_iter().any(|x| x == Type::Void || holds_void(x))
 }
 
 /// Whether an optional is one nullable pointer (a class reference or a
@@ -4410,6 +4424,7 @@ impl<'a> Gen<'a> {
             }
             "__tsUTF8" => self.owned(e.ty, &format!("ts_str_utf8({}, &{})", vals[0], arr_desc(e.ty))),
             "__tsStringFromUTF8" => self.owned(Type::String, &format!("ts_str_from_utf8({})", vals[0])),
+            "__tsStringFromBytes" => self.owned(Type::String, &format!("ts_str_from_bytes({})", vals[0])),
             "__tsSetShared" => {
                 let t = args[2].value.ty;
                 let (at, old) = (self.fresh(), self.fresh());
@@ -4483,6 +4498,7 @@ impl<'a> Gen<'a> {
                 let v = self.autorelease_e(e.ty, &v);
                 self.hoist(e.ty, v)
             }
+            "__tsWriteStream" => format!("ts_write_stream({}, {})", vals[0], vals[1]),
             "__tsWriteFile" => format!("ts_write_file({}, {})", vals[0], vals[1]),
             "__tsFileExists" => format!("ts_file_exists({})", vals[0]),
             "__tsRemoveFile" => format!("(remove({}->data) == 0)", vals[0]),
@@ -5561,6 +5577,13 @@ static bool ts_read_file(ts_str path, ts_str *out) {
     return true;
 }
 
+static bool ts_write_stream(int64_t fd, ts_str s) {
+    FILE *f = fd == 1 ? stdout : stderr;
+    if (fd == 2) fflush(stdout);
+    bool ok = fwrite(s->data, 1, (size_t)s->len, f) == (size_t)s->len;
+    return fflush(f) == 0 && ok;
+}
+
 static bool ts_write_file(ts_str path, ts_str s) {
     FILE *f = fopen(path->data, "wb");
     if (!f) return false;
@@ -5777,6 +5800,13 @@ static int64_t ts_utf8_valid(const uint8_t *p, int64_t n) {
 }
 
 /* String(decoding: bytes, as: UTF8.self). */
+static ts_str ts_str_from_bytes(const ts_arr *a) {
+    int64_t n = ts_arr_count(a);
+    ts_sb b = { 0 };
+    if (n) ts_sb_put(&b, (const char *)a->items, (size_t)n);
+    return ts_sb_finish(&b);
+}
+
 static ts_str ts_str_from_utf8(const ts_arr *a) {
     int64_t n = ts_arr_count(a);
     const uint8_t *p = n ? (const uint8_t *)a->items : NULL;

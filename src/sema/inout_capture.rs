@@ -108,3 +108,31 @@ pub(super) fn copy_stmts(name: &str, span: Span) -> Vec<Stmt> {
         Stmt { kind: StmtKind::Defer(Block { stmts: vec![back] }), span },
     ]
 }
+
+impl Checker {
+    /// A statement of an initializer, which has no whole `self` to copy at
+    /// its start: one whose closures change `self` works on a copy of its own.
+    pub(super) fn stmt_of_init(&mut self, s: &mut Stmt) -> Result<()> {
+        let mut again = s.clone();
+        let depth = (self.scopes.len(), self.closures.len(), self.boxed.clone());
+        let Err(d) = self.plain_stmt(s) else { return Ok(()) };
+        if d.message != CAPTURES_SELF || self.closures.len() != depth.1 {
+            return Err(d);
+        }
+        self.scopes.truncate(depth.0);
+        self.boxed = depth.2;
+        let span = s.span;
+        let mut stmts = copy_stmts("self", span);
+        stmts.push(std::mem::replace(&mut again, Stmt { kind: StmtKind::Break(None), span }));
+        *s = Stmt { kind: StmtKind::Block(Block { stmts }), span };
+        self.plain_stmt(s)
+    }
+}
+
+/// The error for a closure that keeps `self` in a mutating method.
+pub(super) const CAPTURES_SELF: &str = "escaping closure captures mutating 'self' parameter";
+
+/// Whether `s` has a closure.
+pub(super) fn has_closure(s: &Stmt) -> bool {
+    in_stmt(s, &|_| true, false)
+}

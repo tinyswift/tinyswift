@@ -218,7 +218,13 @@ int64_t ts_rt_fread(int64_t h, void *p, int64_t n) {
     return (int64_t)fread(p, 1, (size_t)n, (FILE *)(intptr_t)h);
 }
 
+/* (`h` is a file, or 1 or 2 for standard output or error.) */
 int64_t ts_rt_fwrite(int64_t h, const void *p, int64_t n) {
+    if (h == 1 || h == 2) {
+        ts_rt_flush();
+        ts_write((int)h, p, n);
+        return n;
+    }
     return (int64_t)fwrite(p, 1, (size_t)n, (FILE *)(intptr_t)h);
 }
 

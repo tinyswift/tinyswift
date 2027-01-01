@@ -90,7 +90,8 @@ pub fn run_with<'a>(m: &'a Module, out: &'a mut String, steps: u64, process: Pro
         funcs: m.funcs.iter().rev().map(|f| (f.name.as_str(), f)).collect(),
         out,
         process,
-        files: Vec::new(),
+        // Standard input, output and error are none of these.
+        files: vec![None, None, None],
         fuel: steps,
         globals: HashMap::new(),
         types: HashMap::new(),
@@ -625,9 +626,19 @@ impl Interp<'_> {
                     Op::FileWrite(h, a, n) => {
                         use std::io::Write;
                         let (at, n) = (int(get(a)) as usize, int(get(n)) as usize);
-                        let file = self.files.get_mut(int(get(h)) as usize).and_then(Option::as_mut);
-                        let done = file.map(|f| f.write_all(&self.memory[at..at + n]));
-                        Val::Int(if matches!(done, Some(Ok(()))) { n as i128 } else { -1 })
+                        let bytes = &self.memory[at..at + n];
+                        let done = match int(get(h)) {
+                            1 => {
+                                self.out.push_str(&String::from_utf8_lossy(bytes));
+                                true
+                            }
+                            2 => std::io::stderr().write_all(bytes).is_ok(),
+                            h => {
+                                let file = self.files.get_mut(h as usize).and_then(Option::as_mut);
+                                file.is_some_and(|f| f.write_all(bytes).is_ok())
+                            }
+                        };
+                        Val::Int(if done { n as i128 } else { -1 })
                     }
                     Op::FileClose(h) => {
                         let file = self.files.get_mut(int(get(h)) as usize).and_then(Option::take);

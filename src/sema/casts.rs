@@ -9,7 +9,8 @@ use super::*;
 pub(super) fn only_casts<'a>(patterns: impl IntoIterator<Item = &'a Pattern>) -> bool {
     let mut casts = false;
     let all = patterns.into_iter().all(|p| match p.kind {
-        PatternKind::Cast(..) => {
+        // (`Tree<Int>.leaf(let x)` is for a value of just that type.)
+        PatternKind::Cast(ref sub, ..) if !matches!(sub.kind, PatternKind::EnumCase { .. }) => {
             casts = true;
             true
         }
@@ -42,6 +43,9 @@ impl Checker {
         from: Type,
         to: Type,
     ) -> Option<Expr> {
+        if let Some(made) = self.cast_key_path(value, (kind, span), from, to) {
+            return Some(made);
+        }
         let held = from.optional_inner().unwrap_or(from);
         let is_any = matches!(held, Type::Existential(_));
         if is_any && held == from {

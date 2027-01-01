@@ -22,6 +22,15 @@ pub(crate) const METATYPE: &str = "__Metatype";
 /// The library's protocol whose `any` is `Any.Type`.
 const ANY_METATYPE: &str = "__AnyMetatype";
 
+/// The program's classes, by name: what `C.Type` needs to know of a class `C`
+/// that has subclasses, whose types are values of it, too.
+#[derive(Default)]
+pub(super) struct ClassTypes {
+    pub superclasses: HashMap<String, String>,
+    /// Those of the types themselves.
+    pub members: HashMap<String, Vec<FuncDecl>>,
+}
+
 /// `T` for the type `T.Type`.
 pub(super) fn metatype_param(t: &TypeRef) -> Option<&String> {
     match &t.kind {
@@ -56,6 +65,57 @@ impl Checker {
             names.push((ANY_METATYPE.into(), span));
         }
         self.existential_type(&names)
+    }
+
+    /// The type of the values of `C.Type` for the class `t`, if it has
+    /// subclasses: `any` of the protocol named `C.Type`, as if `C` were a
+    /// protocol to which it and its subclasses conform.
+    pub(super) fn class_metatype(&mut self, t: Type, span: Span) -> Result<Option<Type>> {
+        let Type::Class(id) = t else { return Ok(None) };
+        let name = self.struct_info(id).name.clone();
+        if !self.class_types.superclasses.values().any(|up| *up == name) {
+            return Ok(None);
+        }
+        self.has_metatypes = true;
+        let of = self.metatype_protocol(&name, span);
+        self.existential_type(&[(of, span)]).map(Some)
+    }
+
+    /// The class `C` if `any` is what `C.Type` holds the types of.
+    pub(super) fn class_held(&self, any: Type) -> Option<Type> {
+        let [name] = &any.existential_protos()?[..] else { return None };
+        self.user_classes.contains(name).then(|| self.nominal_type(self.struct_ids[name.as_str()]))
+    }
+
+    /// The members named `name` of the type of the class `class`, with those
+    /// of its superclasses.
+    pub(super) fn class_type_members(&self, class: &str, name: &str) -> Vec<FuncDecl> {
+        let mut found: Vec<FuncDecl> = Vec::new();
+        let mut at = Some(class.to_string());
+        while let Some(c) = at {
+            for f in self.class_types.members.get(&c).into_iter().flatten().filter(|f| is_named(&f.name, name)) {
+                let required = f.kind != FuncKind::Init || self.required_spans.contains(&f.name_span.start);
+                let same = |g: &FuncDecl| g.kind == f.kind && overloads::alike(g, f);
+                if required && !found.iter().any(same) {
+                    found.push(f.clone());
+                }
+            }
+            at = self.class_types.superclasses.get(&c).cloned();
+        }
+        found
+    }
+
+    /// The stored property `name` of the type of the class `class`.
+    pub(super) fn class_type_property(&self, class: &str, name: &str, span: Span) -> Option<PropReq> {
+        let mut at = Some(class.to_string());
+        while let Some(c) = at {
+            if let Some(v) = self.statics.get(&(*self.struct_ids.get(c.as_str())?, name.to_string())) {
+                let ty = self.written(v.ty, span);
+                return Some(PropReq { name: name.into(), name_span: span, ty, settable: false, is_static: true });
+            }
+            at = self.class_types.superclasses.get(&c).cloned();
+        }
+        None
     }
 
     fn metatype_protocol(&mut self, p: &str, span: Span) -> String {
@@ -285,21 +345,55 @@ impl Checker {
 
     /// The type that `e` names.
     pub(super) fn named_type(&self, e: &Expr) -> Option<TypeRef> {
-        let kind = match &e.kind {
-            ExprKind::ArrayLit(elems) => TypeRefKind::Array(Box::new(self.named_type(elems.first()?)?)),
-            ExprKind::DictLit(pairs) => {
-                let (k, v) = pairs.first()?;
-                TypeRefKind::Dict(Box::new(self.named_type(k)?), Box::new(self.named_type(v)?))
-            }
-            ExprKind::Tuple(elems) => {
-                let elems: Option<Vec<_>> = elems.iter().map(|(l, x)| Some((l.clone(), self.named_type(x)?))).collect();
-                TypeRefKind::Tuple(elems?)
-            }
-            ExprKind::Paren(x) => return self.named_type(x),
-            ExprKind::BindOptional(x) => TypeRefKind::Optional(Box::new(self.named_type(x)?), false),
-            _ => return type_refs::type_ref_of(e),
+        type_refs::named_type(e)
+    }
+
+    /// Whether `e` is a type that starts with a type parameter: `C.Element`.
+    fn is_member_type(&self, e: &Expr) -> bool {
+        let ExprKind::Member(base, m, _) = &e.kind else { return false };
+        m.starts_with(|c: char| c.is_uppercase()) && self.starts_with_parameter(base)
+    }
+
+    fn starts_with_parameter(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Name(n) => self.param(n).is_some() && self.lookup(n).is_none(),
+            _ => self.is_member_type(e),
+        }
+    }
+
+    /// What `C.Element` is, in `C.Element.zero` and `C.Element(3)`.
+    pub(super) fn rewrite_member_type(&mut self, e: &mut Expr) {
+        let span = e.span;
+        let ty = |me: &mut Self, x: &Expr| {
+            let named = me.named_type(x)?;
+            let t = me.resolve_value_type(&named).ok()?;
+            Some(me.written(t, x.span))
         };
-        Some(TypeRef { kind, span: e.span })
+        match &mut e.kind {
+            ExprKind::Member(base, ..) | ExprKind::Call { callee: Callee::Method(base, ..), .. }
+                if self.is_member_type(base) =>
+            {
+                let Some(t) = ty(self, base) else { return };
+                base.kind = match &t.kind {
+                    TypeRefKind::Name(n) => ExprKind::Name(n.clone()),
+                    _ => ExprKind::TypeExpr(t),
+                };
+            }
+            ExprKind::Call { callee, .. } => {
+                let Callee::Method(base, m, at) = callee else { return };
+                if !m.starts_with(|c: char| c.is_uppercase()) || !self.starts_with_parameter(base) {
+                    return;
+                }
+                let at = *at;
+                let whole = Expr::new(ExprKind::Member(base.clone(), m.clone(), at), span);
+                let Some(t) = ty(self, &whole) else { return };
+                *callee = match &t.kind {
+                    TypeRefKind::Name(n) => Callee::Name(n.clone(), at),
+                    _ => Callee::Type(t),
+                };
+            }
+            _ => {}
+        }
     }
 
     /// Makes `X.self`, `type(of: x)` and members of `T.Type` values what
@@ -387,6 +481,12 @@ impl Checker {
                 if !self.subclasses(t).is_empty() {
                     let args = vec![Arg { label: None, value: checked(value, t) }];
                     e.kind = library_members::library_call("__tsClassType".into(), args, span);
+                    if self.class_metatype(t, span)?.is_some() {
+                        let of = TypeRefKind::Generic(METATYPE.into(), vec![self.written(t, span)]);
+                        let value = Box::new(e.clone());
+                        let ty = TypeRef { kind: of, span };
+                        e.kind = ExprKind::Cast { value, kind: CastKind::AsForced, ty, target: Type::Unknown };
+                    }
                     return Ok(());
                 }
                 let meta = self.generic_type(METATYPE, vec![t], span)?;

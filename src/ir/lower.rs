@@ -2472,7 +2472,7 @@ impl<'a> FnBuilder<'a> {
             }
             Within::Dict { base, t, key, span } => {
                 let base = self.find_again(base)?;
-                self.entry_of(base, *t, key, None, *span)?
+                self.entry_of(base, *t, key, dict::Missing::Zeros, *span)?
             }
         };
         Ok(Place { root: found.root, offset: p.offset, tys: p.tys.clone() })
@@ -4575,14 +4575,17 @@ impl<'a> FnBuilder<'a> {
                 self.release(&[s]);
                 return Ok(Some(p));
             }
-            "__tsStringFromUTF8" => {
+            "__tsStringFromUTF8" | "__tsStringFromBytes" => {
                 let p = self.one(&args[0].value)?;
                 let n = self.array_count(p);
                 let empty = self.constant(Type::String, Const::Int(0));
                 let header = self.int(array::ITEMS as i128);
                 let from = self.emit(Type::Int, Op::Binary(BinOp::WAdd, p, header));
                 let s = self.emit_call("rt:_tsStrAppendBytes", vec![empty, from, n], &[Type::String])[0];
-                let s = self.emit_call("rt:_tsStrRepairUTF8", vec![s], &[Type::String])[0];
+                let s = match name {
+                    "__tsStringFromBytes" => s,
+                    _ => self.emit_call("rt:_tsStrRepairUTF8", vec![s], &[Type::String])[0],
+                };
                 self.release(&[p]);
                 return Ok(Some(s));
             }
@@ -4726,7 +4729,7 @@ impl<'a> FnBuilder<'a> {
             "__tsRandomShared" => return Ok(Some(self.constant(Type::UInt64, Const::Int(0)))),
             "__tsWallNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_WALL)))),
             "__tsMonotonicNanos" => return Ok(Some(self.emit(Type::Int, Op::Now(crate::ir::CLOCK_MONOTONIC)))),
-            "__tsWriteFile" | "__tsFileExists" | "__tsRemoveFile" => {
+            "__tsWriteFile" | "__tsFileExists" | "__tsRemoveFile" | "__tsWriteStream" => {
                 let mut vals = Vec::new();
                 for a in args {
                     vals.push(self.one(&a.value)?);

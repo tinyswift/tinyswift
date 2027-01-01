@@ -212,6 +212,7 @@ class BlockOperation: Operation, @unchecked Sendable {
 }
 class OperationQueue: @unchecked Sendable {
     static let defaultMaxConcurrentOperationCount = -1
+    static let main = OperationQueue()
     let _all = DispatchGroup()
     var _waiting: [Operation] = []
     var _running = 0

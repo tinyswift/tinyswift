@@ -242,7 +242,7 @@ func __c{n}({own}) {effects}{result}{{
     /// of what it conforms to. `None` for one of another type made of those.
     fn covariant(&mut self, t: &TypeRef, any: Type) -> Option<Type> {
         match &t.kind {
-            TypeRefKind::Name(n) if n == "Self" => return Some(any),
+            TypeRefKind::Name(n) if n == "Self" => return Some(self.class_held(any).unwrap_or(any)),
             TypeRefKind::Name(n) => {
                 if let Some(q) = self.assoc_bound(n, any) {
                     return Some(q);
@@ -320,6 +320,7 @@ func __c{n}({own}) {effects}{result}{{
         let required = ps.iter().filter_map(|p| self.protocols.get(p)).flat_map(|d| d.funcs.iter());
         let added = ps.iter().filter_map(|p| self.proto_ext_members.get(p)).flatten();
         let mut all: Vec<FuncDecl> = required.chain(added).filter(|f| is_named(&f.name, name)).cloned().collect();
+        all.extend(ps.iter().flat_map(|p| self.class_type_members(p, name)));
         let bounds = self.written_bounds(any);
         if !bounds.is_empty() {
             for f in &mut all {
@@ -336,7 +337,10 @@ func __c{n}({own}) {effects}{result}{{
         let ps = self.protocol_closure(any.existential_protos()?);
         let all = ps.iter().filter_map(|p| self.protocols.get(p)).flat_map(|d| d.props.iter());
         let mut all = all.filter(|p| p.name == name && p.is_static == of_type);
-        let first = all.next()?;
+        let Some(first) = all.next() else {
+            let of_class = |p: &String| self.class_type_property(p, name, Span::default());
+            return ps.iter().filter(|_| of_type).find_map(of_class);
+        };
         let mut p = all.find(|p| p.settable).unwrap_or(first).clone();
         p.ty = standins::replaced(&p.ty, &self.written_bounds(any));
         Some(p)
@@ -455,7 +459,7 @@ func __c{n}({own}) {effects}{result}{{
             params.push((t, p.inout));
         }
         let ret = match &f.ret {
-            _ if kind == FuncKind::Init => any,
+            _ if kind == FuncKind::Init => self.class_held(any).unwrap_or(any),
             Some(_) if let Some(s) = &instance => s.ret,
             Some(t) => self.covariant(t, any).ok_or_else(|| self.unusable(any, name, span))?,
             None => Type::Void,

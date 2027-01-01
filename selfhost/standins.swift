@@ -926,6 +926,9 @@ func addStandIns(_ file: inout File, _ library: [Item]) -> StandInUses? {
     }
     for item in file.items + protocols {
         switch item {
+        case .function(let f) where f.generics.contains(where: { $0.name.hasPrefix(capturedType) }):
+            // (What is added there can be of any type.)
+            continue
         case .function(let f) where !f.generics.isEmpty:
             let before = maker.numbers
             if let types = maker.parameters(f.generics, [], [], signatureTypes(f)) {
@@ -1000,7 +1003,7 @@ extension Checker {
         }
         var file = source
         file.items = (try? inheritGenerics(file.items, all: false)) ?? file.items
-        if let uses = addStandIns(&file, library.parts["collections"] ?? []) {
+        if let uses = addStandIns(&file, try library.items("collections")) {
             var second = Checker(library: library)
             choice.isSecond = true
             second.choice = choice

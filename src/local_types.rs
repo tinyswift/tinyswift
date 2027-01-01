@@ -6,9 +6,10 @@
 //! A generic function in another one that is not generic is moved the same
 //! way.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::LocalType;
+use crate::captured::{self, Moved};
 use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{StrPart, Tok, Token};
 use crate::modules::MARK;
@@ -36,6 +37,12 @@ struct Brace {
     generic: bool,
     /// The variables and functions it declares, and which are functions.
     names: Vec<(String, bool)>,
+    /// The ones that can change.
+    vars: Vec<String>,
+    /// Whether they are the members of a struct or an enum.
+    value: bool,
+    /// The type whose members they are.
+    owner: Option<String>,
     /// The local type that it is the body of.
     local: Option<usize>,
 }
@@ -129,15 +136,20 @@ fn signature(tokens: &[Token], name: &str, mut i: usize) -> (String, bool, Vec<(
 }
 
 /// Gives the types declared inside functions names of their own.
-pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
+pub fn rename(tokens: &mut Vec<Token>) -> Result<Vec<LocalType>> {
     let mut braces: Vec<Brace> = Vec::new();
     let mut found: Vec<Found> = Vec::new();
     let mut locals: Vec<LocalType> = Vec::new();
+    let mut moved: Vec<Moved> = Vec::new();
     let mut generic: Option<HashSet<String>> = None;
     // What the next `{` starts.
     let mut members: Option<(bool, Option<usize>)> = None;
+    let mut owner: Option<String> = None;
+    let mut value = false;
+    let mut declared: HashMap<String, HashSet<String>> = HashMap::new();
     let mut func: Option<(String, bool, Option<usize>)> = None;
     let mut names: Vec<(String, bool)> = Vec::new();
+    let mut vars: Vec<String> = Vec::new();
     // In the header of a statement, as in `if let x = y {`.
     let mut header = false;
     for i in 0..tokens.len() {
@@ -171,7 +183,7 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
                     Some(f) => f.real.clone(),
                     None => format!("{name}{MARK}{LOCAL}{}", at.start),
                 };
-                found.push(Found { name, real, from: block, to: tokens.len() });
+                found.push(Found { name: name.clone(), real, from: block, to: tokens.len() });
                 if kind != "typealias" {
                     local = Some(locals.len());
                     locals.push(LocalType { kind, body: at, names: Vec::new() });
@@ -179,6 +191,8 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
             }
             if kind != "typealias" {
                 members = Some((of_generic, local));
+                owner = Some(name);
+                value = matches!(kind, "struct" | "enum");
             }
             continue;
         }
@@ -198,6 +212,9 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
                     func: f.map(|f| f.0),
                     generic,
                     names,
+                    vars: std::mem::take(&mut vars),
+                    owner: owner.take(),
+                    value: std::mem::take(&mut value),
                     local,
                 });
                 header = false;
@@ -205,6 +222,7 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
             Tok::RBrace => {
                 (func, header) = (None, false);
                 names.clear();
+                vars.clear();
                 let Some(b) = braces.pop() else { continue };
                 for f in found.iter_mut().filter(|f| f.from == b.open) {
                     f.to = i;
@@ -216,6 +234,24 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
                     for l in locals.iter_mut().filter(|l| l.body.start > from && l.body.start < to) {
                         l.names.extend(b.names.iter().cloned());
                     }
+                }
+                let from = tokens[b.open].span.start;
+                for m in moved.iter_mut() {
+                    let at = locals[m.local].body.start;
+                    if at < from {
+                        // (A block in its body, or that.)
+                        if !m.closed && !b.members {
+                            m.own.extend(b.names.iter().map(|n| n.0.clone()));
+                        }
+                        m.closed |= b.local == Some(m.local);
+                    } else if !b.members {
+                        m.vars.extend(b.vars.iter().cloned());
+                    } else if m.owner.is_none() {
+                        m.owner = b.owner.clone();
+                    }
+                }
+                if let Some(owner) = b.owner.filter(|_| b.members) {
+                    declared.entry(owner).or_default().extend(b.names.iter().map(|n| n.0.clone()));
                 }
                 if let Some(l) = b.local {
                     locals[l].body = locals[l].body.to(tokens[i].span);
@@ -244,15 +280,23 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
                             Some(f) => f.real.clone(),
                             None => format!("{name}{MARK}{LOCAL}{}", at.start),
                         };
-                        found.push(Found { name, real, from: b.open, to: tokens.len() });
+                        moved.push(Moved { local: locals.len(), real: real.clone(), ..Default::default() });
+                        found.push(Found { name: name.clone(), real, from: b.open, to: tokens.len() });
                         local = Some(locals.len());
                         let names = if method { vec![("self".to_string(), false)] } else { Vec::new() };
                         locals.push(LocalType { kind: "func", body: at, names });
                     } else {
-                        b.names.push((name, true));
+                        b.names.push((name.clone(), true));
                     }
                 }
+                if let Some(b) = braces.last_mut().filter(|b| b.members) {
+                    b.names.push((name, true));
+                }
                 func = Some((text, own || some, local));
+                vars = inout_params(tokens, after);
+                if braces.last().is_some_and(|b| b.members) && changes_self(tokens, i, &braces) {
+                    vars.push("self".to_string());
+                }
                 names = params;
             }
             // (A requirement of a protocol has no body.)
@@ -260,16 +304,20 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
             Tok::If | Tok::While | Tok::For => header = true,
             Tok::Guard => header = false,
             Tok::Let | Tok::Var => {
-                let list: &mut Vec<_> = match braces.last_mut() {
-                    _ if header => &mut names,
-                    Some(b) if !b.members => &mut b.names,
+                let (list, changing): (&mut Vec<_>, _) = match braces.last_mut() {
+                    _ if header => (&mut names, &mut vars),
+                    Some(b) => (&mut b.names, &mut b.vars),
                     _ => continue,
                 };
+                let count = list.len();
                 if tokens.get(i + 1).is_some_and(|t| t.tok == Tok::LParen) {
                     let tuple = tokens[i + 2..].iter().take_while(|t| t.tok != Tok::RParen);
                     list.extend(tuple.filter_map(|t| word(Some(t))).map(|n| (n.to_string(), false)));
                 }
                 list.extend(word(tokens.get(i + 1)).map(|n| (n.to_string(), false)));
+                if tokens[i].tok == Tok::Var {
+                    changing.extend(list[count..].iter().map(|n| n.0.clone()));
+                }
             }
             _ => {}
         }
@@ -282,7 +330,30 @@ pub fn rename(tokens: &mut [Token]) -> Result<Vec<LocalType>> {
     for f in &found {
         replace(&mut tokens[f.from..f.to], &f.name, &f.real);
     }
+    for m in &mut moved {
+        if let Some(all) = m.owner.as_ref().and_then(|o| declared.get(o)) {
+            m.members = all.iter().filter(|n| !m.own.contains(*n)).cloned().collect();
+        }
+    }
+    captured::pass(tokens, &mut locals, &moved);
     Ok(locals)
+}
+
+/// Whether the method or initializer at `i` can change `self`.
+fn changes_self(tokens: &[Token], i: usize, braces: &[Brace]) -> bool {
+    let modifier = |t: &&Token| matches!(&t.tok, Tok::Ident(n) if !n.starts_with('@')) || t.tok == Tok::Mutating;
+    tokens[i].tok == Tok::Init && braces.last().is_some_and(|b| b.value)
+        || tokens[..i].iter().rev().take(4).take_while(modifier).any(|t| t.tok == Tok::Mutating)
+}
+
+/// The `inout` parameters of the function whose parameters start at `i`.
+fn inout_params(tokens: &[Token], i: usize) -> Vec<String> {
+    let to = tokens[i.min(tokens.len())..].iter().position(|t| t.tok == Tok::LBrace).map_or(tokens.len(), |n| i + n);
+    let is_inout = |t: &Token| matches!(&t.tok, Tok::Ident(n) if n == "inout");
+    (i + 2..to)
+        .filter(|&k| is_inout(&tokens[k]) && tokens[k - 1].tok == Tok::Colon)
+        .filter_map(|k| word(tokens.get(k - 2)).map(str::to_string))
+        .collect()
 }
 
 /// The parameters of the closure that starts at `i`: `{ a, b in`,

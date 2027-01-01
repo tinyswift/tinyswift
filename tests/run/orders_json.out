@@ -1,0 +1,20 @@
+7 shipped 3.0 [2, 1] nil ["k": "v"]
+{
+  "id" : 7,
+  "lines" : [
+    {
+      "quantity" : 1,
+      "sku" : "B"
+    }
+  ],
+  "meta" : {
+    "k" : "v"
+  },
+  "status" : "sent"
+}
+true
+type Int ["id"]
+missing status
+corrupt ["status"]
+corrupt []
+["open", "sent", "closed"] true

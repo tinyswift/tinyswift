@@ -1,0 +1,11 @@
+bad 3
+no(typed_results.E.bad(-1))
+no(typed_results.E.bad(-5))
+ok(5) R<Int, Never>
+no(typed_results.E.bad(-5))
+ok(3) ok(3)
+ok(1)
+bad 3
+failure(typed_results.E.bad(-1))
+success(4)
+failure(typed_results.E.bad(-5))

@@ -117,6 +117,13 @@ impl Checker {
                 _ => {}
             }
         }
+        if let Some((k, v)) = base.dict_types() {
+            match member {
+                "Keys" => return Ok(Type::array(k)),
+                "Values" => return Ok(Type::array(v)),
+                _ => {}
+            }
+        }
         if base == Type::String {
             match member {
                 "Index" => return self.resolve_type(&known(named("__StringIndex"))),
@@ -168,6 +175,10 @@ impl Checker {
         let alias = format!("{}.{member}", self.struct_info(id).name);
         if let Some(t) = self.aliases.get(&alias) {
             return Ok(Some(*t));
+        }
+        // `enum State { ... }` in the type is its `State`.
+        if let Some(nested) = self.struct_ids.get(&alias) {
+            return Ok(Some(self.nominal_type(*nested)));
         }
         if let Some(raw) = self.struct_info(id).raw_type
             && member == "RawValue"
@@ -238,6 +249,8 @@ impl Checker {
         }
         let plain = |t: &TypeRef| standins::replaced(t, &aliases);
         let mut found: Option<TypeRef> = None;
+        // `let id = 5`, whose type is that of its value.
+        let mut valued: Option<(String, Expr)> = None;
         // The member whose `some P` it is.
         let mut opaque = None;
         // What Swift's own protocols say: the types of `next()` and
@@ -314,6 +327,10 @@ impl Checker {
                     .find(|f| f.name == pr.name)
                     .and_then(|f| f.ty.as_ref())
                     .or_else(|| getter.and_then(|m| m.ret.as_ref()));
+                if have.is_none() && matches!(&pr.ty.kind, TypeRefKind::Name(n) if n == member) {
+                    let field = decls.fields.iter().find(|f| f.name == pr.name);
+                    valued = valued.or(field.and_then(|f| Some((f.name.clone(), f.default.clone()?))));
+                }
                 if let Some(t) = have.and_then(|h| match_refs(&plain(&pr.ty), h, member)) {
                     found = Some(t.clone());
                     opaque = getter.filter(|m| opaque::is_opaque(m)).cloned();
@@ -324,10 +341,12 @@ impl Checker {
                 break;
             }
         }
+        let waits = protos.iter().any(|p| p == "AsyncSequence");
         if found.is_none()
             && member == "Element"
-            && made_iterator
-            && let Some(t) = self.assoc_binding(id, "Iterator")?
+            && (made_iterator || waits)
+            && let Some(t) = self.assoc_binding(id, if made_iterator { "Iterator" } else { "AsyncIterator" })?
+            && t != self.nominal_type(id)
         {
             if t == Type::Unknown {
                 return Ok(Some(t));
@@ -336,6 +355,21 @@ impl Checker {
                 return Ok(None);
             }
             return self.member_type(t, "Element", Span::default()).map(Some);
+        }
+        if let (None, Some((name, mut value))) = (&found, valued) {
+            let known = self.struct_info(id).fields.iter().find(|f| f.name == name).map(|f| f.ty);
+            if let Some(t) = known.filter(|t| *t != Type::Unknown) {
+                return Ok(Some(t));
+            }
+            let owner = self.sig_owner.replace(id);
+            let t = self.outside_async(|cx| cx.expr(&mut value, None));
+            self.sig_owner = owner;
+            if let Ok(t) = t
+                && !has_unknown(t)
+                && t != Type::Nil
+            {
+                return Ok(Some(t));
+            }
         }
         let Some(tr) = found.or_else(|| self.stated(&protos, member)) else { return Ok(None) };
         let params = self.type_decls[&id].params.clone();

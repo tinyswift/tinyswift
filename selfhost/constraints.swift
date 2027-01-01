@@ -69,6 +69,8 @@ struct KnownTypes {
 final class Constraints {
     var userTypes: [String] = []
     var userClasses: [String: Bool] = [:]
+    // The superclass of each class of the program that is one, too.
+    var superclasses: [String: String] = [:]
     // The protocols each type is declared to conform to, and what its
     // arguments must meet for that, by "Type: Protocol".
     var declared: [String: [String]] = [:]
@@ -688,6 +690,11 @@ extension Checker {
                 return false
             }
             return areWritten(d.map { params[$0.name]! }, ws, args)
+        case .existential(let ps):
+            if case .existential(let have) = t {
+                return have.count == ps.count && ps.allSatisfy { have.contains($0) }
+            }
+            return false
         default:
             return false
         }

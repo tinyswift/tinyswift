@@ -177,7 +177,7 @@ impl Checker {
             types.push(self.resolve_type(a)?);
         }
         self.type_instances.insert((template.clone(), types.clone()), id);
-        self.instance_args.insert(id, (template.clone(), types.clone()));
+        self.instance_args.of.insert(id, (template.clone(), types.clone()));
         self.structs[id.0 as usize].type_args = Some((template.clone(), types.clone()));
         if root {
             for ((_, here), t) in params.into_iter().zip(&types) {

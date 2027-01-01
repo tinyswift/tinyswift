@@ -19,6 +19,27 @@ extension Checker {
         return operatorNames[name] != nil
     }
 
+    func isUnbound(_ n: String) -> Bool {
+        if case .none = lookup(n) {
+            return true
+        }
+        return false
+    }
+
+    // `Step { $0 * 2 }` for a generic type: the operator may say what the
+    // closure takes.
+    func makesOpen(_ e: Expr) -> Bool {
+        guard case .call(.name(let n), let args) = e.kind, isGeneric(n) else {
+            return false
+        }
+        for a in args {
+            if case .closure = a.value.kind {
+                return true
+            }
+        }
+        return false
+    }
+
     // Checks an operand that doesn't depend on the operator, so that trying
     // several functions checks it once.
     mutating func operand(_ e: Expr) throws -> Operand {
@@ -26,10 +47,15 @@ extension Checker {
         while case .paren(let inner) = x.kind {
             x = inner
         }
-        var depends = isLiteral(x) || isStrLiteral(x) || isArrayLiteral(x) || isImplicitMember(x)
+        var depends = isLiteral(x) || isStrLiteral(x) || isArrayLiteral(x) || isImplicitMember(x) || isKeyPath(x)
         switch x.kind {
         case .closure, .null, .inOut, .tuple:
             depends = true
+        case .member(let base, "init"):
+            // What it takes says which it is, as for a generic function.
+            depends = mayNameType(base)
+        case .name(let n):
+            depends = genericFuncs.contains(where: { $0.name == n }) && isUnbound(n)
         default:
             break
         }
@@ -39,7 +65,7 @@ extension Checker {
         } catch let u as Unsupported {
             throw u
         } catch let error as CheckError {
-            if depends {
+            if depends || makesOpen(x) {
                 return Operand(ty: nil, value: e, source: e)
             }
             // A name or a value that is wrong whatever the operator is.
@@ -248,6 +274,22 @@ extension Checker {
             "binary operator '\(name)' cannot be applied to operands of type \(types.joined(separator: " and "))")
     }
 
+    // Whether both are instances of one generic type, but not the same.
+    func areInstances(_ a: Ty, _ b: Ty) -> Bool {
+        guard case .named(let x) = a, case .named(let y) = b else {
+            return false
+        }
+        return x != y && x.contains("<") && genericBase(x) == genericBase(y)
+    }
+
+    // The call `e` as one that gives a `t`, if it can.
+    mutating func madeAs(_ e: Expr, _ t: Ty) -> Expr? {
+        guard case .call = e.kind, let given = try? expr(e, t), same(given, t) else {
+            return nil
+        }
+        return Expr.cast(e, "as", written(t)).placed(like: e)
+    }
+
     // One of Swift's own operators, for which the program has functions: a
     // call of one if it suits, or else `nil`.
     mutating func ownOperation(_ e: Expr, _ expected: Ty?) throws -> Ty? {
@@ -273,6 +315,15 @@ extension Checker {
                 return nil
             }
             let operands = [try operand(l), try operand(r)]
+            // `Matrix([[0.5]]) * Matrix([[4]])`: both are `Matrix<Double>`.
+            if let a = operands[0].ty, let b = operands[1].ty, areInstances(a, b) {
+                if let x = madeAs(r, a) {
+                    return try replaced(Expr.binary(op, l, x).placed(like: e), expected)
+                }
+                if let x = madeAs(l, b) {
+                    return try replaced(Expr.binary(op, x, r).placed(like: e), expected)
+                }
+            }
             // `1.0 / 3` is a `Double`, not a `Decimal`.
             if isLiteral(l) && isLiteral(r), let a = operands[0].ty, let b = operands[1].ty, !same(a, b),
                 expected.map({ isNumeric($0) }) != false
@@ -306,6 +357,9 @@ extension Checker {
 
     // `a += b` where the program has a function `+=` that suits.
     mutating func ownAssignment(_ target: Expr, _ op: String, _ value: Expr) throws -> Expr? {
+        if op != "=", let call = changeMoment(target, op, value) {
+            return call
+        }
         if getterMethods, let call = try setComputedLocal(target, op, value) {
             return call
         }
@@ -357,8 +411,8 @@ extension Checker {
     mutating func operatorDecl(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
         // (The library's generic ones are those of `RangeReplaceableCollection`,
         // and those that it gives a type of the program are of `Numeric`.
-        // Times also take seconds and intervals.)
-        let isTime = owner == "DispatchTime" || owner == "DispatchWallTime"
+        // Times also take seconds and intervals, and measurements numbers.)
+        let isTime = owner == "DispatchTime" || owner == "DispatchWallTime" || owner?.hasPrefix("Measurement<") == true
         let isGiven = f.nameAt == noPlace
             && (isTime || owner.map({ conforms(selfTypeOf($0), "AdditiveArithmetic") }) == true)
         if !isOperator(f.name) || (f.nameAt == noPlace && f.generics.isEmpty && !isGiven) {
@@ -380,7 +434,7 @@ extension Checker {
             for p in sig.params {
                 // Any instance of a generic type will do.
                 if case .named(let n) = p {
-                    takes = takes || genericBase(n) == genericBase(o)
+                    takes = takes || genericBase(n) == genericBase(o) || isSubclass(o, n)
                 }
             }
             if !takes && builtinSelf(o) == nil {

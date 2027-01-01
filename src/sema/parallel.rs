@@ -60,8 +60,14 @@ fn initializer(unique: &str) -> String {
 }
 
 impl Finder<'_> {
+    /// Whether `t` is `Sendable`, without functions: what those use isn't
+    /// known.
     fn sendable(&self, t: Type) -> bool {
-        self.cx.is_sendable(t, &mut Vec::new())
+        self.cx.is_sendable(t, &mut Vec::new()) && !self.functions(t)
+    }
+
+    fn functions(&self, t: Type) -> bool {
+        self.cx.functions_in(t, &mut Vec::new())
     }
 
     /// The actor whose member `symbol` is.
@@ -117,10 +123,9 @@ impl Finder<'_> {
             }
             // A closure kept in an object may come from anywhere.
             ExprKind::Member(base, ..) => {
-                let f = ty.optional_inner().unwrap_or(ty);
                 // (A task's own is judged where the task starts.)
                 facts.needs_main |=
-                    matches!(f, Type::Func(_)) && matches!(base.ty, Type::Class(id) if !holds_task(self.cx, id));
+                    matches!(base.ty, Type::Class(id) if !holds_task(self.cx, id)) && self.functions(ty);
                 if let Some(id) = actor(self.cx, base)
                     && !self.sendable(ty)
                 {

@@ -144,10 +144,82 @@ func hasWord(_ files: [[Token]], _ word: String, _ before: [String]) -> Bool {
     return false
 }
 
+// `IndexingIterator<[Int]>` is written as `[Int].Iterator`.
+func expandIterators(_ tokens: inout [Token]) {
+    var i = 0
+    while i + 1 < tokens.count {
+        if identText(tokens[i]) != "IndexingIterator" || !isPunctToken(tokens[i + 1], "<")
+            || (i > 0 && isPunctToken(tokens[i - 1], "."))
+        {
+            i += 1
+            continue
+        }
+        var open = 0
+        var end = i + 1
+        while end < tokens.count {
+            if isPunctToken(tokens[end], "<") {
+                open += 1
+            } else if isPunctToken(tokens[end], ">") {
+                open -= 1
+            } else if isPunctToken(tokens[end], ">>") {
+                open -= 2
+            }
+            if open <= 0 {
+                break
+            }
+            end += 1
+        }
+        if end == tokens.count {
+            return
+        }
+        let last = tokens[end]
+        func made(_ tok: Tok) -> Token {
+            return Token(tok: tok, newlineBefore: false, spaceBefore: false, at: last.at, end: last.end)
+        }
+        var new = [made(.punct(".")), made(.ident("Iterator"))]
+        if isPunctToken(last, ">>") {
+            new.insert(made(.punct(">")), at: 0)
+        }
+        tokens.replaceSubrange(end...end, with: new)
+        let first = tokens[i]
+        let next = tokens[i + 2]
+        tokens[i + 2] = Token(
+            tok: next.tok, newlineBefore: first.newlineBefore, spaceBefore: first.spaceBefore, at: next.at, end: next.end)
+        tokens.removeSubrange(i..<i + 2)
+    }
+}
+
+// `String.UnicodeScalarView` is an array here: `[Unicode.Scalar]`.
+func expandScalarViews(_ tokens: inout [Token]) {
+    var i = 2
+    while i < tokens.count {
+        if identText(tokens[i]) == "UnicodeScalarView" && isPunctToken(tokens[i - 1], ".")
+            && identText(tokens[i - 2]) == "String" && (i == 2 || !isPunctToken(tokens[i - 3], "."))
+        {
+            let t = tokens[i - 2]
+            var new = quotedTokens("[Unicode.Scalar]", t.at, t.end)
+            new[0] = Token(
+                tok: new[0].tok, newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: t.at, end: t.end)
+            tokens.replaceSubrange((i - 2)...i, with: new)
+        }
+        i += 1
+    }
+}
+
 // `TimeInterval(5)`, `IntegerLiteralType.max`: these names become those of
 // the types. As src/library_aliases.rs.
 func expandLibraryAliases(_ files: inout [[Token]]) {
+    if hasWord(files, "UnicodeScalarView", []) {
+        for f in files.indices {
+            expandScalarViews(&files[f])
+        }
+    }
     let declaring = ["struct", "enum", "func", "class", "actor", "protocol", "typealias", "associatedtype"]
+    if hasWord(files, "IndexingIterator", []) && !hasWord(files, "IndexingIterator", declaring) {
+        for f in files.indices {
+            expandIterators(&files[f])
+        }
+    }
     for (alias, name) in libraryAliases {
         if !hasWord(files, alias, []) || hasWord(files, alias, declaring)
             || (alias == "TimeInterval" && !hasWord(files, "Foundation", []))

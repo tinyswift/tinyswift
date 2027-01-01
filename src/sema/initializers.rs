@@ -786,14 +786,15 @@ impl Checker {
                 let labels = param_labels(r);
                 let same = |m: &&FuncDecl| param_labels(m) == labels;
                 let own = methods.iter().filter(same).find(|m| m.kind == FuncKind::Init && m.throws.is_none());
-                let (params, requires, is_async) = match own {
-                    Some(own) => (own.params.clone(), own.requires.clone(), own.is_async),
-                    None => (crate::parser::memberwise_params(fields), Vec::new(), false),
+                // (Its access level is that of the initializer.)
+                let (params, requires, is_async, at) = match own {
+                    Some(own) => (own.params.clone(), own.requires.clone(), own.is_async, own.name_span),
+                    None => (crate::parser::memberwise_params(fields), Vec::new(), false, span),
                 };
                 if params.iter().map(|p| &p.label).eq(&labels)
                     && !methods.iter().filter(same).any(|m| is_named(&m.name, FAILABLE))
                 {
-                    let made = crate::parser::failable_factory(&params, None, false, is_async, &requires, span, span)?;
+                    let made = crate::parser::failable_factory(&params, None, false, is_async, &requires, at, at)?;
                     self.forwarded.insert((ty.to_string(), member_key(FuncKind::Static, FAILABLE), labels));
                     methods.push(made);
                 }

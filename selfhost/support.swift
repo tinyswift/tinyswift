@@ -47,6 +47,7 @@ func _tsReadFile(_ path: String) -> (Bool, String) { fatalError() }
 func _tsWriteFile(_ path: String, _ text: String) -> Bool { fatalError() }
 func _tsFileExists(_ path: String) -> Bool { fatalError() }
 func _tsRemoveFile(_ path: String) -> Bool { fatalError() }
+func _tsWriteStream(_ h: Int, _ s: String) -> Bool { fatalError() }
 
 func __tsArgCount() -> Int {
     return _tsArgCount()
@@ -76,6 +77,10 @@ func __tsFileExists(_ path: String) -> Bool {
 
 func __tsRemoveFile(_ path: String) -> Bool {
     return _tsRemoveFile(path)
+}
+
+func __tsWriteStream(_ h: Int, _ s: String) -> Bool {
+    return _tsWriteStream(h, s)
 }
 
 func __tsMonotonicNanos() -> Int {
@@ -151,6 +156,15 @@ func __strDecoding(_ bytes: [UInt8]) -> String {
     }
     if !bytes.isEmpty {
         __irRepairUTF8(&out)
+    }
+    return out
+}
+
+// (Bytes that are not UTF-8 stay as they are.)
+func __tsStringFromBytes(_ bytes: [UInt8]) -> String {
+    var out = ""
+    for b in bytes {
+        __irAppendByte(&out, b)
     }
     return out
 }

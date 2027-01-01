@@ -1,0 +1,10 @@
+level low high
+event true
+size 15
+name light
+theme gray red
+ratio 2.0
+on false
+all 2
+wait 2.0 seconds
+high

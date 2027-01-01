@@ -13,6 +13,7 @@
 //!
 //! As selfhost/anypatterns.swift.
 
+use crate::ast::{Block, ExprKind, Stmt, StmtKind};
 use crate::diag::Span;
 use crate::lexer::{Tok, Token};
 use crate::wrappers::quote;
@@ -52,6 +53,16 @@ fn end(tokens: &[Token], from: usize, stop: impl Fn(&Token) -> bool) -> Option<u
         }
     }
     None
+}
+
+/// How many statements at the start of `b` only name what such a pattern has
+/// found.
+pub fn bindings(b: &Block) -> usize {
+    let finds = |s: &&Stmt| {
+        let StmtKind::VarDecl { init: Some(e), .. } = &s.kind else { return false };
+        matches!(&e.kind, ExprKind::Cast { value, .. } if matches!(&value.kind, ExprKind::Name(n) if n == "$c"))
+    };
+    b.stmts.iter().take_while(finds).count()
 }
 
 /// Rewrites the patterns of this kind in `tokens`.

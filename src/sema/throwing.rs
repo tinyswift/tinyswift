@@ -223,7 +223,9 @@ impl Checker {
         r?;
         // What the clauses see: what the statement says, or what all calls
         // in it throw.
-        let caught = wants.or(caught).unwrap_or(any);
+        // (In a generic function whose `E` is `Never` nothing does.)
+        let never = self.type_params.values().copied().find(|t| is_never(*t));
+        let caught = wants.or(caught).or(never).unwrap_or(any);
         if caught != any {
             self.type_catches(catches, caught);
         }
@@ -526,6 +528,15 @@ fn given_throws(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::InjectOptional(e) | ExprKind::Paren(e) => given_throws(e),
         ExprKind::Nil => false,
+        ExprKind::Closure(c) => c.throws,
+        // A closure with a capture list is made by another one: `{ [a] in f }`.
+        ExprKind::Call { callee: Callee::Value(f), target: CallTarget::Closure, .. } => match &f.kind {
+            ExprKind::Closure(c) => match &c.body.stmts[..] {
+                [Stmt { kind: StmtKind::Expr(x) | StmtKind::Return(Some(x)), .. }] => given_throws(x),
+                _ => e.ty.func_throws(),
+            },
+            _ => e.ty.optional_inner().unwrap_or(e.ty).func_throws(),
+        },
         _ => e.ty.optional_inner().unwrap_or(e.ty).func_throws(),
     }
 }

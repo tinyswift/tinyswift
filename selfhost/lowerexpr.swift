@@ -216,7 +216,7 @@ extension Lower {
         case .bigInt(let n):
             return Val(id: op(irType(t), "const \(n)"), ty: t)
         case .float(let text):
-            let digits = text.replacing("_", with: "")
+            let digits = String(text.filter { $0 != "_" })
             return Val(id: op(irType(t), "const " + (text.contains("x") ? hexFloat(digits) : digits)), ty: t)
         case .bool(let b):
             return Val(id: op("Bool", "const \(b)"), ty: .bool)
@@ -556,8 +556,9 @@ extension Lower {
     // Where the global or static property `n`, as seen from here, is.
     func globalNamed(_ n: String) throws -> (name: String, mutable: Bool)? {
         if let s = c.staticCtx {
-            if let v = c.structs[s]!.statics[n] {
-                return (try staticGlobal(s, n), v.mutable)
+            let holder = c.staticHolder(s, n)
+            if let v = c.structs[holder]!.statics[n] {
+                return (try staticGlobal(holder, n), v.mutable)
             }
             for g in c.structs[s]!.staticGetters where g.name == n {
                 return nil
@@ -612,7 +613,8 @@ extension Lower {
     }
 
     // `T.name`: a static property or an enum case without values.
-    func staticMember(_ owner: String, _ name: String, _ t: Ty) throws -> Val {
+    func staticMember(_ type: String, _ name: String, _ t: Ty) throws -> Val {
+        let owner = c.staticHolder(type, name)
         if let v = c.structs[owner]!.statics[name] {
             // A literal needs no variable.
             if !v.mutable, let d = c.staticDecls[owner + "." + name], d.type == nil {

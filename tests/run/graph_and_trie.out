@@ -1,0 +1,14 @@
+["a0", "b3", "c1", "d8"] 2
+a 0;b 1;c 1;d 2;
+[] [] 0
+true 6 true [1, 2, 3] true
+["ident(\"let\")", "ident(\"x1\")", "sym(\"=\")", "num(42)", "sym(\"+\")", "ident(\"y\")"] true true
+keyword
+name   | n  
+x      | 100
+longer | 2  
+6 ab [1, 2, 3] Optional(6)
+["1-4", "5-8", "9-9"]
+2023-11-14T22:13:20Z 2023 true
+example.com 8080 /a/b q=1&r=x%20y frag b ["q=1", "r=x y"]
+871 112

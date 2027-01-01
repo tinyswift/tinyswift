@@ -35,7 +35,7 @@ impl Checker {
             }
             (None, args) => {
                 let args = args.map(|a| a.clone()).unwrap_or_default();
-                self.infer_member_base(&name, member, &args, at)?
+                self.infer_member_base(&name, member, &args, expected, at)?
             }
         };
         let (Type::Struct(id) | Type::Class(id) | Type::Enum(id)) = t else { return Ok(()) };
@@ -90,7 +90,9 @@ impl Checker {
     /// results.
     pub(super) fn wants_context(&self, e: &Expr) -> bool {
         let base = match &e.kind {
-            ExprKind::Call { callee: Callee::Name(n, _), args, .. } => return self.differ_in_results(n, args),
+            ExprKind::Call { callee: Callee::Name(n, _), args, .. } => {
+                return n == crate::parser::KEY_PATH || self.differ_in_results(n, args);
+            }
             ExprKind::Paren(x) => return self.wants_context(x),
             ExprKind::Member(base, ..) | ExprKind::Call { callee: Callee::Method(base, ..), .. } => base,
             _ => return is_implicit_member(e),
@@ -111,7 +113,14 @@ impl Checker {
 
     /// The instance of `name` whose static method or case `member` takes
     /// `args`.
-    fn infer_member_base(&mut self, name: &str, member: &str, args: &[Arg], at: Span) -> Result<Type> {
+    fn infer_member_base(
+        &mut self,
+        name: &str,
+        member: &str,
+        args: &[Arg],
+        expected: Option<Type>,
+        at: Span,
+    ) -> Result<Type> {
         let (generics, methods, cases) = match self.generic_types[name].clone() {
             Item::Struct(s) => (s.generics, s.methods, Vec::new()),
             Item::Enum(e) => (e.generics, e.methods, e.cases),
@@ -135,6 +144,17 @@ impl Checker {
             match self.infer_arguments(name, &generics, &f.generics, &params, &f.requires, &filled, at) {
                 Ok(t) => return Ok(t),
                 Err(d) => failed = failed.or(Some(d)),
+            }
+            // `let xs: [Row<Int>] = Rows.none()`: what it gives says more.
+            if let (Some(want), Some(ret)) = (expected.filter(|t| !has_unknown(*t)), &f.ret) {
+                let mut made = Expr::new(ExprKind::Nil, at);
+                made.ty = want;
+                let value = Expr::new(ExprKind::Checked(Box::new(made)), at);
+                let params: Vec<_> = std::iter::once(Some(ret.clone())).chain(params).collect();
+                filled.insert(0, Arg { label: None, value });
+                if let Ok(t) = self.infer_arguments(name, &generics, &f.generics, &params, &f.requires, &filled, at) {
+                    return Ok(t);
+                }
             }
         }
         Err(failed.unwrap_or_else(|| {

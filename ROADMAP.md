@@ -1150,7 +1150,9 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
     `write(toFile:atomically:encoding:)`, `FileManager.default`
     `fileExists(atPath:)` and `removeItem(atPath:)` (tinyIR `file.*`
     intrinsics; stdio in C and native code; WASI `path_open` relative to
-    the first preopen). Components and directories are next.
+    the first preopen). Directories, `FileHandle`, and data and texts at
+    URLs on native targets (`src/sema/files.swift`), other programs with
+    `Process` and `Pipe` (`src/sema/processes.swift`). Components are next.
   * ✅ Time: `ContinuousClock` (`now`, `measure`, instants and their
     differences), `Duration` (`.seconds`/`.milliseconds`/..., arithmetic,
     comparison, Swift's printing) and Foundation's `Date` (tinyIR `now`
