@@ -3,6 +3,8 @@
 # (`swift test`) and compares which tests pass, fail, and are skipped, and
 # with how many issues, with what `tinyswift test` printed (their .out files).
 set -euo pipefail
+# (Each line starts with a symbol that is not ASCII.)
+export LC_ALL=C.UTF-8
 cd "$(dirname "$0")/.."
 root=$PWD
 work=$(mktemp -d)
@@ -12,13 +14,15 @@ results() {
     sed -n -E \
         -e "s/^Test Case '([^']*)' (passed|failed|skipped).*/\1 \2/p" \
         -e 's/^. (Test|Suite) (.*) (passed|failed) after [0-9.]+ seconds(.*)\.$/\2 \3\4/p' \
-        -e 's/^. (Test|Suite) (.*) skipped.*/\2 skipped/p' "$1" | sed -E 's/ with [0-9]+ test cases?//' | sort
+        -e 's/^. (Test|Suite) (.*) skipped.*/\2 skipped/p' "$1" |
+        sed -E -e '/^(run with|case passing) /d' -e 's/ with [0-9]+ test cases?//' | sort
 }
 # The same of what tinyswift prints.
 ours() {
     sed -n -E \
         -e 's/^. (Test|Suite) (.*) (passed|failed)(.*)\.$/\2 \3\4/p' \
-        -e 's/^. (Test|Suite) (.*) skipped.*/\2 skipped/p' "$1" | grep -v "^run with" | sed -E -e "s/ with [0-9]+ test cases?//" -e "$2" | sort
+        -e 's/^. (Test|Suite) (.*) skipped.*/\2 skipped/p' "$1" |
+        sed -E -e '/^run with | recorded an issue /d' -e "s/ with [0-9]+ test cases?//" -e "$2" | sort
 }
 status=0
 for f in tests/testing/*.swift; do

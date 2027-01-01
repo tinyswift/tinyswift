@@ -419,7 +419,7 @@ impl Pass<'_> {
         self.classes(tokens, &scopes, &mut edits, &mut found);
         edits.sort_by_key(|e| (e.0, e.1));
         for (from, to, new) in edits.into_iter().rev() {
-            let first = tokens[from].newline_before;
+            let first = tokens.get(from).is_some_and(|t| t.newline_before);
             if to < tokens.len() {
                 // (What follows is a declaration of its own.)
                 tokens[to].newline_before |= first || !new.is_empty();
@@ -447,7 +447,7 @@ impl Pass<'_> {
         let mut func = attribute.end;
         loop {
             let w = word(tokens.get(func));
-            if MODIFIERS.contains(&w) || tokens[func].tok == Tok::Mutating {
+            if MODIFIERS.contains(&w) || is(tokens.get(func), &Tok::Mutating) {
                 func += 1;
             } else if w.starts_with('@') {
                 let args = is(tokens.get(func + 1), &Tok::LParen) && !tokens[func + 1].space_before;
@@ -456,7 +456,7 @@ impl Pass<'_> {
                 break;
             }
         }
-        if tokens[func].tok != Tok::Func {
+        if !is(tokens.get(func), &Tok::Func) || func + 1 == tokens.len() {
             return Err(Diagnostic::error(at, "'@Test' can only be applied to a function"));
         }
         let name = tokens[func + 1].clone();

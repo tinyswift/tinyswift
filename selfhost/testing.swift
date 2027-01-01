@@ -570,7 +570,7 @@ struct TestPass {
             ($0.element.from, $0.element.to, $0.offset) < ($1.element.from, $1.element.to, $1.offset)
         }
         for (_, e) in order.reversed() {
-            let newline = tokens[e.from].newlineBefore
+            let newline = e.from < tokens.count && tokens[e.from].newlineBefore
             if e.to < tokens.count {
                 // (What follows is a declaration of its own.)
                 tokens[e.to].newlineBefore = tokens[e.to].newlineBefore || newline || !e.new.isEmpty
@@ -616,7 +616,7 @@ struct TestPass {
                 break
             }
         }
-        if !isPunctIn(tokens, place, "func") {
+        if !isPunctIn(tokens, place, "func") || place + 1 == tokens.count {
             throw ParseError(message: "'@Test' can only be applied to a function", at: mark.at, end: mark.end)
         }
         let name = tokens[place + 1]
