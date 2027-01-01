@@ -484,6 +484,12 @@ pub fn generate(checked: &Checked, module: &str) -> String {
         for cap in sig.captures.iter().filter(|c| c.boxed) {
             g.open_box(cap);
         }
+        // An `inout` parameter that closures use is in the "box" that the
+        // caller's variable is.
+        for (p, &t) in f.params.iter().zip(&sig.params).filter(|(p, _)| p.inout && checked.boxed.contains(&p.name)) {
+            g.line(&format!("ts_obj *{} = (ts_obj *){};", mangle("bx_", &p.name), var(&p.name)));
+            g.line(&format!("{} *{} = {};", c_type(t), mangle("p_", &p.name), var(&p.name)));
+        }
         // Parameters the callee owns are released when it returns. A
         // `consuming` one of a copyable type is a copy, as the caller keeps
         // its value.
@@ -1260,7 +1266,9 @@ impl<'a> Gen<'a> {
             let mut destroy = String::new();
             for (i, cap) in c.captures.iter().enumerate() {
                 writeln!(decl, "    {}c{i};", field_ty(cap)).unwrap();
-                let rel = if cap.boxed {
+                let rel = if self.is_borrowed(cap) {
+                    None
+                } else if cap.boxed {
                     Some(format!("ts_release(e->c{i});"))
                 } else {
                     self.release_s(cap.ty, &format!("e->c{i}"))
@@ -1353,6 +1361,8 @@ impl<'a> Gen<'a> {
             let v = if cap.name == "self" {
                 let s = if self.in_mutating { "(*v_self)" } else { "v_self" };
                 self.retain_e(cap.ty, s)
+            } else if self.is_borrowed(cap) {
+                mangle("bx_", &cap.name)
             } else if cap.boxed {
                 format!("ts_retain({})", mangle("bx_", &cap.name))
             } else {
@@ -1363,10 +1373,20 @@ impl<'a> Gen<'a> {
         self.owned(Type::func(c.param_types.clone(), c.ret_type), &format!("((ts_fn){{ (void *){name}, {e} }})"))
     }
 
+    /// Whether `cap` is an `inout` parameter: closures that do not outlive
+    /// the call have a pointer to the caller's variable in place of a box.
+    fn is_borrowed(&self, cap: &Capture) -> bool {
+        cap.boxed && self.checked.inout_vars.contains(&cap.name)
+    }
+
     /// Declares the pointer to the variable in the box of `cap`.
     fn open_box(&mut self, cap: &Capture) {
-        let tb = self.box_type(cap.ty);
         let (bx, p) = (mangle("bx_", &cap.name), mangle("p_", &cap.name));
+        if self.is_borrowed(cap) {
+            self.line(&format!("{ct} *{p} = ({ct} *){bx};", ct = c_type(cap.ty)));
+            return;
+        }
+        let tb = self.box_type(cap.ty);
         self.line(&format!("{} *{p} = &(({tb} *){bx})->v;", c_type(cap.ty)));
     }
 

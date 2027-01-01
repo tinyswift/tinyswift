@@ -2698,7 +2698,14 @@ impl<'a> FnBuilder<'a> {
             vals.extend(self.read_var("self"));
         }
         for p in self.inouts.clone() {
-            vals.extend(self.read_var(&p));
+            let v = self.read_var(&p);
+            if self.is_boxed(&p) {
+                // The box that closures had ends here.
+                self.retain(&v);
+                let bx = self.read_var(&closure::box_var(&p));
+                self.release(&bx);
+            }
+            vals.extend(v);
         }
         vals
     }

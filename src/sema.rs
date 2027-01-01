@@ -4035,6 +4035,7 @@ impl Checker {
             throws: sig.throws.is_some(),
             is_async: sig.is_async,
             trailing: false,
+            delays: false,
             body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(call), span }] },
             symbol: String::new(),
             capture_list: Vec::new(),
@@ -12576,8 +12577,24 @@ impl Checker {
         Ok(())
     }
 
-    /// `{ (x: T) -> R in ... }`, typed from its annotations and context.
+    /// Checks a closure. The argument of an `@autoclosure` parameter in a
+    /// mutating method sees `self` as it is then, and cannot change it.
     fn closure(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        let around = self.self_ctx;
+        if self.nonescaping_arg
+            && matches!(&e.kind, ExprKind::Closure(c) if c.delays)
+            && let Some((id, true)) = around
+            && !self.struct_info(id).noncopyable
+        {
+            self.self_ctx = Some((id, false));
+        }
+        let t = self.closure_value(e, expected);
+        self.self_ctx = around;
+        t
+    }
+
+    /// `{ (x: T) -> R in ... }`, typed from its annotations and context.
+    fn closure_value(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
         let mut optional_result = std::mem::take(&mut self.optional_result);
         let aliases = std::mem::take(&mut self.capture_aliases);
         let expected = expected.or_else(|| self.capture_want.take());
@@ -12909,6 +12926,7 @@ impl Checker {
             throws: false,
             is_async: false,
             trailing: false,
+            delays: false,
             body,
             symbol: String::new(),
             capture_list: Vec::new(),

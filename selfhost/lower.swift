@@ -1149,7 +1149,7 @@ final class Lower {
                 onActor = parallel && !d.nonisolated && ["normal", "getter", "setter"].contains(d.kind)
             }
         }
-        var names: [String: Bool] = [:]
+        var names = c.delaying
         closureNames(d.body, false, &names)
         f.closureNames = names
         if let t = sig.throwsType, case .named = t {
@@ -1376,7 +1376,7 @@ final class Lower {
             emit("store \(irName("$done:" + name)), %\(op("Bool", "const true"))")
         }
         let d = c.staticDecls[name]!
-        var names: [String: Bool] = [:]
+        var names = c.delaying
         closureNames(d.value, false, &names)
         f.closureNames = names
         let v = own(try value(d.value, info(s.owner).statics[s.name]!.ty))
@@ -1471,7 +1471,7 @@ final class Lower {
         begin("main")
         f.isMain = true
         f.base = 0
-        var names: [String: Bool] = [:]
+        var names = c.delaying
         var stmts: [Stmt] = []
         for item in items {
             switch item {
@@ -1551,7 +1551,8 @@ final class Lower {
 }
 
 // Whether a name in a closure of `stmts` (or in all of them, with
-// `inside`) may be a variable that the closure shares.
+// `inside`) may be a variable that the closure shares. `out` starts with
+// `f(` for the functions `f` that have `@autoclosure` parameters.
 func closureNames(_ stmts: [Stmt], _ inside: Bool, _ out: inout [String: Bool]) {
     for s in stmts {
         closureNames(s, inside, &out)
@@ -1636,15 +1637,51 @@ func closureNames(_ e: Expr, _ inside: Bool, _ out: inout [String: Bool]) {
         }
         closureNames(c.body, true, &out)
         return
-    case .call(.name(let n), _):
-        if inside {
-            out[n] = true
+    case .call(let callee, let args):
+        var name = ""
+        if case .name(let n) = callee {
+            name = n
+        } else if case .method(_, let n) = callee {
+            name = n
+        }
+        if inside, case .name = callee {
+            out[name] = true
             out["self"] = true
+        }
+        if out[name + "("] != nil {
+            for a in args {
+                changedNames(a.value, &out)
+            }
         }
     default:
         break
     }
     for x in children(e) {
         closureNames(x, inside, &out)
+    }
+}
+
+// The variables that `e`, which an `@autoclosure` parameter may get, can
+// change: those before a method's name, or after `&`.
+func changedNames(_ e: Expr, _ out: inout [String: Bool]) {
+    var place: Expr? = nil
+    if case .call(.method(let base, _), _) = e.kind {
+        place = base
+    } else if case .inOut(let x) = e.kind {
+        place = x
+    }
+    while let p = place {
+        switch p.kind {
+        case .name(let n):
+            out[n] = true
+            place = nil
+        case .member(let base, _), .field(let base, _), .subscriptExpr(let base, _), .force(let base), .paren(let base):
+            place = base
+        default:
+            place = nil
+        }
+    }
+    for x in children(e) {
+        changedNames(x, &out)
     }
 }

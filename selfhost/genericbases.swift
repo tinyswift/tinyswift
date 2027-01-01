@@ -167,6 +167,7 @@ extension Checker {
             var sig = Sig(name: member, labels: methodLabels(m), params: [], ret: .void)
             sig.defaults = paramDefaults(m)
             sig.passing = paramPassing(m)
+            noteDelaying(m.name, sig.passing)
             let (filled, labels) = withDefaults([sig], args, args.map { $0.label })
             if labels != sig.labels {
                 continue

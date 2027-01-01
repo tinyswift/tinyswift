@@ -241,6 +241,8 @@ struct Closure {
     var isAsync = false
     // Written after the call's parentheses: `f(x) { ... }`.
     var trailing = false
+    // The argument of an `@autoclosure` parameter.
+    var delays = false
     // `[x, y = e]`: values copied when the closure is made.
     var captureNames: [String] = []
     var captureValues: [Expr] = []
@@ -254,7 +256,9 @@ let keyPathName = "__tsKeyPath"
 // The closure that an `@autoclosure` parameter gets for `value`.
 func delayed(_ value: Expr) -> Expr {
     let body = Stmt(kind: .expr(value), at: value.at, end: value.end)
-    return Expr.closure(Closure(params: [], implicitParams: true, ret: nil, body: [body])).placed(like: value)
+    var closure = Closure(params: [], implicitParams: true, ret: nil, body: [body])
+    closure.delays = true
+    return Expr.closure(closure).placed(like: value)
 }
 
 // The operators that make a statement an assignment.

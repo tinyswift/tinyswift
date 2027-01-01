@@ -850,6 +850,7 @@ extension Checker {
             }
             sig.defaults = paramDefaults(m)
             sig.passing = paramPassing(m)
+            noteDelaying(m.name, sig.passing)
             fits = fits || withDefaults([sig], args, labels).1 == sig.labels
         }
         if !fits {

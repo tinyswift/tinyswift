@@ -2140,6 +2140,8 @@ struct Checker {
     var funcs: [Sig] = []
     // Generic functions, checked per instance.
     var genericFuncs: [FuncDecl] = []
+    // `f(` for the functions and methods `f` with `@autoclosure` parameters.
+    var delaying: [String: Bool] = [:]
     // The type arguments in scope, by parameter name.
     var typeParams: [String: Ty] = [:]
     // Instances made so far ("name(labels)<types>"), and the bodies still
@@ -5339,6 +5341,7 @@ struct Checker {
             sig.isRethrows = passesOn
         }
         sig.passing = paramPassing(f)
+        noteDelaying(f.name, sig.passing)
         if inouts.contains(true) {
             sig.inouts = inouts
         }
@@ -6836,6 +6839,7 @@ struct Checker {
             var sig = Sig(name: "init", labels: methodLabels(m), params: [], ret: .void)
             sig.defaults = paramDefaults(m)
             sig.passing = paramPassing(m)
+            noteDelaying(m.name, sig.passing)
             let (filled, filledLabels) = withDefaults([sig], args, labels)
             if filledLabels == sig.labels {
                 suits = m
@@ -12056,8 +12060,26 @@ struct Checker {
         }
     }
 
+    mutating func noteDelaying(_ name: String, _ passing: [Passing]) {
+        if passing.contains(where: { $0 == .autoclosure }) {
+            delaying[name + "("] = true
+        }
+    }
+
+    // Checks a closure. The argument of an `@autoclosure` parameter in a
+    // mutating method sees `self` as it is then, and cannot change it.
+    mutating func closure(_ c: Closure, _ expected: Ty?) throws -> Ty {
+        let around = selfMutating
+        if c.delays && nonescapingArg, let s = selfType, let info = structs[s], !info.noncopyable {
+            selfMutating = false
+        }
+        let t = try closureValue(c, expected)
+        selfMutating = around
+        return t
+    }
+
     // `{ (x: T) -> R in ... }`, typed from its annotations and context.
-    mutating func closure(_ c0: Closure, _ expected: Ty?) throws -> Ty {
+    mutating func closureValue(_ c0: Closure, _ expected: Ty?) throws -> Ty {
         let takenOptional = optionalResult
         optionalResult = false
         let takenNonescaping = nonescapingArg
@@ -13168,6 +13190,7 @@ struct Checker {
             var sig = Sig(name: name, labels: paramLabels(g), params: [], ret: .void)
             sig.defaults = paramDefaults(g)
             sig.passing = paramPassing(g)
+            noteDelaying(g.name, sig.passing)
             cands.append(sig)
         }
         (args, labels) = try takingDefaults(cands, args, labels, nil, name, false)
