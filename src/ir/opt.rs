@@ -799,13 +799,31 @@ fn fresh_before(insts: &[Inst], i: usize, v: Value) -> bool {
 /// Whether something other than a `$retain` at `insts[i]` keeps `v` alive
 /// from there on, as long as nothing releases or takes over `v` itself:
 /// the caller (for a parameter), an earlier retain, or the owner of a
-/// fresh allocation.
-fn pinned(params: &HashSet<Value>, frozen: &HashMap<Value, Value>, insts: &[Inst], i: usize, v: Value) -> bool {
-    params.contains(&v)
-        || retained_before(insts, i, v)
-        || fresh_before(insts, i, v)
-        // Held by a `let` property of an object that is itself held.
-        || frozen.get(&v).is_some_and(|o| *o != v && pinned(params, frozen, insts, i, *o))
+/// fresh allocation. Gives the objects that hold `v` in a `let` property,
+/// which pin it only until they are let go themselves (see `lets_go`).
+fn pinned(
+    params: &HashSet<Value>,
+    frozen: &HashMap<Value, Value>,
+    insts: &[Inst],
+    i: usize,
+    v: Value,
+) -> Option<Vec<Value>> {
+    if params.contains(&v) || retained_before(insts, i, v) || fresh_before(insts, i, v) {
+        return Some(Vec::new());
+    }
+    // (The caller keeps a parameter alive whatever happens here.)
+    let owner = *frozen.get(&v).filter(|o| **o != v)?;
+    let mut holders = pinned(params, frozen, insts, i, owner)?;
+    if !params.contains(&owner) {
+        holders.push(owner);
+    }
+    Some(holders)
+}
+
+/// Whether `inst` releases or takes over one of the `holders` of a value
+/// (see `pinned`), which may end its life.
+fn lets_go(inst: &Inst, holders: &Option<Vec<Value>>) -> bool {
+    holders.iter().flatten().any(|o| arc_op(inst) == Some((false, *o)) || consumes(inst, *o))
 }
 
 /// Whether a jump or branch passes `v` on to a block parameter (an alias
@@ -844,7 +862,8 @@ fn arc_pairs_across(f: &mut Function) -> bool {
                 arc_op(inst).is_some_and(|(_, w)| w == v)
                     || touches_count(inst)
                     || consumes(inst, v)
-                    || (may_release(inst) && !*pin)
+                    || (may_release(inst) && pin.is_none())
+                    || lets_go(inst, &pin)
             };
             let found = (|| {
                 if insts[i + 1..].iter().any(barrier) || passes_on(&f.blocks[x].term, v) {
@@ -931,7 +950,8 @@ fn arc_pairs(f: &mut Function) -> bool {
                 i += 1;
                 continue;
             };
-            let mut pinned = first && pinned(&params, &frozen, &b.insts, i, v);
+            let holders = if first { pinned(&params, &frozen, &b.insts, i, v) } else { None };
+            let mut pinned = holders.is_some();
             // A later release of `v` in this block, after the one that
             // would pair with the retain, is of a reference held all along:
             // `retain v; f(v); release v; ...; release v`.
@@ -952,7 +972,11 @@ fn arc_pairs(f: &mut Function) -> bool {
                 // that is safe without the pair, because a release through
                 // an alias (a call) ends the search anyway.
                 let stored = matches!(inst.op, Op::Store(..)) && !pinned;
-                if touches_count(inst) || (consumes(inst, v) && !stored) || (may_release(inst) && !pinned) {
+                if touches_count(inst)
+                    || (consumes(inst, v) && !stored)
+                    || (may_release(inst) && !pinned)
+                    || lets_go(inst, &holders)
+                {
                     break;
                 }
             }

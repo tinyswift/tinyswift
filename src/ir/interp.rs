@@ -460,6 +460,18 @@ impl Interp<'_> {
         types
     }
 
+    /// Stops a program that counts a reference to an object that is freed.
+    /// The first word of a free block links to the next one, so it is zero or
+    /// an address, which hardly any object has references.
+    fn check_alive(&self, at: usize) -> Result<(), Trap> {
+        let Some(count) = self.memory.get(at..at + 8).filter(|_| at != 0) else { return Ok(()) };
+        let count = u64::from_le_bytes(count.try_into().unwrap());
+        if count == 0 || (count >= 65536 && count < self.memory.len() as u64 && count % 8 == 0) {
+            return Err(Trap(format!("Fatal error: internal error: the object at {at} is used after it was freed")));
+        }
+        Ok(())
+    }
+
     fn call(&mut self, name: &str, args: Vec<Val>) -> Result<Vec<Val>, Trap> {
         if let Some(c) = name.strip_prefix("c:") {
             if let Some((module, f)) = crate::ast::wasm_import(c) {
@@ -477,6 +489,9 @@ impl Interp<'_> {
             return c_call(c, &args)
                 .map(|v| vec![v])
                 .ok_or_else(|| Trap(format!("Fatal error: the tinyIR interpreter cannot call the C function '{c}'")));
+        }
+        if let ("$retain" | "$release", Some(Val::Int(at))) = (name, args.first()) {
+            self.check_alive(*at as usize)?;
         }
         let f = *self.funcs.get(name).unwrap_or_else(|| panic!("unknown function @{name}"));
         self.depth += 1;
