@@ -24,7 +24,48 @@ let libraryExtras = [
         names: ["FileManager", "FileHandle", "FileAttributeKey", "FileAttributeType", "ObjCBool"]),
     Extra(section: "streams", foundation: true, names: ["stdout", "stderr", "fputs", "puts", "fflush"]),
     Extra(section: "processes", foundation: true, names: ["Process", "Pipe"]),
+    Extra(section: "jsonObjects", foundation: true, names: ["JSONSerialization", "NSNull"]),
+    Extra(section: "moduleFunctions", foundation: false, names: swiftFunctions),
+    Extra(section: "foundationFunctions", foundation: true, names: foundationFunctions),
+    Extra(
+        section: "nsStrings", foundation: true, names: ["NSString", "NSRange", "NSNotFound", "NSMakeRange", "NSMaxRange"]),
+    Extra(section: "nsRegex", foundation: true, names: ["NSRegularExpression", "NSTextCheckingResult"]),
+    Extra(section: "dateFormats", foundation: true, names: ["formatted"]),
+    Extra(section: "scalarProperties", foundation: false, names: ["properties"]),
+    Extra(section: "wasmMath", foundation: true, names: []),
+    Extra(section: "moreMath", foundation: true, names: []),
+    Extra(section: "floatMath", foundation: true, names: []),
+    Extra(section: "moreFloatMath", foundation: true, names: []),
+    Extra(section: "normalForms", foundation: true, names: []),
+    Extra(section: "noNormalForms", foundation: true, names: []),
+    Extra(section: "patterns", foundation: true, names: []),
+    Extra(
+        section: "simd", foundation: false, names: ["SIMD", "SIMD2", "SIMD3", "SIMD4", "SIMD8", "SIMD16", "SIMD32", "SIMD64", "SIMDMask", "SIMDScalar"]),
+    Extra(section: "scanner", foundation: true, names: ["Scanner"]),
+    Extra(section: "noPatterns", foundation: true, names: []),
+    Extra(section: "dateIntervals", foundation: true, names: ["DateInterval"]),
+    Extra(section: "durations", foundation: true, names: ["formatted"]),
+    Extra(
+        section: "foundationErrors", foundation: true,
+        names: ["NSError", "CustomNSError", "CocoaError", "NSLocalizedDescriptionKey", "NSLocalizedFailureReasonErrorKey", "NSLocalizedRecoverySuggestionErrorKey", "NSUnderlyingErrorKey", "NSCocoaErrorDomain", "NSPOSIXErrorDomain", "NSURLErrorDomain"]),
 ]
+
+// What programs that need normal forms and text without accents name.
+let normalFormNames = [
+    "decomposedStringWithCanonicalMapping", "precomposedStringWithCanonicalMapping", "folding", "diacriticInsensitive",
+    "localizedStandardContains", "localizedStandardRange", "localizedStandardCompare", "localizedCompare",
+]
+
+// C's functions on numbers that are always there, and those that few programs
+// need. (A program that declares some of them itself still gets the others.)
+let commonMath = ["floor", "ceil", "round", "trunc", "sqrt", "exp", "log", "log2", "log10", "sin", "cos", "tan", "pow", "atan2", "hypot", "fmod"]
+let moreMath = ["asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp2", "expm1", "log1p", "cbrt", "fabs", "rint", "nearbyint", "fmin", "fmax", "fdim", "copysign", "remainder", "scalbn", "ldexp", "logb", "ilogb", "modf", "frexp", "M_E", "M_LOG2E", "M_LOG10E", "M_LN2", "M_LN10", "M_PI", "M_PI_2", "M_PI_4", "M_1_PI", "M_2_PI", "M_2_SQRTPI", "M_SQRT2", "M_SQRT1_2"]
+
+// What programs that ask for the properties of a scalar name.
+let scalarNames = ["unicodeScalars", "Unicode", "UnicodeScalar"]
+
+// What programs that format a `Duration` name.
+let durationNames = ["Duration", "ContinuousClock", "SuspendingClock", "measure", "minuteSecond", "hourMinuteSecond"]
 
 // The sections that `tokens` need.
 func extraSections(_ tokens: [Token]) -> [String] {
@@ -39,6 +80,43 @@ func extraSections(_ tokens: [Token]) -> [String] {
             if processes {
                 out.append(x.section)
             }
+            continue
+        }
+        if x.section == "durations" || x.section == "dateFormats" || x.section == "scalarProperties" {
+            let scalars = x.section == "scalarProperties"
+            let types = scalars ? scalarNames : x.section == "durations" ? durationNames : ["Date"]
+            if members.contains(scalars ? "properties" : "formatted") && types.contains(where: { words.contains($0) }) {
+                out.append(x.section)
+            }
+            continue
+        }
+        if x.section.hasSuffix("Math") {
+            let common = commonMath.contains { words.contains($0) }
+            let more = moreMath.contains { words.contains($0) }
+            let float = !x.section.contains("loatMath") || words.contains("Float")
+            // (WebAssembly has the first five.)
+            let ofModule = foundationFunctions.contains { words.contains($0) }
+            let wanted = x.section == "wasmMath" ? more || ofModule || commonMath.dropFirst(5).contains { words.contains($0) } : x.section == "floatMath" ? common : more
+            if wanted && float {
+                out.append(x.section)
+            }
+            continue
+        }
+        let patterns = words.contains("regularExpression")
+        if x.section == "patterns" || x.section == "noPatterns" {
+            if patterns == (x.section == "patterns") {
+                out.append(x.section)
+            }
+            continue
+        }
+        if x.section == "normalForms" || x.section == "noNormalForms" {
+            if normalFormNames.contains(where: { words.contains($0) }) == (x.section == "normalForms") {
+                out.append(x.section)
+            }
+            continue
+        }
+        if (x.section == "nsStrings" && words.contains("NSRegularExpression")) || (patterns && x.section.hasPrefix("ns")) {
+            out.append(x.section)
             continue
         }
         let searching = x.section == "searching"

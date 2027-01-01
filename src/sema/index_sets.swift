@@ -26,12 +26,12 @@ struct IndexSet: Hashable, Sendable, BidirectionalCollection, SetAlgebra, Expres
     subscript(position: Index) -> Int { __ranges[position.range].lowerBound + position.offset }
     func index(after i: Index) -> Index {
         i.offset + 1 < __ranges[i.range].count
-        ? Index(range: i.range, offset: i.offset + 1): Index(range: i.range + 1, offset: 0)
+            ? Index(range: i.range, offset: i.offset + 1) : Index(range: i.range + 1, offset: 0)
     }
     func index(before i: Index) -> Index {
         i.offset > 0
-        ? Index(range: i.range, offset: i.offset - 1)
-        : Index(range: i.range - 1, offset: __ranges[i.range - 1].count - 1)
+            ? Index(range: i.range, offset: i.offset - 1)
+            : Index(range: i.range - 1, offset: __ranges[i.range - 1].count - 1)
     }
 
     var count: Int { __ranges.reduce(0) { $0 + $1.count } }

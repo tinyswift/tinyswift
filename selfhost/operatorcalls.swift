@@ -40,6 +40,15 @@ extension Checker {
         return false
     }
 
+    // `Vector(repeating: 2.5)` for a generic type: the operator may say
+    // what the number is.
+    func makesOfNumbers(_ e: Expr) -> Bool {
+        guard case .call(.name(let n), let args) = e.kind, isGeneric(n) else {
+            return false
+        }
+        return args.contains { isLiteral($0.value) }
+    }
+
     // Checks an operand that doesn't depend on the operator, so that trying
     // several functions checks it once.
     mutating func operand(_ e: Expr) throws -> Operand {
@@ -54,6 +63,8 @@ extension Checker {
         case .member(let base, "init"):
             // What it takes says which it is, as for a generic function.
             depends = mayNameType(base)
+        case .call:
+            depends = depends || makesOfNumbers(x)
         case .name(let n):
             depends = genericFuncs.contains(where: { $0.name == n }) && isUnbound(n)
         default:
@@ -102,7 +113,7 @@ extension Checker {
     mutating func operatorFor(_ name: String, _ operands: [Operand], _ expected: Ty?) throws -> Sig? {
         var found: [Sig] = []
         for owner in structs.keys.sorted() {
-            for s in structs[owner]!.staticMethods where s.name == name {
+            for s in structs[owner]!.staticMethods where s.name == name && !isForwarded(owner, s) {
                 found.append(s)
             }
         }
@@ -401,7 +412,9 @@ extension Checker {
             guard case .extensionDecl(let d) = item else {
                 continue
             }
-            for m in d.body.methods where m.nameAt == noPlace && !m.generics.isEmpty && isOperator(m.name) {
+            // (Vectors take numbers as they are written, too.)
+            let all = d.name == "SIMD"
+            for m in d.body.methods where m.nameAt == noPlace && (all || !m.generics.isEmpty) && isOperator(m.name) {
                 operatorNames[m.name] = true
             }
         }
@@ -409,6 +422,9 @@ extension Checker {
 
     // The rules for where an operator function may be, and what it takes.
     mutating func operatorDecl(_ f: FuncDecl, _ sig: Sig, _ owner: String?) throws {
+        if let o = owner, isForwarded(o, sig) {
+            return
+        }
         // (The library's generic ones are those of `RangeReplaceableCollection`,
         // and those that it gives a type of the program are of `Numeric`.
         // Times also take seconds and intervals, and measurements numbers.)

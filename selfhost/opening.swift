@@ -166,8 +166,8 @@ extension Checker {
         let result = void ? "" : "-> __R "
         let take =
             doing.inouts[doing.me]
-        ? "var __c = \(heldName) as! __X\n\(heldName) = \(nothingName)\ndefer {\n\(heldName) = __c\n}"
-        : "let __c = \(heldName) as! __X"
+            ? "var __c = \(heldName) as! __X\n\(heldName) = \(nothingName)\ndefer {\n\(heldName) = __c\n}"
+            : "let __c = \(heldName) as! __X"
         let source = [
             "func __w\(n)<__X>(_ __x: __X) -> (\(types.joined(separator: ", "))) \(effects)-> \(void ? "Void" : "__R") {",
             "return { (\(closure.joined(separator: ", "))) \(effects)\(result)in", take, before + doing.body, "}", "}",
@@ -710,6 +710,12 @@ extension Checker {
         let some = typeParams["__R"]!
         let any = optionalInner(some)!
         let t = try expr(value, nil)
+        if case .named("__JSONNumber") = t, isNumeric(any) {
+            // A number that `JSONSerialization` has read: every cast to a
+            // number gives it.
+            let meta = Expr(kind: .member(Expr(kind: .name(display(any))), "self"))
+            return try replaced(.call(.name("__tsJSONNumber"), [unlabeled(value), unlabeled(meta)]), some)
+        }
         if same(t, any) || upcastable(t, any) || erasable(t, any) {
             return try replaced(Expr(kind: .cast(value, "as", .name("__R"))), some)
         }

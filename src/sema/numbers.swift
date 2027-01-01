@@ -93,6 +93,66 @@ func __Integer_get_littleEndian<T: FixedWidthInteger>(_ x: T) -> T {
 func __Int_get_magnitude(_ x: Int) -> UInt {
     return x < 0 ? 0 &- UInt(truncatingIfNeeded: x) : UInt(truncatingIfNeeded: x)
 }
+func __Int_init(bigEndian x: Int) -> Int {
+    return __Integer_get_byteSwapped(x)
+}
+func __Int_init(littleEndian x: Int) -> Int {
+    return x
+}
+func __Int16_init(bigEndian x: Int16) -> Int16 {
+    return __Integer_get_byteSwapped(x)
+}
+func __Int16_init(littleEndian x: Int16) -> Int16 {
+    return x
+}
+func __Int32_init(bigEndian x: Int32) -> Int32 {
+    return __Integer_get_byteSwapped(x)
+}
+func __Int32_init(littleEndian x: Int32) -> Int32 {
+    return x
+}
+func __Int64_init(bigEndian x: Int64) -> Int64 {
+    return __Integer_get_byteSwapped(x)
+}
+func __Int64_init(littleEndian x: Int64) -> Int64 {
+    return x
+}
+func __UInt_init(bigEndian x: UInt) -> UInt {
+    return __Integer_get_byteSwapped(x)
+}
+func __UInt_init(littleEndian x: UInt) -> UInt {
+    return x
+}
+func __UInt16_init(bigEndian x: UInt16) -> UInt16 {
+    return __Integer_get_byteSwapped(x)
+}
+func __UInt16_init(littleEndian x: UInt16) -> UInt16 {
+    return x
+}
+func __UInt32_init(bigEndian x: UInt32) -> UInt32 {
+    return __Integer_get_byteSwapped(x)
+}
+func __UInt32_init(littleEndian x: UInt32) -> UInt32 {
+    return x
+}
+func __UInt64_init(bigEndian x: UInt64) -> UInt64 {
+    return __Integer_get_byteSwapped(x)
+}
+func __UInt64_init(littleEndian x: UInt64) -> UInt64 {
+    return x
+}
+func __Int8_init(bigEndian x: Int8) -> Int8 {
+    return __Integer_get_byteSwapped(x)
+}
+func __Int8_init(littleEndian x: Int8) -> Int8 {
+    return x
+}
+func __UInt8_init(bigEndian x: UInt8) -> UInt8 {
+    return __Integer_get_byteSwapped(x)
+}
+func __UInt8_init(littleEndian x: UInt8) -> UInt8 {
+    return x
+}
 func __Int_init(bitPattern x: UInt) -> Int {
     return Int(truncatingIfNeeded: x)
 }

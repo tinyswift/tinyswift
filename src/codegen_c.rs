@@ -4361,7 +4361,7 @@ impl<'a> Gen<'a> {
             "min" | "max" => {
                 let a = self.hoist(e.ty, vals[0].clone());
                 let b = self.hoist(e.ty, vals[1].clone());
-                let cmp = if name == "min" { "<" } else { ">" };
+                let cmp = if name == "min" { "<" } else { ">=" };
                 format!("({b} {cmp} {a} ? {b} : {a})")
             }
             "precondition" => {

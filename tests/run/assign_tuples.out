@@ -1,0 +1,12 @@
+1.0 2.0
+Parts(x: 3.0, maybe: Optional(4), byte: 5)
+Parts(x: 3.0, maybe: nil, byte: 8) -1.0 7.0
+[2.0, 9.0]
+called
+called
+7 seven
+5.0
+false true true true false
+3.141592653589793 2.0 2.0 6.283185307179586
+true true false false 0.03490658503988659
+3.141592653589793 1.5 -0.0

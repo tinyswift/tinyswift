@@ -211,16 +211,6 @@ func checkMembers(_ e: TypeDecl) throws {
     }
 }
 
-// A member that is `value`.
-func forwarder(
-    _ kind: String, _ name: String, _ params: [FuncParam], _ ret: TypeRef?, _ value: Expr, _ at: Int, _ end: Int
-) -> FuncDecl {
-    let stmt = ret == nil ? Stmt.expr(value) : Stmt.returnStmt(value)
-    return FuncDecl(
-        kind: kind, name: name, generics: [], params: params, isAsync: false, throwing: false, throwsType: nil,
-        ret: ret, body: [stmt.placed(at, end: end)], at: at, nameAt: at, endAt: at, end: end)
-}
-
 func isDictionary(_ t: Ty) -> Bool {
     if case .dict = t {
         return true
@@ -431,6 +421,10 @@ extension Checker {
                 return .string
             }
         }
+        if same(t, .sized("Float")) {
+            let found = builtinProperty(.double, name)
+            return name == "magnitude" ? t : name == "bitPattern" ? .sized("UInt32") : found
+        }
         switch t {
         case .string:
             return stringProperty(name)
@@ -588,69 +582,20 @@ extension Checker {
             return name == "uppercased" || name == "lowercased"
         case "Bool":
             return name == "toggle"
-        case "Double":
+        case "Double", "Float":
             return ["rounded", "squareRoot", "truncatingRemainder"].contains(name)
-        case "Int":
-            return ["isMultiple", "signum", "quotientAndRemainder"].contains(name)
         default:
-            return false
-        }
-    }
-
-    // Declares the built-in members of the extended type `n` that the
-    // requirements of the protocols `all` ask for. Calls use the built-in
-    // ones (see `forwarded`).
-    mutating func forwardRequirements(
-        _ n: String, _ methods: inout [FuncDecl], _ all: [String], _ at: Int, _ end: Int
-    ) {
-        var new: [FuncDecl] = []
-        // (Which properties there are does not depend on the type arguments.)
-        var t = extendable(n) ?? .optional(.int)
-        if n == "Array" {
-            t = .array(.int)
-        } else if n == "Dictionary" {
-            t = .dict(.int, .int)
-        }
-        let me = Expr.selfRef.placed(at, end: end)
-        for p in all {
-            if p == "CustomStringConvertible" && n != "Optional" {
-                let string = TypeRef.name("String").placed(at, end: end)
-                let text = Expr.member(me, "description").placed(at, at, end: end)
-                new.append(forwarder("getter", "description", [], string, text, at, end))
-            }
-            guard let d = protocols[p] else {
-                continue
-            }
-            for r in d.props where !r.isStatic && !r.settable && builtinProperty(t, r.name) != nil {
-                let value = Expr.member(me, r.name).placed(at, at, end: end)
-                new.append(forwarder("getter", r.name, [], r.type, value, at, end))
-            }
-            for r in d.funcs {
-                let simple = r.kind == "normal" && r.generics.isEmpty && !r.isMutating
-                    && !r.params.contains(where: { $0.isInout || $0.variadic })
-                if !simple || !isBuiltinMethod(n, r.name) {
-                    continue
-                }
-                var args: [Arg] = []
-                for x in r.params {
-                    args.append(Arg(label: x.label ?? "", value: Expr.name(x.name).placed(at, at, end: end)))
-                }
-                let value = Expr.call(.method(me, r.name), args).placed(at, at, end: end)
-                new.append(forwarder("normal", r.name, r.params, r.ret, value, at, end))
-            }
-        }
-        for f in new {
-            let labels = methodLabels(f)
-            if !methods.contains(where: { $0.kind == f.kind && $0.name == f.name && methodLabels($0) == labels }) {
-                forwarded.append("\(n) \(f.kind) \(f.name)(\(labelsText(labels)))")
-                methods.append(f)
-            }
+            return numericByName(n) != nil && ["isMultiple", "signum", "quotientAndRemainder"].contains(name)
         }
     }
 
     // Whether `sig` only stands for a built-in member of the type `n`.
     func isForwarded(_ n: String, _ sig: Sig) -> Bool {
-        return !forwarded.isEmpty && forwarded.contains("\(declaredName(n)) \(sig.kind) \(sig.name)(\(labelsText(sig.labels)))")
+        if forwarded.isEmpty {
+            return false
+        }
+        let kind = sig.name == "init" ? "init" : sig.kind
+        return forwarded.contains("\(declaredName(n)) \(kind) \(sig.name)(\(labelsText(sig.labels)))")
     }
 
     // Whether the expression being checked can use what extensions add to a
@@ -684,6 +629,7 @@ extension Checker {
     // built-in type called `n`.
     func hasStatic(_ n: String, _ name: String) -> Bool {
         return usesExtensions && extendedTypes.contains(n) && structs[n] != nil && staticMember(n, name) != nil
+            && !structs[n]!.staticGetters.contains(where: { $0.name == name && isForwarded(n, $0) })
     }
 
     // Whether one of `sigs` accepts the arguments.
@@ -866,7 +812,8 @@ extension Checker {
             return nil
         }
         access.recording = recording
-        return try userSubscript(n, index)
+        let found = try userSubscript(n, index)
+        return isForwarded(n, found) ? nil : found
     }
 
     // Whether the only subscript of the dictionary type `n` is the library's.
@@ -903,7 +850,7 @@ extension Checker {
         if !callsExtensions(labels) {
             return false
         }
-        let inits = structs[n]!.inits
+        let inits = structs[n]!.inits.filter { !isForwarded(n, $0) }
         let (all, given) = withMemberDefaults(inits, args, labels)
         let name = initName(n, given, access.nameAt)
         let same = inits.filter { $0.name == name && $0.labels == given }

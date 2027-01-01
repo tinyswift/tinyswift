@@ -830,6 +830,45 @@ func __Array_joined<T, S: Sequence>(_ xs: [[T]], separator: S) -> [T] where S.El
 func __Array_makeIterator<T>(_ xs: [T]) -> __SliceIterator<T> {
     return __SliceIterator<T>(__base: xs, __next: 0, __end: xs.count)
 }
+func __Int_init() -> Int {
+    return 0
+}
+func __Int8_init() -> Int8 {
+    return 0
+}
+func __Int16_init() -> Int16 {
+    return 0
+}
+func __Int32_init() -> Int32 {
+    return 0
+}
+func __Int64_init() -> Int64 {
+    return 0
+}
+func __UInt_init() -> UInt {
+    return 0
+}
+func __UInt8_init() -> UInt8 {
+    return 0
+}
+func __UInt16_init() -> UInt16 {
+    return 0
+}
+func __UInt32_init() -> UInt32 {
+    return 0
+}
+func __UInt64_init() -> UInt64 {
+    return 0
+}
+func __Float_init() -> Float {
+    return 0
+}
+func __Double_init() -> Double {
+    return 0
+}
+func __Bool_init() -> Bool {
+    return false
+}
 func __String_init() -> String {
     return ""
 }
@@ -933,6 +972,12 @@ where R.Bound == __StringIndex {
     let lo = __tsStrOffset(s, r.lowerBound)
     let hi = __tsStrOffset(s, r.upperBound)
     s = _tsSubstring(s, 0, lo) + new + _tsSubstring(s, hi, _tsStrCount(s))
+}
+func __String_replacingCharacters<R: RangeExpression>(_ s: String, in range: R, with new: String) -> String
+where R.Bound == __StringIndex {
+    var changed = s
+    __String_replaceSubrange(&changed, range, with: new)
+    return changed
 }
 func __String_removeSubrange<R: RangeExpression>(_ s: inout String, _ r: R) where R.Bound == __StringIndex {
     __String_replaceSubrange(&s, r, with: "")

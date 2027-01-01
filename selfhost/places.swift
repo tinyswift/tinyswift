@@ -194,3 +194,74 @@ func withoutDefault(_ target: inout Expr, _ op: String, _ value: inout Expr) -> 
     }
     return first
 }
+
+// Whether `e` is written out, so that nothing can change what it gives.
+func isWritten(_ e: Expr) -> Bool {
+    switch e.kind {
+    case .int, .bigInt, .float, .bool, .null, .implicitMember, .closure:
+        return true
+    case .str(let pieces):
+        return pieces.allSatisfy {
+            if case .interp = $0 {
+                return false
+            }
+            return true
+        }
+    case .unary(_, let x), .paren(let x):
+        return isWritten(x)
+    case .array(let all):
+        return all.allSatisfy { isWritten($0) }
+    case .tuple(let labels, let all):
+        return labels.allSatisfy { $0.isEmpty } && all.allSatisfy { isWritten($0) }
+    default:
+        return false
+    }
+}
+
+func isIgnored(_ e: Expr) -> Bool {
+    if case .name("_") = e.kind {
+        return true
+    }
+    return false
+}
+
+// The statements that `(a, _, b) = (1, f(), x)` stands for (see `apart` in
+// src/places.rs).
+func apart(_ target: Expr, _ value: Expr) -> [Stmt]? {
+    guard case .tuple(let names, let to) = target.kind, names.allSatisfy({ $0.isEmpty }) else {
+        return nil
+    }
+    var from: [Expr] = []
+    if case .tuple(let labels, let all) = value.kind, all.count == to.count, labels.allSatisfy({ $0.isEmpty }) {
+        from = all
+    }
+    if !to.contains(where: { isIgnored($0) }) && !from.contains(where: { isWritten($0) }) {
+        return nil
+    }
+    var first: [Stmt] = []
+    var then: [Stmt] = []
+    for (i, t) in to.enumerated() {
+        let written = !from.isEmpty && isWritten(from[i])
+        if !from.isEmpty && !written {
+            var one = Stmt.varDecl(false, "$part\(i)", nil, from[i]).placed(target.at, end: value.end)
+            one.namesAt = [from[i].at]
+            first.append(one)
+        }
+        if isIgnored(t) {
+            continue
+        }
+        let part = written ? from[i] : Expr.name("$part\(i)").placed(like: value)
+        if let more = apart(t, part) {
+            then.append(Stmt.block(more).placed(target.at, end: value.end))
+        } else {
+            then.append(Stmt.assign(t, "=", part).placed(target.at, end: value.end))
+        }
+    }
+    if from.isEmpty {
+        let parts = to.enumerated().map { isIgnored($1) ? "_" : "$part\($0)" }
+        var all = Stmt.tupleDecl(false, parts, value).placed(target.at, end: value.end)
+        all.namesAt = to.map { $0.at }
+        first.append(all)
+    }
+    return first + then
+}

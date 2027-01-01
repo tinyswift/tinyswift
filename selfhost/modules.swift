@@ -838,7 +838,7 @@ final class Resolver {
         } else if seen.count > 1 && seen.contains(where: { !$0.isFunc }) {
             throw CheckError(
                 message: asType
-                ? "'\(name)' is ambiguous for type lookup in this context": "ambiguous use of '\(name)'",
+                    ? "'\(name)' is ambiguous for type lookup in this context" : "ambiguous use of '\(name)'",
                 at: place)
                 .noted(all: seenIn.map { "found in module '\($0)': write '\($0).\(name)' to use this one" })
         }

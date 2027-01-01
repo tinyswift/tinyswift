@@ -21,10 +21,12 @@ pub mod llvm;
 pub mod local_types;
 pub mod lsp;
 pub mod mcp;
+mod module_names;
 pub mod modules;
 #[cfg(feature = "cranelift")]
 pub mod native;
 pub mod noalloc;
+pub mod ns_errors;
 mod observers;
 pub mod operators;
 pub mod package;

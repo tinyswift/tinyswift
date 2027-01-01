@@ -847,7 +847,7 @@ extension Parser {
                 }
             case .expr(let e):
                 let value = m.builder.has("buildExpression(_:)")
-                ? m.call("buildExpression", [unlabeled(e)], e.at, e.end): e.placed(s.at, end: s.end)
+                    ? m.call("buildExpression", [unlabeled(e)], e.at, e.end) : e.placed(s.at, end: s.end)
                 let v = builtConstant(value, &out)
                 values.append(v)
             case .assign:

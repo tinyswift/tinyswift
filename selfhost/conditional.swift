@@ -12,6 +12,10 @@ struct Conditions {
     var defines: [String] = []
     // The modules `import` may name besides the library's.
     var modules: [String] = []
+    // The module that Swift has for C's library.
+    var cModule: String {
+        return os == "Linux" ? "Glibc" : os == "macOS" ? "Darwin" : os == "WASI" ? "WASILibc" : ""
+    }
 }
 
 func hostOS() -> String {
@@ -65,6 +69,21 @@ func directive(_ t: Token) -> String? {
 
 // Drops the directives and the branches not taken.
 func resolveConditions(_ tokens: [Token], _ conditions: Conditions) throws -> [Token] {
+    var tokens = try chosenTokens(tokens, conditions)
+    // `import Glibc`: what is known of C's library comes with Foundation.
+    let c = conditions.cModule
+    for i in tokens.indices.dropFirst() where identText(tokens[i - 1]) == "import" {
+        if identText(tokens[i]) == c && !conditions.modules.contains(c) {
+            let t = tokens[i]
+            tokens[i] = Token(
+                tok: .ident("Foundation"), newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: t.at, end: t.end)
+        }
+    }
+    return withoutModuleNames(tokens, c, conditions.modules)
+}
+
+// The tokens of the branches that are taken.
+func chosenTokens(_ tokens: [Token], _ conditions: Conditions) throws -> [Token] {
     var any = false
     for t in tokens where directive(t) != nil {
         any = true
@@ -229,6 +248,7 @@ struct Condition {
                 v = arg == (small ? "_32" : "_64")
             case "canImport":
                 v = arg == "Foundation" || arg == "_Volatile" || arg == "Synchronization" || arg == "Dispatch" || arg == "RegexBuilder"
+                    || arg == conditions.cModule
                     || conditions.modules.contains(arg)
             default:
                 break

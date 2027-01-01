@@ -107,6 +107,7 @@ test/Generics/conditional_conformances.swift:492  # accepts: a member whose cond
 test/Generics/constrained_type_witnesses.swift:15  # accepts: type 'S1<T>' does not conform to protocol 'P'
 test/Generics/constrained_type_witnesses.swift:24  # accepts: type 'S2<T>' does not conform to protocol 'P'
 test/Generics/constrained_type_witnesses.swift:74  # accepts: type 'S8' does not conform to protocol 'P'
+test/Generics/generic_types.swift:202  # accepts: 'T' is not a member type of generic struct 'XParam<Int>'
 test/Generics/inheritance.swift:59  # accepts: raw type 'T' is not expressible by a literal
 test/Generics/inheritance.swift:62  # accepts: 'SE2<T>' declares raw type 'T', but does not conform to RawRepresentable
 test/Generics/materializable_restrictions.swift:15  # accepts: a closure whose parameter is 'inout' only where its type is wanted
@@ -123,6 +124,7 @@ test/Generics/variadic_generic_types.swift:14  # accepts: enums cannot declare a
 test/Generics/variadic_generic_types.swift:22  # accepts: cannot inherit from a class with a type pack
 test/IRGen/meta_meta_type.swift  # the type of a type is shown without the name of its module
 test/IRGen/retrofitted-noncopyable-types-and-external-conformance-extensions.swift  # an optional that conforms itself is not found by 'as?' in generic code, which looks at what it holds
+test/ImportResolution/disable-implicit-concurrency-module-import.swift:5  # accepts: needs the option that leaves out the module of `Actor`
 test/Interpreter/archetype_casts.swift  # `self` in a protocol extension's method, given to a generic function, has the type of the class that conforms, not of its subclass
 test/Interpreter/generalized_accessors.swift  # a change through '_modify' reads the property first
 test/Interpreter/moveonly_address_maximize.swift  # a value consumed on one path only is destroyed at the end of the scope on the others, in Swift where the paths join

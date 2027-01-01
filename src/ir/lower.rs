@@ -4813,8 +4813,8 @@ impl<'a> FnBuilder<'a> {
                 let zero = if ty.is_float() { Const::Float(0.0) } else { Const::Int(0) };
                 let z = self.emit(ty, Op::Const(zero));
                 if ty.is_float() {
-                    // `abs(-0.0)` is `0.0`: clear the sign either way.
-                    let n = self.emit(ty, Op::Unary(UnaryOp::Neg, x));
+                    // `abs` of both zeros is `0.0`, as `0.0 - x` is.
+                    let n = self.emit(ty, Op::Binary(BinOp::Sub, z, x));
                     let pos = self.emit(Type::Bool, Op::Binary(BinOp::Gt, x, z));
                     return Ok(Some(self.select(pos, x, n, ty)));
                 }
@@ -4834,7 +4834,8 @@ impl<'a> FnBuilder<'a> {
             }
             "min" | "max" if vals.len() == 2 => {
                 let (a, b) = (vals[0], vals[1]);
-                let op = if name == "min" { BinOp::Lt } else { BinOp::Gt };
+                // The first of two equal numbers for `min`, the second for `max`.
+                let op = if name == "min" { BinOp::Lt } else { BinOp::Ge };
                 let c = self.emit(Type::Bool, Op::Binary(op, b, a));
                 Ok(Some(self.select(c, b, a, ty)))
             }

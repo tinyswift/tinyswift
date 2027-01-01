@@ -86,12 +86,51 @@ func asAny(_ x: Expr) -> Expr {
 }
 
 extension Checker {
+    // The function for `value as NSString` with a `String`, and the other
+    // way around.
+    mutating func stringCast(_ value: Expr, _ to: Ty) throws -> String? {
+        let text = Ty.named("NSString")
+        guard structs["NSString"] != nil, isLibraryType("NSString"), same(to, .string) || same(to, text) else {
+            return nil
+        }
+        let from = try expr(value, nil)
+        if same(from, .string) && same(to, text) {
+            return "__tsNSString"
+        }
+        return same(from, text) && same(to, .string) ? "__tsStringOf" : nil
+    }
+
+    // Whether the cast from `from` to `to` makes Foundation's `NSError` of
+    // another error.
+    func becomesFoundationError(_ from: Ty, _ to: Ty) -> Bool {
+        guard case .named(let n) = to, n == "NSError", isLibraryType(n), isErrorType(from) else {
+            return false
+        }
+        if case .named(let a) = from, isClass(from), isSubclass(a, n) {
+            return false
+        }
+        return true
+    }
+
     // The cast `e` of the value `x`, of type `from`, to `to`, if it is done
     // by other casts: by way of `Any`, which knows how to tell what a value
     // is, or of what an optional holds.
     func otherCast(_ x: Expr, _ kind: String, _ type: TypeRef, _ from: Ty, _ to: Ty, _ e: Expr) -> Expr? {
         if let made = castPath(x, kind, from, to, e) {
             return made
+        }
+        // (A value taken out of an `any P` is what it says it is.)
+        var source = x
+        if case .checked(let k) = x.kind {
+            source = checkedSources[k]
+        }
+        var taken = false
+        if case .name(let n) = source.kind {
+            taken = n == heldName
+        }
+        if kind != "is" && !taken && becomesFoundationError(from, to) {
+            let made = Expr.call(.name("__tsNSError"), [unlabeled(x)]).placed(like: e)
+            return kind == "as?" ? Expr.call(.name("Optional"), [unlabeled(made)]).placed(like: e) : made
         }
         let inner = optionalInner(from)
         let held = inner ?? from
@@ -250,6 +289,16 @@ extension Checker {
             noteErased(.named("FileAttributeType"), .existential([]))
             noteErased(.int, .existential([]))
         }
+        // What `JSONSerialization` reads.
+        if structs["__JSONNumber"] != nil {
+            let values: [Ty] = [
+                    .named("NSNull"), .named("__JSONNumber"), .bool, .string, .array(.existential([])),
+                    .dict(.string, .existential([])),
+            ]
+            for t in values {
+                noteErased(t, .existential([]))
+            }
+        }
         // The standard input and output of a `Process`.
         if structs["Process"] != nil && structs["Pipe"] != nil {
             noteErased(.named("Pipe"), .existential([]))
@@ -262,6 +311,10 @@ extension Checker {
                     noteErased(.named(n), .existential([p]))
                 }
             }
+        }
+        // What becomes an `NSError`.
+        if structs["NSError"] != nil && isLibraryType("NSError") {
+            erased.widened.append((display(anyError), display(.existential([]))))
         }
         var changed = true
         while changed {

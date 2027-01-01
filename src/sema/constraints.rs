@@ -559,9 +559,11 @@ impl Checker {
             // (One that the library gives a collection can write the types in
             // another way.)
             let given = stdlib::is_library(m.name_span) && self.default_of.contains_key(&m.name_span.start);
+            let (wanted, giver) = (texts(&m.requires), self.default_of.get(&m.name_span.start));
             let same = |k: &FuncDecl| {
                 same_member(k, &m)
                     || given
+                        && (texts(&k.requires) != wanted || self.default_of.get(&k.name_span.start) != giver)
                         && k.kind == m.kind
                         && k.name == m.name
                         && param_labels(k) == param_labels(&m)

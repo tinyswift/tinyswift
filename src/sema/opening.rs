@@ -768,6 +768,12 @@ func __c{n}({own}) {effects}{result}{{
         let mut value = value;
         let t = self.expr(&mut value, None)?;
         *e = Expr::new(ExprKind::Nil, span);
+        if let Some(made) = self.json_number_cast(&value, t, any, span) {
+            *e = made;
+            let r = self.expr(e, Some(some));
+            strip_checked(e);
+            return r;
+        }
         if t == any || self.upcastable(t, any) || self.erasable(t, any) {
             *e = value;
             self.convert(e, some)?;

@@ -46,7 +46,7 @@ struct Library {
         guard let source = parts[name] else {
             return []
         }
-        let items = try parseItems(source, operators: name == "arithmetic" || name == "decimals", conditions)
+        let items = try parseItems(source, operators: name == "arithmetic" || name == "decimals" || name == "simd", conditions)
         parsed.items[name] = items
         return items
     }
@@ -56,6 +56,9 @@ struct Library {
 func parseItems(_ text: String, operators: Bool = false, _ conditions: Conditions = Conditions()) throws -> [Item] {
     let chars = Array(text)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false, library: true)
+    if operators {
+        lexer.operators = DeclaredOperators(chars)
+    }
     var tokens = try lexer.run()
     if operators {
         tokens = try resolveOperators([tokens]).0[0]
@@ -556,7 +559,8 @@ extension Checker {
             && !numberProtocols.contains(where: { own[$0] != nil })
         let strides = numbers || (own["Strideable"] == nil && conforms(source.items, toOneOf: ["Strideable"]))
         let simple = ["AdditiveArithmetic", "Numeric", "SignedNumeric"]
-        if decimals || strides || conforms(source.items, toOneOf: simple) {
+        let vectors = source.extras.contains("simd")
+        if decimals || strides || vectors || conforms(source.items, toOneOf: simple) {
             names.append("arithmetic")
         }
         if strides {
@@ -827,6 +831,15 @@ extension Checker {
         return Expr.call(.name(name), args.map { unlabeled($0) }).placed(like: target)
     }
 
+    // What a range with literals as its bounds, like `0..<5`, is where it is
+    // to give `element`s: they can be of any type of number.
+    mutating func rangeOf(_ element: Ty?, _ e: Expr) throws -> Ty? {
+        guard let t = element, isLiteralRange(e), isInteger(t) else {
+            return nil
+        }
+        return try genericType(rangeType(e), [t])
+    }
+
     // Where an array of type `t` takes the elements of `e`: an array of
     // them, if `e` is another kind of sequence.
     mutating func arrayOfSequence(_ t: Ty, _ e: Expr) -> Expr? {
@@ -835,6 +848,9 @@ extension Checker {
         }
         if case .array = e.kind {
             return nil
+        }
+        if let range = try? rangeOf(arrayElem(t), e), (try? expr(e, range)) != nil {
+            return Expr.call(.name("__tsCollect"), [unlabeled(checked(range, e))]).placed(like: e)
         }
         guard let vt = try? expr(e, t), arrayElem(vt) == nil, conforms(vt, "Sequence") else {
             return nil
@@ -1392,7 +1408,13 @@ extension Checker {
             if case .array = args[0].value.kind {
                 return nil
             }
-            let t = try expr(args[0].value, nil)
+            var hint: Ty? = nil
+            if isLiteralRange(args[0].value), let want = withoutOptionals(expected), case .named(let set) = want,
+                set.hasPrefix("Set<")
+            {
+                hint = try rangeOf(typeMembers[set]?.params["Element"], args[0].value)
+            }
+            let t = try expr(args[0].value, hint)
             if arrayElem(t) == nil {
                 let elems = try redirect(.name("Array"), [unlabeled(checked(t, args[0].value))], nil)
                 return try redirect(.name("Set"), [unlabeled(checked(elems, Expr.call(.name("Array"), args).placed(args[0].value.at, end: args[0].value.end)))], expected)
@@ -1408,7 +1430,7 @@ extension Checker {
                 return try redirect(.name(n), rest, expected)
             }
             // `max(a, b)` of other `Comparable` values.
-            if plainExpr(args[0].value) && plainExpr(args[1].value) {
+            if plainExpr(args[0].value) && plainExpr(args[1].value) && !isImplicitMember(args[0].value) {
                 let t = try expr(args[0].value, nil)
                 var number = isNumeric(t)
                 if case .null = t {
@@ -1510,12 +1532,35 @@ extension Checker {
         return same(t, .string) || isSubstring(t) || display(t).hasPrefix("Set<")
     }
 
+    // The type of `e` if the literals `all` can be of it, too.
+    mutating func soughtIn(_ all: [Expr], _ e: Expr) -> Ty? {
+        if all.isEmpty || isLiteral(e) || isStrLiteral(e) || isClosure(e)
+            || !all.allSatisfy({ isLiteral($0) || isStrLiteral($0) })
+        {
+            return nil
+        }
+        guard let t = try? expr(e, nil) else {
+            return nil
+        }
+        for x in all where !takesLiteral(x, t) || (isInteger(t) && hasFraction(x)) {
+            return nil
+        }
+        return t
+    }
+
     // Method calls on a receiver of type `rt` that stand for library calls,
     // or nil.
     mutating func libraryMethodOn(
         _ rt: Ty, _ recv: Expr, _ name: String, _ args: [Arg], _ labels: [String], _ expected: Ty?
     ) throws -> Ty? {
         let key = labels.joined(separator: ",")
+        // `["a", "b"].contains(letter)`: what it looks for says what these are.
+        if name == "contains" || name == "firstIndex" || name == "lastIndex", args.count == 1,
+            case .array(let all) = recv.kind, let t = soughtIn(all, args[0].value)
+        {
+            _ = try expr(recv, .array(t))
+            return try redirectMethod(checked(.array(t), recv), name, args, labels, expected)
+        }
         if let new = waitingMethod(rt, name, args) {
             return try redirectMethod(checked(rt, recv), new, args, labels, expected)
         }
@@ -1574,6 +1619,9 @@ extension Checker {
                 key = "where"
             }
             var f = stringMethod(name, key, foundation)
+            if name == "components" && f != nil && isArrayLiteral(args[0].value) {
+                f = "__tsStrComponentsSet"
+            }
             // (The built-in ones only know ASCII.)
             if args.isEmpty && (name == "uppercased" || name == "lowercased") && recv.at != noPlace {
                 f = "__Text_" + name

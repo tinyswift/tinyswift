@@ -115,8 +115,8 @@ extension Checker {
         while let t = from {
             let info = structs[t]!
             let plain = isStatic
-            ? info.statics[n] != nil || info.staticGetters.contains { $0.name == n }
-            : fieldNamed(info, n) != nil || info.getters.contains { $0.name == n }
+                ? info.statics[n] != nil || info.staticGetters.contains { $0.name == n }
+                : fieldNamed(info, n) != nil || info.getters.contains { $0.name == n }
             if plain {
                 return false
             }

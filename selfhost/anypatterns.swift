@@ -38,8 +38,9 @@ func patternEnd(_ tokens: [Token], _ from: Int, _ stop: [String]) -> Int? {
 
 // Rewrites the patterns of this kind in `tokens`.
 func expandAnyPatterns(_ tokens: inout [Token]) {
-    // An `Any` that holds an optional (`x as Any`) matches what that holds.
-    var ofOptionals = false
+    // An `Any` that holds an optional (`x as Any`) matches what that holds,
+    // and a number in JSON is of every type of numbers.
+    var ofOptionals = tokens.contains { identText($0) == "JSONSerialization" }
     for i in tokens.indices.dropLast() where wordText(tokens, i) == "as" && wordText(tokens, i + 1) == "Any" {
         ofOptionals = true
     }

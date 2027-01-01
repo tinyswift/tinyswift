@@ -29,7 +29,10 @@ impl Checker {
     pub(super) fn find_library_operators(&mut self, program: &Program) {
         for item in &program.items {
             let Item::Extension(x) = item else { continue };
-            let library = x.methods.iter().filter(|m| stdlib::is_library(m.name_span) && !m.generics.is_empty());
+            // (Vectors take numbers as they are written, too.)
+            let all = x.target == "SIMD";
+            let library =
+                x.methods.iter().filter(|m| stdlib::is_library(m.name_span) && (all || !m.generics.is_empty()));
             let names = library.filter(|m| operators::is_operator(&m.name)).map(|m| m.name.clone());
             self.operator_names.extend(names);
         }
@@ -51,6 +54,13 @@ impl Checker {
         self.generic_types.contains_key(n) && args.iter().any(|a| matches!(a.value.kind, ExprKind::Closure(_)))
     }
 
+    /// `Vector(repeating: 2.5)` for a generic type: the operator may say
+    /// what the number is.
+    fn makes_of_numbers(&self, e: &Expr) -> bool {
+        let ExprKind::Call { callee: Callee::Name(n, _), args, .. } = &e.kind else { return false };
+        self.generic_types.contains_key(n) && args.iter().any(|a| is_literal_expr(&a.value))
+    }
+
     /// Checks an operand that doesn't depend on the operator, so that trying
     /// several functions checks it once.
     fn operand(&mut self, e: &Expr) -> Result<Operand> {
@@ -64,7 +74,8 @@ impl Checker {
             || is_implicit_member(x)
             || key_paths::is_key_path(x)
             || matches!(x.kind, ExprKind::Closure(_) | ExprKind::Nil | ExprKind::InOut(_) | ExprKind::Tuple(_))
-            || self.is_open_function(x);
+            || self.is_open_function(x)
+            || self.makes_of_numbers(x);
         let mut checked = e.clone();
         let t = match self.expr(&mut checked, None) {
             Ok(t) => t,
@@ -99,8 +110,8 @@ impl Checker {
         let (name, at) = (name.clone(), *name_span);
         let key = member_key(FuncKind::Static, &name);
         let mut found: Vec<FuncSig> = Vec::new();
-        for ((_, k, _), sig) in &self.methods {
-            if *k == key {
+        for (method, sig) in &self.methods {
+            if method.1 == key && !self.is_forwarded(method) {
                 found.push(sig.clone());
             }
         }
@@ -399,6 +410,9 @@ impl Checker {
         // (The library's generic ones are those of `RangeReplaceableCollection`,
         // and those that it gives a type of the program are of `Numeric`.
         // Times also take seconds and intervals, and measurements numbers.)
+        if owner.is_some_and(|id| self.is_forwarded(&(id, member_key(f.kind, &f.name), param_labels(f)))) {
+            return Ok(());
+        }
         let library = stdlib::is_library(f.name_span);
         let given = library
             && owner.is_some_and(|id| {

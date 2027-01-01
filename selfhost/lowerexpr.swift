@@ -254,7 +254,7 @@ extension Lower {
             return Val(id: join([end, edge(second.id)], depth, irType(t)), ty: t, owned: true)
         case .coalesce(let l, let r):
             let depth = f.env.count
-            let v = try valued(l, nil)
+            let v = try valued(l, expected.map { .optional($0) })
             let none = branch(isSome(v))
             let first = own(try coerce(payload(v), t))
             let end = edge(first.id)

@@ -1,0 +1,13 @@
+a true false true false false -1.0
+Z true true false false false -1.0
+5 false false false false true 5.0
+  false false false true false -1.0
+é true false true false false -1.0
+½ false false false false true 0.5
+SS true
+3
+[true, true, false, true, false]
+[2, 3] ift 1 true 5
+10 12 ["b", "c"]
+0 4 true [4, 9]
+1 7 72057594037927936

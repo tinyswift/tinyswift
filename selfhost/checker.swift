@@ -997,6 +997,18 @@ func typeThrows(_ t: TypeRef, _ name: String) -> Bool {
     return false
 }
 
+// What a range with literals as its bounds is.
+func rangeType(_ e: Expr) -> String {
+    switch e.kind {
+    case .paren(let inner):
+        return rangeType(inner)
+    case .call(.name("__tsRange"), _):
+        return "Range"
+    default:
+        return "ClosedRange"
+    }
+}
+
 // Whether `e` is a range with literals as its bounds.
 func isLiteralRange(_ e: Expr) -> Bool {
     switch e.kind {
@@ -1541,7 +1553,8 @@ func negation(_ c: Closure, _ expected: Ty?) -> Closure {
     return one
 }
 
-// Whether `e` is `.member`, or a chain that starts with one: `.member.next()`.
+// Whether `e` is `.member`, or a chain that starts with one (`.member.next()`) or
+// one in a calculation with numbers: `-.infinity`, `.pi / 2`.
 func isImplicitMember(_ e: Expr) -> Bool {
     switch e.kind {
     case .implicitMember, .call(.implicit, _):
@@ -1549,6 +1562,12 @@ func isImplicitMember(_ e: Expr) -> Bool {
     case .paren(let x), .member(let x, _), .field(let x, _), .subscriptExpr(let x, _), .force(let x), .bind(let x), .optional(let x),
             .call(.method(let x, _), _), .call(.value(let x), _):
         return isImplicitMember(x)
+    case .unary(let op, let x):
+        return op == "-" && isImplicitMember(x)
+    case .binary(let op, let a, let b):
+        // `.pi / 2`
+        let (ofA, ofB) = (isImplicitMember(a), isImplicitMember(b))
+        return (ofA || ofB) && (ofA || givesNumber(a)) && (ofB || givesNumber(b)) && ["+", "-", "*", "/"].contains(op)
     default:
         return false
     }
@@ -1916,7 +1935,7 @@ func callsSuperInit(_ b: [Stmt]) -> Bool {
 // `n`. (`Self` for `[Int]` and the like, which have no plain name.)
 func selfInitializer(_ n: String) -> Callee {
     return n.hasPrefix("Array<") || n.hasPrefix("Optional<") || n.hasPrefix("Dictionary<")
-    ? .type(.name("Self")): .name(n)
+        ? .type(.name("Self")) : .name(n)
 }
 
 // The callee of `self.init(...)`.
@@ -3461,8 +3480,8 @@ struct Checker {
             }
             throw CheckError(
                 message: outer.isFunc
-                ? "using the local function '\(name)' in a type declared next to it is not supported yet"
-                : "\(t.kind) declaration cannot close over value '\(name)' defined in outer scope", at: place, end: end)
+                    ? "using the local function '\(name)' in a type declared next to it is not supported yet"
+                    : "\(t.kind) declaration cannot close over value '\(name)' defined in outer scope", at: place, end: end)
         }
     }
 
@@ -4398,7 +4417,8 @@ struct Checker {
             }
             var c: String? = n
             while let x = c {
-                for sig in structs[x]!.staticMethods where sig.name == name && sig.params.count == 2 {
+                for sig in structs[x]!.staticMethods
+                where sig.name == name && sig.params.count == 2 && !isForwarded(x, sig) {
                     if (same(a, sig.params[0]) || upcastable(a, sig.params[0]))
                         && (same(rhs, sig.params[1]) || upcastable(rhs, sig.params[1]))
                     {
@@ -6412,8 +6432,8 @@ struct Checker {
             if !fits {
                 throw CheckError(
                     message: name == "__Weakly"
-                    ? "'weak' may only be applied to class types, not '\(display(types[0]))?'"
-                    : "'unowned' may only be applied to class types, not '\(display(types[0]))'", at: place, end: end)
+                        ? "'weak' may only be applied to class types, not '\(display(types[0]))?'"
+                        : "'unowned' may only be applied to class types, not '\(display(types[0]))'", at: place, end: end)
             }
         case ("UnsafeMutablePointer", 1), ("UnsafePointer", 1):
             let t = types[0]
@@ -6867,20 +6887,36 @@ struct Checker {
         // `typealias Pair = (T, T)` in the type says what a `Pair` argument tells about `T`.
         let aliases = genericAliases[name] ?? []
         // Closures come last: the others may say what they take.
+        // (And numbers before them: `Pair(1, 2.5)` and `Pair(x, 1)`.)
         var order: [Int] = []
+        var fractions: [Int] = []
+        var numbers: [Int] = []
         var closures: [Int] = []
         for k in 0..<min(args.count, paramTypes.count) {
             if case .closure = args[k].value.kind {
                 closures.append(k)
+            } else if isLiteral(args[k].value) {
+                if hasFraction(args[k].value) {
+                    fractions.append(k)
+                } else {
+                    numbers.append(k)
+                }
             } else {
                 order.append(k)
             }
         }
+        order += fractions
+        order += numbers
         let plain = order.count
         order += closures
         for (i, k) in order.enumerated() {
             guard var pt = paramTypes[k] else {
                 continue
+            }
+            if case .name(let n) = pt.kind, isLiteral(args[k].value), names.contains(n), let t = bound[n] {
+                if takesLiteral(args[k].value, t) && !(isInteger(t) && hasFraction(args[k].value)) {
+                    continue
+                }
             }
             // An empty literal says nothing; what the others say types it.
             if isEmptyLiteral(args[k].value) {
@@ -6900,7 +6936,12 @@ struct Checker {
             let hint = i >= plain ? closureHint(pt, bound, names) : nil
             nonescapingArg = hint != nil
             defer { nonescapingArg = false }
-            let t = try expr(parameterStatic(args[k].value, pt, generics + more) ?? args[k].value, hint)
+            let one = parameterStatic(args[k].value, pt, generics + more)
+            // `max(x, .pi)`: what `x` is says what this is.
+            if one == nil, isImplicitMember(args[k].value), case .name(let n) = pt.kind, names.contains(n) {
+                continue
+            }
+            let t = try expr(one ?? args[k].value, hint)
             do {
                 try unify(pt, t, names, &bound)
             } catch let error as CheckError {
@@ -7842,7 +7883,7 @@ struct Checker {
                 throw CheckError(
                     message: "return from initializer without initializing all stored properties", at: f.nameAt)
                     .noted(all: structs[o]!.isEnum
-                    ? ["assign 'self' to a case"]: missing.map { "'self.\($0)' not initialized" })
+                        ? ["assign 'self' to a case"] : missing.map { "'self.\($0)' not initialized" })
             }
             return
         }
@@ -9511,7 +9552,7 @@ struct Checker {
                 }
             }
             return true
-        case .member(let b, _), .paren(let b), .unary(_, let b), .force(let b):
+        case .member(let b, _), .paren(let b), .unary(_, let b), .force(let b), .bind(let b):
             return plainExpr(b)
         case .binary(_, let a, let b), .subscriptExpr(let a, let b), .coalesce(let a, let b):
             return plainExpr(a) && plainExpr(b)
@@ -10212,7 +10253,7 @@ struct Checker {
                 message: "result values in '? :' expression have mismatching types '\(display(at))' and '\(display(bt))'")
         case .coalesce(let l, let r):
             try operatorTry(l, r)
-            let lt = try value(l, nil)
+            let lt = try value(l, expected.map { .optional($0) })
             guard let inner = optionalInner(lt) else {
                 throw CheckError(
                     message: "left side of nil coalescing operator '??' has non-optional type '\(display(lt))'", at: l.at, end: l.end)
@@ -10576,6 +10617,12 @@ struct Checker {
             }
             let t = try resolveValue(ty)
             if kind == "as" {
+                if case .named("NSError") = t, let from = try? expr(value, nil), becomesFoundationError(from, t) {
+                    return try redirectValue(.name("__tsNSError"), [unlabeled(value)], expected)
+                }
+                if let f = try stringCast(value, t) {
+                    return try redirectValue(.name(f), [unlabeled(value)], expected)
+                }
                 // `x as T` only converts: literals, upcasts, optional wrapping.
                 let vt = try expr(value, t)
                 noteErased(vt, t)
@@ -10595,7 +10642,8 @@ struct Checker {
             }
             let vt = try expr(value, nil)
             if otherCast(value, kind, ty, vt, t, e) != nil {
-                return try expr(otherCast(checked(vt, value), kind, ty, vt, t, e)!, expected)
+                let source = checked(vt, value)
+                return try expr(otherCast(source, kind, ty, vt, t, e)!, expected)
             }
             if typeParams["__X"] == nil, let made = try classTypeCast(checked(vt, value), vt, t, kind, e) {
                 return try replaced(made, expected)
@@ -10607,7 +10655,8 @@ struct Checker {
                     if case .existential = t {
                         between = true
                     } else {
-                        between = ps.isEmpty && (kind != "as!" || isCollection(t) || isNamePattern(value)) && optionalInner(t) == nil
+                        let asks = kind != "as!" || isCollection(t) || isNamePattern(value) || (isNumeric(t) && structs["__JSONNumber"] != nil)
+                        between = ps.isEmpty && asks && optionalInner(t) == nil
                     }
                 }
                 if between {
@@ -11067,8 +11116,8 @@ struct Checker {
             if case .named(let n) = lt, op == "==" || op == "!=" {
                 throw error.noted(
                     isClass(lt) || isNoncopyableStruct(lt)
-                    ? "use '\(op)=' to test whether two references point to the same object"
-                    : "declare the conformance, as in 'struct \(n): Equatable', to get a synthesized '=='")
+                        ? "use '\(op)=' to test whether two references point to the same object"
+                        : "declare the conformance, as in 'struct \(n): Equatable', to get a synthesized '=='")
             }
             throw error
         }
@@ -11330,10 +11379,10 @@ struct Checker {
                 if display(ft) == noValue {
                     throw CheckError(
                         message: viaCatch
-                        ? "errors thrown from here are not handled because the enclosing catch is not exhaustive"
-                        : call
-                        ? "errors thrown from here are not handled"
-                        : "error is not handled because the enclosing function is not declared 'throws'")
+                            ? "errors thrown from here are not handled because the enclosing catch is not exhaustive"
+                            : call
+                            ? "errors thrown from here are not handled"
+                            : "error is not handled because the enclosing function is not declared 'throws'")
                 }
                 throw CheckError(
                     message: "thrown expression type '\(display(t))' cannot be converted to error type '\(display(ft))'")
@@ -12446,6 +12495,16 @@ struct Checker {
         if genericParts(t) != nil, let made = try extensionInit(t, args, labels) {
             return made
         }
+        // `Set<Int>(1...3)`: `Set(1...3)`, of that type.
+        if case .named(let set) = t, set.hasPrefix("Set<"), labels == [""], !isArrayLiteral(args[0].value),
+            let given = try? expr(args[0].value, nil), arrayElem(given) == nil
+        {
+            let made = try redirect(.name("Set"), args, t)
+            if !same(made, t) {
+                throw mismatch(made, t)
+            }
+            return t
+        }
         if let made = numberInit(libraryInit(libraryPrefixes(t).first ?? "", args)) {
             return try redirect(.name(made.0), made.1, t)
         }
@@ -12531,8 +12590,8 @@ struct Checker {
         case .string, .bool, .character:
             return .name(display(t))
         default:
-            // `T(from: decoder)` of an array.
-            if !isNumeric(t), args.contains(where: { !$0.label.isEmpty }) {
+            // `T()` and `T(from: decoder)` of an array.
+            if !isNumeric(t), args.isEmpty || args.contains(where: { !$0.label.isEmpty }) {
                 return .type(TypeRef.name(n).placed(access.nameAt, end: access.nameAt))
             }
             return isNumeric(t) ? .name(display(t)) : callee
@@ -12859,6 +12918,10 @@ struct Checker {
             return at
         }
         if name == "Array" && !isVariable(name) && args.count == 1 && labels[0].isEmpty {
+            if let want = withoutOptionals(expected), let range = try rangeOf(arrayElem(want), args[0].value) {
+                _ = try expr(args[0].value, range)
+                return try redirect(.name("__tsCollect"), [unlabeled(checked(range, args[0].value))], nil)
+            }
             let t = try expr(args[0].value, expected)
             if same(t, .string) {
                 return .array(.character)
@@ -12896,8 +12959,17 @@ struct Checker {
         if name == "min" || name == "max" {
             try expectArgs(name, labels, ["", ""])
             let want = plainOf(expected)
-            var ta = try expr(args[0].value, want)
-            var tb = try expr(args[1].value, want)
+            var ta: Ty
+            var tb: Ty
+            // `max(x, .pi)`
+            let ofSecond = isImplicitMember(args[1].value)
+            if isImplicitMember(args[0].value) && !ofSecond {
+                tb = try expr(args[1].value, want)
+                ta = try expr(args[0].value, tb)
+            } else {
+                ta = try expr(args[0].value, want)
+                tb = try expr(args[1].value, ofSecond ? ta : want)
+            }
             let la = isLiteral(args[0].value)
             let lb = isLiteral(args[1].value)
             if !same(ta, tb) && isNumeric(tb) && la && (!lb || (same(ta, .int) && isFloat(tb))) {
@@ -13384,12 +13456,18 @@ struct Checker {
                     resolveSelf = owner ?? resolveSelf
                     hint = closureHint(p, bound, names)
                 }
-                if hint == nil, case .array = probe.kind, case .name(let n) = p.kind {
+                let range = isLiteralRange(probe)
+                if hint == nil, range || isArrayLiteral(probe), case .name(let n) = p.kind {
                     // `[]` for an `S: Sequence` with `S.Element == T`: a `[T]`.
+                    // And `0..<16` a range of `T`.
                     for q in g.generics where q.name == n {
                         for r in q.assocReqs {
                             if case .same("Element", _, let tr) = r, let elem = partialType(tr, bound, names) {
-                                hint = .array(elem)
+                                if !range {
+                                    hint = .array(elem)
+                                } else if isInteger(elem) && !same(elem, .int) {
+                                    hint = try genericType(rangeType(probe), [elem])
+                                }
                             }
                         }
                     }
@@ -13408,7 +13486,6 @@ struct Checker {
                 // An empty literal says nothing: the result might, or a
                 // closure's parameters.
                 // (The bounds of `1...6` can be of any type of number.)
-                let range = isLiteralRange(probe)
                 if hint == nil && (range || saysNothing(probe)) {
                     if let r = g.ret, let want = expected {
                         var told = bound
@@ -16525,8 +16602,8 @@ struct Mover {
         if v.storage == "borrowed" && v.nc {
             throw CheckError(message: "'\(name)' is borrowed and cannot be consumed", at: place)
                 .noted(name == "self"
-                ? "mark the method 'consuming' to take ownership of 'self'"
-                : "declare '\(name)' as a 'consuming' parameter to take ownership")
+                    ? "mark the method 'consuming' to take ownership of 'self'"
+                    : "declare '\(name)' as a 'consuming' parameter to take ownership")
         }
         if escaped.contains(k) {
             throw CheckError(

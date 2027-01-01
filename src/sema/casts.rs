@@ -27,7 +27,72 @@ fn as_any(value: Expr) -> Expr {
     Expr::new(kind, span)
 }
 
+/// The `NSError` that stands for the error `value`.
+pub(super) fn ns_error(value: Expr, span: Span) -> Expr {
+    let arg = vec![Arg { label: None, value }];
+    Expr::new(library_members::library_call("__tsNSError".into(), arg, span), span)
+}
+
 impl Checker {
+    /// Whether `t` is the type of the numbers that `JSONSerialization` reads.
+    fn is_json_number(&self, t: Type) -> bool {
+        matches!(t, Type::Struct(id) if self.struct_info(id).name == "__JSONNumber")
+    }
+
+    /// Whether a value may be a number that `JSONSerialization` has read,
+    /// which every cast to a number gives.
+    pub(super) fn has_json_numbers(&self) -> bool {
+        self.type_places.contains_key("__JSONNumber")
+    }
+
+    /// `value as? to`, a number type, for a `value` of the type `from`, if
+    /// that is such a number.
+    pub(super) fn json_number_cast(&mut self, value: &Expr, from: Type, to: Type, span: Span) -> Option<Expr> {
+        if !self.is_json_number(from) || !to.is_numeric() {
+            return None;
+        }
+        let meta = Expr::new(ExprKind::Name(to.to_string()), span);
+        let meta = Expr::new(ExprKind::Member(Box::new(meta), "self".into(), span), span);
+        let value = checked(value.clone(), from);
+        let args = vec![Arg { label: None, value }, Arg { label: None, value: meta }];
+        Some(Expr::new(library_members::library_call("__tsJSONNumber".into(), args, span), span))
+    }
+
+    /// Whether `NSError` is Foundation's.
+    pub(super) fn has_ns_errors(&self) -> bool {
+        self.type_places.get("NSError").is_some_and(|&p| stdlib::is_library(p))
+    }
+
+    /// `value as NSString` for a `String`, and the other way around.
+    pub(super) fn ns_string_cast(&mut self, value: &mut Expr, to: Type, span: Span) -> Result<Option<Expr>> {
+        if !self.type_places.get("NSString").is_some_and(|&p| stdlib::is_library(p)) {
+            return Ok(None);
+        }
+        let is = |cx: &Self, t: Type| matches!(t, Type::Struct(id) if cx.struct_info(id).name == "NSString");
+        if to != Type::String && !is(self, to) {
+            return Ok(None);
+        }
+        let from = self.expr(&mut value.clone(), None)?;
+        let name = match (from, to) {
+            (Type::String, _) if to != Type::String => "__tsNSString",
+            (_, Type::String) if is(self, from) => "__tsStringOf",
+            _ => return Ok(None),
+        };
+        let value = std::mem::replace(value, Expr::new(ExprKind::Nil, span));
+        let arg = vec![Arg { label: None, value }];
+        Ok(Some(Expr::new(library_members::library_call(name.into(), arg, span), span)))
+    }
+
+    /// Whether the cast from `from` to `to` makes Foundation's `NSError` of
+    /// another error.
+    pub(super) fn becomes_ns_error(&mut self, from: Type, to: Type) -> bool {
+        let Type::Class(id) = to else { return false };
+        self.struct_info(id).name == "NSError"
+            && self.has_ns_errors()
+            && self.is_error_type(from)
+            && !matches!(from, Type::Class(a) if self.is_subclass(a, id))
+    }
+
     /// Whether a value of type `t` is told apart by becoming an `Any`.
     fn needs_any(&mut self, t: Type) -> bool {
         let any = self.existential_type(&[]);
@@ -45,6 +110,17 @@ impl Checker {
     ) -> Option<Expr> {
         if let Some(made) = self.cast_key_path(value, (kind, span), from, to) {
             return Some(made);
+        }
+        if kind != CastKind::Is && self.becomes_ns_error(from, to) {
+            let value = checked(std::mem::replace(value, Expr::new(ExprKind::Nil, span)), from);
+            let made = ns_error(value, span);
+            return Some(match kind {
+                CastKind::AsOptional => {
+                    let arg = vec![Arg { label: None, value: made }];
+                    Expr::new(library_members::library_call("Optional".into(), arg, span), span)
+                }
+                _ => made,
+            });
         }
         let held = from.optional_inner().unwrap_or(from);
         let is_any = matches!(held, Type::Existential(_));

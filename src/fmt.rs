@@ -335,7 +335,20 @@ impl<'a> Printer<'a> {
         };
         // A line that starts with `.member` or a binary operator continues
         // the one before.
-        let leading_op = self.binary(line, 0);
+        // So does one that starts with the `?` or the `:` of a choice.
+        let choice = match first {
+            Some(Tok::Question) => {
+                self.ternaries.push(self.stack.len());
+                true
+            }
+            Some(Tok::Colon) if self.ternaries.last() == Some(&self.stack.len()) => {
+                self.ternaries.pop();
+                self.ternary_colon = true;
+                true
+            }
+            _ => false,
+        };
+        let leading_op = choice || self.binary(line, 0);
         if closers == 0 && (first == Some(Tok::Dot) || leading_op || continues) {
             indent += 1;
         }
@@ -642,6 +655,14 @@ mod tests {
         check(
             "let s = xs.map{$0*2}.filter { x in x>2 }\nfunc g()throws->Box<T>{}\nfoo(a,b,{\nprint(1)\n})\nlet c = xs\n.map { $0 }\n",
             "let s = xs.map { $0 * 2 }.filter { x in x > 2 }\nfunc g() throws -> Box<T> {}\nfoo(a, b, {\n    print(1)\n})\nlet c = xs\n    .map { $0 }\n",
+        );
+    }
+
+    #[test]
+    fn choices_over_lines() {
+        check(
+            "let n = a\n? max(1,2):f()\nlet m = a\n? b\n: c\nlet d = [\n1: a\n? 2 : 3,\n]\n",
+            "let n = a\n    ? max(1, 2) : f()\nlet m = a\n    ? b\n    : c\nlet d = [\n    1: a\n        ? 2 : 3,\n]\n",
         );
     }
 

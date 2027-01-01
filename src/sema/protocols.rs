@@ -1376,7 +1376,7 @@ impl Checker {
                 let mut found: Vec<&FuncSig> = self
                     .methods
                     .iter()
-                    .filter(|((s, k, _), sig)| *s == x && *k == key && fits(sig))
+                    .filter(|(k, sig)| k.0 == x && k.1 == key && fits(sig) && !self.is_forwarded(k))
                     .map(|(_, s)| s)
                     .collect();
                 if found.is_empty() {

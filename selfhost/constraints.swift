@@ -236,8 +236,8 @@ extension Checker {
     // Why `T: name` is wrong, if `name` is no constraint.
     func notConstraint(_ parameter: String, _ name: String) -> String {
         return isBuiltinTypeName(name) || constraints.userTypes.contains(name)
-        ? "type '\(parameter)' constrained to non-protocol, non-class type '\(name)'"
-        : "cannot find type '\(name)' in scope"
+            ? "type '\(parameter)' constrained to non-protocol, non-class type '\(name)'"
+            : "cannot find type '\(name)' in scope"
     }
 
     // Whether the number type `t` conforms to the number protocol `p`.
@@ -729,10 +729,15 @@ extension Checker {
             // (One that the library gives a collection can write the types in
             // another way.)
             let given = m.nameAt == noPlace && !m.given.isEmpty
+            let wanted = requirementTexts(m.requires)
             var i = 0
             while i < kept.count {
                 let k = kept[i]
-                let looser = given && k.kind == m.kind && k.name == m.name && paramLabels(k) == paramLabels(m) && alike(k, m)
+                var looser = given && k.kind == m.kind && k.name == m.name && paramLabels(k) == paramLabels(m) && alike(k, m)
+                if looser {
+                    let its = requirementTexts(k.requires)
+                    looser = k.given != m.given || its.contains { !wanted.contains($0) } || wanted.contains { !its.contains($0) }
+                }
                 if (looser || sameMember(k, m)) && !(k.requires.isEmpty && m.requires.isEmpty) {
                     break
                 }
@@ -840,6 +845,9 @@ extension Checker {
         var fits = false
         for m in d.body.methods where m.kind == "init" {
             var sig = Sig(name: "init", labels: methodLabels(m), params: [], ret: .void)
+            if isForwarded(name, sig) {
+                continue
+            }
             sig.defaults = paramDefaults(m)
             sig.passing = paramPassing(m)
             fits = fits || withDefaults([sig], args, labels).1 == sig.labels
