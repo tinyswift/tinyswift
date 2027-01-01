@@ -9,7 +9,7 @@ total *= 2
 print(total)
 total /= 4
 print(total, total / .milliseconds(100))
-total *= 0.5
+total = total * 0.5
 print(total)
 print(Duration(secondsComponent: 3, attosecondsComponent: 250_000_000_000_000_000))
 

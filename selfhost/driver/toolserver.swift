@@ -194,11 +194,12 @@ final class ToolServer {
         }
         let output = r.output
         let end = r.bytes.isEmpty || r.bytes.last == 10 ? "" : "\n"
+        let errors = r.errors + (r.errors.isEmpty || r.errors.utf8.last == 10 ? "" : "\n")
         if r.code != 0 {
-            return ToolResult(text: output + end + r.errors + "[exit status \(r.code)]", isError: true)
+            return ToolResult(text: output + end + errors + "[exit status \(r.code)]", isError: true)
         }
         let passed = !isTest || (textLines(output).last ?? "").hasPrefix("✔")
-        return ToolResult(text: output + end + "[exit status 0]", isError: !passed)
+        return ToolResult(text: output + end + errors + "[exit status 0]", isError: !passed)
     }
 }
 

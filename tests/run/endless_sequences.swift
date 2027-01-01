@@ -2,7 +2,7 @@
 // `self` in initializers, members of associated types.
 struct Fib: Sequence { func makeIterator() -> AnyIterator<Int> { var (a, b) = (0, 1); return AnyIterator { defer { (a, b) = (b, a + b) }; return a } } }
 print(Array(Fib().lazy.filter { $0.isMultiple(of: 2) }.map { $0 * $0 }.prefix(5)))
-print(Fib().prefix { $0 < 30 }.reversed())
+print(Array(Fib().prefix { $0 < 30 }.reversed()))
 print(Fib().dropFirst(5).prefix(2).map { $0 })
 for (a, b) in zip(["x", "y"], Fib()) { print(a, b, terminator: " ") }
 print(Array(Fib().dropFirst().prefix(4)), Fib().dropFirst(3).first { $0 > 10 } ?? 0)

@@ -1,3 +1,4 @@
+// swift-flags: -parse-as-library
 // Actors, task groups and async sequences.
 actor Bank { enum Failure: Error, Equatable { case short(by: Int) }; private var accounts: [String: Int]; private(set) var log: [String] = []
     init(_ a: [String: Int]) { accounts = a }

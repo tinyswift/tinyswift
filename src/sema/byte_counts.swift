@@ -57,12 +57,7 @@ class ByteCountFormatter {
             digits = unit == 0 || v >= 100 ? 0 : v >= 10 ? 1 : 2
         }
         let scale = __power(10, digits)
-        var value = (size / __power(step, unit) * scale).rounded() / scale
-        // `999,999` bytes are `1 MB`.
-        if value >= step, let next = allowed.first(where: { $0 > unit }) {
-            unit = next
-            value = 1
-        }
+        let value = (size / __power(step, unit) * scale).rounded() / scale
         let f = NumberFormatter()
         f.numberStyle = .decimal
         f.maximumFractionDigits = digits

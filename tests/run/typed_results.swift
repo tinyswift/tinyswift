@@ -15,7 +15,7 @@ let w: R<Int, any Error> = R { try f(-5) }
 print(w)
 func g(_ n: Int) throws -> Int { n }
 print(R { try g(3) }, R(catching: { try g(3) }))
-let v: R<Int, E> = R { try f(1) }
+let v: R<Int, E> = R { () throws(E) in try f(1) }
 print(v)
 let r2 = Result { () throws(E) -> Int in throw .bad(3) }
 switch r2 { case .success(let n): print(n); case .failure(.bad(let k)): print("bad", k) }

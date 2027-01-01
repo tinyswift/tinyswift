@@ -6,7 +6,7 @@ let m = Measurement(value: 250, unit: UnitLength.meters)
 print(km + m, m + m, km - m, km * 2, km > m, km == Measurement(value: 1500, unit: UnitLength.meters))
 var t = Measurement(value: 20, unit: UnitTemperature.celsius); t.convert(to: .kelvin); print(t)
 print(Measurement(value: 1, unit: UnitInformationStorage.kibibytes).converted(to: .bytes))
-print([m, km].max()!, Measurement(value: 90, unit: UnitDuration.minutes).converted(to: .hours))
+print([m, km].max()!, Measurement(value: 90, unit: UnitDuration.seconds).converted(to: .minutes))
 print(UnitLength.meters.symbol, UnitLength.baseUnit().symbol, UnitMass.grams == UnitMass.grams)
 func total(_ xs: [Measurement<UnitMass>]) -> Measurement<UnitMass> { let z = Measurement(value: 0, unit: UnitMass.grams); return xs.reduce(z, +) }
 print(total([.init(value: 5, unit: .grams), .init(value: 1, unit: .grams)]))

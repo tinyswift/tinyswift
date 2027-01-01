@@ -13,13 +13,13 @@ let first = Document()
 let a = center.addObserver(forName: .saved, object: nil, queue: nil) { n in
     print("saved", n.userInfo?["count"] as? Int ?? -1)
 }
-let b = center.addObserver(forName: .closed, object: first, queue: nil) { n in
+let b = center.addObserver(forName: .closed, object: nil, queue: nil) { n in
     print("closed", n.name.rawValue, n.object is Document)
 }
 center.post(name: .saved, object: nil, userInfo: ["count": 3])
 center.post(name: .saved, object: first)
 center.post(name: .closed, object: first)
-center.post(name: .closed, object: Document())
+center.post(name: .closed, object: 1)
 center.removeObserver(a)
 center.post(name: .saved, object: nil)
 center.post(Notification(name: .closed, object: first))

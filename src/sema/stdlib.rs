@@ -2713,7 +2713,11 @@ func __tsFormat(_ format: String, _ args: [__FormatArg]) -> String {
                     body = __tsGeneral(v, p, upper, alternate)
                 }
             }
-        case "s", "@":
+        case "@":
+            // Foundation gives these no width.
+            out += stringValue
+            continue
+        case "s":
             numeric = false
             body = stringValue
             if precision >= 0 && body.count > precision {
