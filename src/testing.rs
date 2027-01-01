@@ -468,7 +468,8 @@ impl Pass<'_> {
         let Some(open) = (func..tokens.len()).find(|i| tokens[*i].tok == Tok::LParen) else {
             return Err(Diagnostic::error(name.span, "expected '(' after the function's name"));
         };
-        let params: Vec<&[Token]> = split(&tokens[open + 1..close(tokens, open).max(open + 1)]);
+        let mut params: Vec<&[Token]> = split(&tokens[open + 1..close(tokens, open).max(open + 1)]);
+        params.retain(|p| !p.is_empty());
         let around: Vec<&Scope> = scopes.iter().filter(|s| s.open < k && k < s.close).collect();
         let marks = first_mark(tokens, func)..func;
         let has = |w: &str| marks.clone().any(|i| word(tokens.get(i)) == w);
@@ -716,12 +717,16 @@ impl Attribute {
         let end = close(tokens, k + 1);
         out.end = end + 1;
         for (i, arg) in split(&tokens[k + 2..end.max(k + 2)]).into_iter().enumerate() {
+            // (Nothing between two commas: an error of the parser.)
+            if arg.is_empty() {
+                continue;
+            }
             match &arg[0].tok {
                 Tok::Str(parts) if i == 0 && arg.len() == 1 => {
                     let lit = |p: &StrPart| if let StrPart::Lit(s) = p { s.clone() } else { String::new() };
                     out.display = Some(parts.iter().map(lit).collect());
                 }
-                Tok::Ident(n) if n == "arguments" && is(arg.get(1), &Tok::Colon) => {
+                Tok::Ident(n) if n == "arguments" && arg.len() > 2 && arg[1].tok == Tok::Colon => {
                     out.collections.push(arg[2..].to_vec());
                 }
                 _ if !out.collections.is_empty() => out.collections.push(arg.to_vec()),

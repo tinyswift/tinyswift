@@ -4486,7 +4486,7 @@ struct Parser {
         while !isPunctAt(k, ")") {
             var label = identAt(k)
             if label.isEmpty {
-                label = keywordLabel(k)
+                label = isPunctAt(k, "_") ? "_" : keywordLabel(k)
             }
             if label.isEmpty || !isPunctAt(k + 1, ":") {
                 return name

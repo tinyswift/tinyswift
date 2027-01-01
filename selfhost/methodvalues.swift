@@ -20,6 +20,15 @@ struct Meant {
     var isAsync = false
 }
 
+// `String.init(cString:)`, whose declaration the library doesn't have: a
+// function with these labels that takes what is wanted.
+func asWritten(_ labels: [String]?, _ want: ([Ty], Ty)?) -> Meant? {
+    guard let labels, let (params, _) = want, labels.count == params.count else {
+        return nil
+    }
+    return Meant(labels: labels, params: params)
+}
+
 func meant(_ s: Sig) -> Meant {
     return Meant(labels: s.labels, params: s.valueParams, throwing: s.throwsType != nil, isAsync: s.isAsync)
 }
@@ -135,8 +144,10 @@ extension Checker {
                     return nil
                 }
                 if name == "init" {
-                    let sig = try initializerMeant(t, labels, want)
-                    return calling(.plain(.type(self.written(t))), sig, want, e)
+                    let sig = try initializerMeant(t, labels, want) ?? asWritten(labels, want)
+                    // (What is made with labels goes by the name.)
+                    let simple = isNumeric(t) || same(t, .string) || same(t, .character) || same(t, .bool)
+                    return calling(.plain(simple ? .name(display(t)) : .type(self.written(t))), sig, want, e)
                 }
                 if let sig = try choose(t, "static", name, labels, want) {
                     return calling(.plain(.method(base, name)), sig, want, e)
@@ -165,7 +176,7 @@ extension Checker {
                     return nil
                 }
             }
-            return calling(.bound(base, name), sig, want, e)
+            return calling(.bound(base, name), sig ?? asWritten(labels, want), want, e)
         case .name(let written):
             let (name, labels) = nameParts(written)
             // The methods of `self` first.

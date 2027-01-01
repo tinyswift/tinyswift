@@ -69,8 +69,14 @@ impl Checker {
                     let Some(t) = self.named_type(base) else { return Ok(None) };
                     let Ok(t) = self.resolve_value_type(&t) else { return Ok(None) };
                     if name == "init" {
-                        let sig = self.initializer(t, &labels, &want, *at)?;
-                        let callee = Callee::Type(self.written(t, base.span));
+                        let sig = self.initializer(t, &labels, &want, *at)?.or_else(|| as_written(labels, &want));
+                        // (What is made with labels goes by the name.)
+                        let simple = t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Bool);
+                        let callee = if simple {
+                            Callee::Name(t.to_string(), base.span)
+                        } else {
+                            Callee::Type(self.written(t, base.span))
+                        };
                         return Ok(self.calling(Called::Plain(callee), sig, &want, span));
                     }
                     let make = |kind| Callee::Method(Box::new(kind), name.clone(), *at);
@@ -92,6 +98,7 @@ impl Checker {
                 if sig.is_none() && (matches!(t, Type::Struct(_) | Type::Class(_) | Type::Enum(_)) || want.is_none()) {
                     return Ok(None);
                 }
+                let sig = sig.or_else(|| as_written(labels, &want));
                 let mut bound = Expr::new(ExprKind::Member(base.clone(), name.clone(), *at), span);
                 bound.ty = t;
                 Ok(self.calling(Called::Bound(bound), sig, &want, span))
@@ -391,6 +398,13 @@ impl Checker {
         }
         Some(new(ExprKind::Closure(Box::new(closure))))
     }
+}
+
+/// `String.init(cString:)`, whose declaration the library doesn't have: a
+/// function with these labels that takes what is wanted.
+fn as_written(labels: Option<Vec<Option<String>>>, want: &Option<(Vec<Type>, Type)>) -> Option<Meant> {
+    let (labels, (params, _)) = (labels?, want.as_ref()?);
+    (labels.len() == params.len()).then(|| Meant { labels, params: params.clone(), throws: false, is_async: false })
 }
 
 /// How many elements the only one of `ps` has, if it is a tuple.

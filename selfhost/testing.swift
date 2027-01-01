@@ -63,7 +63,7 @@ struct TestAttribute {
                     }
                 }
                 display = shown
-            } else if wordText(arg, 0) == "arguments" && isPunctIn(arg, 1, ":") {
+            } else if wordText(arg, 0) == "arguments" && arg.count > 2 && isPunctIn(arg, 1, ":") {
                 collections.append(Array(arg[2...]))
             } else if collections.isEmpty {
                 traits.append(arg)
@@ -627,7 +627,8 @@ struct TestPass {
         if open == tokens.count {
             throw ParseError(message: "expected '(' after the function's name", at: name.at, end: name.end)
         }
-        let params = splitTokens(Array(tokens[open + 1..<max(closingBracket(tokens, open), open + 1)]))
+        let inside = Array(tokens[open + 1..<max(closingBracket(tokens, open), open + 1)])
+        let params = splitTokens(inside).filter { !$0.isEmpty }
         let around = scopes.filter { $0.open < k && k < $0.close }
         var waits = testWaits(tokens, open) || hasMark(tokens, place, "@MainActor") || around.contains { $0.isolated }
         if let inner = around.last {
