@@ -66,7 +66,8 @@ pub fn plain(text: &str) -> Cow<'_, str> {
 }
 
 /// What the library's types that stand for others are called in Swift.
-const SHOWN: [(&str, &str); 5] = [
+const SHOWN: [(&str, &str); 6] = [
+    ("__OwnedSlots<", "UnsafeMutablePointer<"),
     ("__MutableSlots<", "UnsafeMutablePointer<"),
     ("__Slots<", "UnsafePointer<"),
     ("__AnySequence<", "any Sequence<"),

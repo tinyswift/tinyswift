@@ -216,3 +216,117 @@ func __tsSlotsAddress<T>(_ p: __Slots<T>) -> UnsafeMutableRawPointer {
 func __tsMutableSlotsAddress<T>(_ p: __MutableSlots<T>) -> UnsafeMutableRawPointer {
     return __tsSlotsAddress(__Slots(__of: p))
 }
+// A pointer to what can't be copied: each place is a box of its own, whose
+// value `p.pointee` and `p[i]` name (see `owned_place`).
+final class __OwnedSlot<T: ~Copyable> {
+    var value: T?
+    init() {
+        value = nil
+    }
+    func fill(_ x: consuming T) {
+        value = consume x
+    }
+    func take() -> T {
+        guard let x = __tsTake(&value) else {
+            fatalError("Memory is read before it is initialized")
+        }
+        return x
+    }
+    func drop() {
+        value = nil
+    }
+}
+final class __OwnedSlotMemory<T: ~Copyable> {
+    var slots: [__OwnedSlot<T>] = []
+    init(_ count: Int) {
+        for _ in 0..<count {
+            slots.append(__OwnedSlot<T>())
+        }
+    }
+}
+struct __OwnedSlots<Pointee: ~Copyable>: Hashable, Comparable, CustomDebugStringConvertible {
+    typealias Stride = Int
+    let __memory: __OwnedSlotMemory<Pointee>
+    let __at: Int
+    init(__memory: __OwnedSlotMemory<Pointee>, __at: Int) {
+        self.__memory = __memory
+        self.__at = __at
+    }
+    init(_ p: __OwnedSlots<Pointee>) {
+        self = p
+    }
+    init(mutating p: __OwnedSlots<Pointee>) {
+        self = p
+    }
+    static func allocate(capacity: Int) -> __OwnedSlots<Pointee> {
+        return __OwnedSlots(__memory: __OwnedSlotMemory<Pointee>(capacity), __at: 0)
+    }
+    func __slot(_ i: Int) -> __OwnedSlot<Pointee> {
+        let k = __at + i
+        precondition(k >= 0 && k < __memory.slots.count, "Pointer out of the memory it was made for")
+        return __memory.slots[k]
+    }
+    func initialize(to value: consuming Pointee) {
+        __slot(0).fill(consume value)
+    }
+    func move() -> Pointee {
+        return __slot(0).take()
+    }
+    func moveInitialize(from source: __OwnedSlots<Pointee>, count: Int) {
+        let forward = source.__at > __at
+        for k in 0..<count {
+            let i = forward ? k : count - 1 - k
+            __slot(i).fill(source.__slot(i).take())
+        }
+    }
+    func moveUpdate(from source: __OwnedSlots<Pointee>, count: Int) {
+        moveInitialize(from: source, count: count)
+    }
+    @discardableResult
+    func deinitialize(count: Int) -> UnsafeMutableRawPointer? {
+        for i in 0..<count {
+            __slot(i).drop()
+        }
+        return nil
+    }
+    func advanced(by n: Int) -> __OwnedSlots<Pointee> {
+        return __OwnedSlots(__memory: __memory, __at: __at + n)
+    }
+    func distance(to other: __OwnedSlots<Pointee>) -> Int {
+        return other.__at - __at
+    }
+    func successor() -> __OwnedSlots<Pointee> {
+        return advanced(by: 1)
+    }
+    func predecessor() -> __OwnedSlots<Pointee> {
+        return advanced(by: -1)
+    }
+    func deallocate() {
+        __memory.slots = []
+    }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(__at)
+    }
+    var debugDescription: String { "0x0000000000000000" }
+    static func == (a: __OwnedSlots<Pointee>, b: __OwnedSlots<Pointee>) -> Bool {
+        return a.__memory === b.__memory && a.__at == b.__at
+    }
+    static func < (a: __OwnedSlots<Pointee>, b: __OwnedSlots<Pointee>) -> Bool {
+        return a.__at < b.__at
+    }
+    static func + (p: __OwnedSlots<Pointee>, n: Int) -> __OwnedSlots<Pointee> {
+        return p.advanced(by: n)
+    }
+    static func - (p: __OwnedSlots<Pointee>, n: Int) -> __OwnedSlots<Pointee> {
+        return p.advanced(by: -n)
+    }
+    static func - (p: __OwnedSlots<Pointee>, q: __OwnedSlots<Pointee>) -> Int {
+        return p.__at - q.__at
+    }
+    static func += (p: inout __OwnedSlots<Pointee>, n: Int) {
+        p = p.advanced(by: n)
+    }
+    static func -= (p: inout __OwnedSlots<Pointee>, n: Int) {
+        p = p.advanced(by: -n)
+    }
+}

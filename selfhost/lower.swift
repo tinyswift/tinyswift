@@ -45,6 +45,9 @@ struct Val {
     var origin: Slot? = nil
     // Of a noncopyable value: the storage it is part of (see access.swift).
     var storage: Storage? = nil
+    // Of a borrowed noncopyable value: the object it is part of, if that is
+    // released with it.
+    var keeper: Int? = nil
 }
 
 let voidVal = Val(id: -1, ty: .void)
@@ -698,15 +701,21 @@ final class Lower {
         } else if !v.owned && isCounted(v.ty) {
             retain(v.id)
         }
+        if let k = v.keeper {
+            release(k)
+        }
         x.owned = true
         x.risk = 0
         x.origin = nil
+        x.keeper = nil
         return x
     }
 
     func drop(_ v: Val) {
         if v.owned && isCounted(v.ty) {
             release(v.id)
+        } else if let k = v.keeper {
+            release(k)
         }
     }
 
@@ -772,7 +781,12 @@ final class Lower {
     func slot(_ base: Val, _ offset: Int, _ t: Ty, _ changes: Bool, _ holder: Val? = nil) -> Val {
         var v = movable(Val(id: load(t, base.id, offset), ty: t), .memory(base.id, offset))
         let held = holder ?? base
-        if held.owned {
+        if c.isNoncopyable(t), !flat, held.keeper != nil || (held.owned && !c.isNoncopyable(held.ty) && isCounted(held.ty)) {
+            // It stays in the object, which is released after its use.
+            v.keeper = held.keeper ?? held.id
+            return v
+        }
+        if held.owned || held.keeper != nil {
             v = own(v)
             drop(held)
             return v
@@ -813,7 +827,7 @@ final class Lower {
         if flat || isBoxed(inner) {
             return slot(v, 16, inner, false)
         }
-        return Val(id: v.id, ty: inner, owned: v.owned, risk: v.risk, origin: v.origin)
+        return Val(id: v.id, ty: inner, owned: v.owned, risk: v.risk, origin: v.origin, keeper: v.keeper)
     }
 
     // What the getter `name` gives, of type `t`.
@@ -1203,7 +1217,7 @@ final class Lower {
         }
         if isInit, let o = b.owner, !info(o).isClass {
             // Another initializer gives the defaults if this one calls it.
-            finals.append(local("self", delegates ? unset(o) : try blank(o), true))
+            finals.append(local("self", delegates ? unset(o) : try blank(o, d.params), true))
             f.makesSelf = true
         }
         for k in 0..<d.params.count {
@@ -1305,9 +1319,18 @@ final class Lower {
         startDead()
     }
 
+    // Whether an initializer with `params` is the memberwise one of the
+    // noncopyable struct `n`, whose argument gives the default of `field`.
+    func takesDefault(_ params: [FuncParam], _ n: String, _ field: String) -> Bool {
+        guard let p = params.first(where: { $0.name == field }), p.defaultValue != nil, p.at != noPlace else {
+            return false
+        }
+        return (c.typeMembers[n]?.fields ?? []).contains { $0.name == field && $0.at == p.at }
+    }
+
     // A struct whose properties have their default values, or a new enum
-    // value to be set.
-    func blank(_ n: String) throws -> Val {
+    // value to be set. (`params`: those of the initializer that gets it.)
+    func blank(_ n: String, _ params: [FuncParam]) throws -> Val {
         if c.builtinSelf(n) != nil {
             return unset(n)
         }
@@ -1318,7 +1341,11 @@ final class Lower {
         }
         var slots: [Int] = []
         for k in 0..<i.fields.count {
-            slots.append(try defaultValue(n, i.fields[k]).id)
+            if takesDefault(params, n, i.fields[k].name) {
+                slots.append(optionalInner(i.fields[k].ty!).map { nilValue($0).id } ?? zero(i.fields[k].ty!))
+            } else {
+                slots.append(try defaultValue(n, i.fields[k]).id)
+            }
         }
         return Val(id: make(t, slots), ty: t, owned: true)
     }

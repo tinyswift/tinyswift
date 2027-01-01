@@ -2411,6 +2411,8 @@ struct Checker {
     // Whether a type has members that it finds out about (see
     // dynamicmembers.swift).
     var dynamicMembers = false
+    // Whether there are pointers to what can't be copied (see slots.swift).
+    var ownedPointers = false
     // Whether a protocol asks for subclasses of a class.
     var classBounds = false
     // The variable of a result builder whose type is looked for.
@@ -2585,6 +2587,9 @@ struct Checker {
             let mutable = n == "UnsafeMutablePointer"
             try expectArgs(n, labels, [mutable ? "mutating" : ""])
             let at = try expr(args[0].value, nil)
+            if isOwnedSlots(at) {
+                return try redirect(.name("__OwnedSlots"), args, expected)
+            }
             if let kind = slotsName(at) {
                 if mutable {
                     return try redirect(.name("__MutableSlots"), args, expected)
@@ -6519,8 +6524,11 @@ struct Checker {
             }
         case ("UnsafeMutablePointer", 1), ("UnsafePointer", 1):
             let t = types[0]
-            if !hasCLayout(t) && genericStructs["__Slots"] != nil {
-                return try genericType(name == "UnsafePointer" ? "__Slots" : "__MutableSlots", [t])
+            let owned = isNoncopyable(t)
+            if (owned || !hasCLayout(t)) && genericStructs["__Slots"] != nil {
+                ownedPointers = ownedPointers || owned
+                return try genericType(
+                    owned ? "__OwnedSlots" : name == "UnsafePointer" ? "__Slots" : "__MutableSlots", [t])
             }
             if case .named(let n) = t, !structs[n]!.isEnum, !structs[n]!.isClass {
                 // Checked at the end, once every field type is known.
@@ -13999,7 +14007,7 @@ struct Checker {
         case .generic(let n, let args) where args.count == 1 && (n == "UnsafePointer" || n == "UnsafeMutablePointer"):
             if case .pointer(let to, _) = t {
                 try unify(args[0], to, names, &bound)
-            } else if slotsName(t) != nil, case .named(let n) = t, let to = typeMembers[n]?.params["Pointee"] {
+            } else if slotsName(t) != nil || isOwnedSlots(t), case .named(let n) = t, let to = typeMembers[n]?.params["Pointee"] {
                 try unify(args[0], to, names, &bound)
             }
         case .generic, .member:

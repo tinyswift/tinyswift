@@ -4818,7 +4818,8 @@ impl Checker {
             }
             ("UnsafeMutablePointer" | "UnsafePointer", [t]) => {
                 if !self.has_c_layout(*t) && self.generic_types.contains_key("__Slots") {
-                    return self.generic_type(slots::slots_name(name), vec![*t], span);
+                    let kind = if self.is_noncopyable(*t) { slots::OWNED } else { slots::slots_name(name) };
+                    return self.generic_type(kind, vec![*t], span);
                 }
                 if matches!(t, Type::Struct(_)) {
                     self.pointer_structs.push((*t, span));
@@ -8226,9 +8227,16 @@ impl Checker {
                     self.unset = None;
                 }
                 let again = self.implicit.any.then(|| (**base).clone());
+                let pointer = (field == "pointee").then(|| (**base).clone());
                 let bt = self.expr(base, None);
                 self.unset = outer;
                 let bt = bt?;
+                if let Some(pointer) = pointer
+                    && self.is_owned_slots(bt)
+                {
+                    *e = slots::owned_place(pointer, Expr::new(ExprKind::Int(0), e.span), e.span);
+                    return self.expr(e, expected);
+                }
                 if field == "lazy"
                     && self.generic_funcs.contains_key("__tsLazy")
                     && (builtin_element(bt).is_some()
@@ -9396,7 +9404,14 @@ impl Checker {
             }
             ExprKind::Subscript(base, index) => {
                 let hint = self.keys_of_index(base, index);
+                let pointer = self.generic_types.contains_key(slots::OWNED).then(|| (**base).clone());
                 let bt = self.unwrapped(base, hint)?;
+                if let Some(pointer) = pointer
+                    && self.is_owned_slots(bt)
+                {
+                    *e = slots::owned_place(pointer, (**index).clone(), e.span);
+                    return self.expr(e, expected);
+                }
                 if let Some(t) = self.extension_subscript(e)? {
                     return Ok(t);
                 }
@@ -9634,7 +9649,7 @@ impl Checker {
                     return Ok(None);
                 }
                 let t = self.resolve_value_type(&tr.clone())?;
-                if self.slots_of(t).is_some() {
+                if self.slots_of(t).is_some() || self.is_owned_slots(t) {
                     recv.kind = ExprKind::Name(t.to_string());
                     return self.call(e, expected).map(Some);
                 }
@@ -9705,6 +9720,11 @@ impl Checker {
                 expect_args(n, args, &[label], span)?;
                 let given = args[0].value.clone();
                 let at = self.expr(&mut args[0].value, None)?;
+                if self.is_owned_slots(at) {
+                    args[0].value = given;
+                    *n = slots::OWNED.into();
+                    return self.call(e, expected).map(Some);
+                }
                 if let Some(of) = self.slots_of(at) {
                     let label = if of && !mutable { Some(slots::OF.to_string()) } else { args[0].label.take() };
                     args[0] = Arg { label, value: given };
@@ -14742,7 +14762,7 @@ fn unify(
                 Some((t, _)) => unify(&args[0], t, names, bound, span, inst),
                 None => match t {
                     Type::Struct(id) => match inst.get(&id) {
-                        Some((n, ts)) if n == "__MutableSlots" || n == "__Slots" => {
+                        Some((n, ts)) if n == "__MutableSlots" || n == "__Slots" || n == slots::OWNED => {
                             unify(&args[0], ts[0], names, bound, span, inst)
                         }
                         _ => Ok(()),

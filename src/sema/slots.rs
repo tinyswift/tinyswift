@@ -51,6 +51,20 @@ pub(super) fn slots_name(name: &str) -> &'static str {
     if name == "UnsafePointer" { "__Slots" } else { "__MutableSlots" }
 }
 
+/// The pointer to what can't be copied.
+pub(super) const OWNED: &str = "__OwnedSlots";
+
+/// The value that such a pointer points to, `index` places on.
+pub(super) fn owned_place(pointer: Expr, index: Expr, span: Span) -> Expr {
+    let slot = ExprKind::Call {
+        callee: Callee::Method(Box::new(pointer), "__slot".into(), span),
+        args: vec![Arg { label: None, value: index }],
+        target: CallTarget::Unresolved,
+    };
+    let value = ExprKind::Member(Box::new(Expr::new(slot, span)), "value".into(), span);
+    Expr::new(ExprKind::ForceUnwrap(Box::new(Expr::new(value, span))), span)
+}
+
 impl Checker {
     /// Whether pointers to `t` are C's. (The fields of a struct may not be
     /// known yet.)
@@ -134,6 +148,11 @@ impl Checker {
             "__Slots" => Some(false),
             _ => None,
         }
+    }
+
+    /// Whether `t` is a pointer to what can't be copied.
+    pub(super) fn is_owned_slots(&self, t: Type) -> bool {
+        matches!(t, Type::Struct(id) if self.struct_info(id).type_args.as_ref().is_some_and(|(n, _)| n == OWNED))
     }
 
     /// What such a pointer is to.

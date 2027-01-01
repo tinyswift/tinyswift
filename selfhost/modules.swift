@@ -31,7 +31,7 @@ func splitMark(_ name: String) -> (String, String)? {
 
 // What the library's types that stand for others are called in Swift.
 let shownTypes = [
-    ("__MutableSlots<", "UnsafeMutablePointer<"), ("__Slots<", "UnsafePointer<"), ("__AnySequence<", "any Sequence<"),
+    ("__OwnedSlots<", "UnsafeMutablePointer<"), ("__MutableSlots<", "UnsafeMutablePointer<"), ("__Slots<", "UnsafePointer<"), ("__AnySequence<", "any Sequence<"),
     ("__AnyCollection<", "any Collection<"), ("__AnyElements<", "any IteratorProtocol<"),
 ]
 

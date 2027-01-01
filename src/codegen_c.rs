@@ -523,7 +523,7 @@ pub fn generate(checked: &Checked, module: &str) -> String {
             let info = &checked.structs[id.0 as usize];
             let fields = info.fields[info.own_start..].to_vec();
             for (fi, d) in fields.iter().zip(defaults) {
-                if let Some(d) = d {
+                if let Some(d) = d.filter(|d| !f.takes_default(d)) {
                     let v = g.expr(d);
                     let place = format!("v_self->{}", field(&fi.name));
                     g.assign_field(fi, &place, &v, true);

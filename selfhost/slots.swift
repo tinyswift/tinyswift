@@ -139,4 +139,36 @@ extension Checker {
         }
         return n.hasPrefix("__S") ? "__Slots" : "__MutableSlots"
     }
+    // Whether `t` is a pointer to what can't be copied.
+    func isOwnedSlots(_ t: Ty) -> Bool {
+        if case .named(let n) = t {
+            return n.hasPrefix("__OwnedSlots<")
+        }
+        return false
+    }
+
+    // `p.pointee` and `p[i]` of such a pointer: the value in the box at that
+    // place.
+    func ownedPlace(_ e: Expr) -> Expr? {
+        var pointer = Expr.selfRef
+        var index = Expr.int(0)
+        switch e.kind {
+        case .member(let base, "pointee"):
+            pointer = base
+        case .subscriptExpr(let base, let i):
+            pointer = base
+            index = i
+        default:
+            return nil
+        }
+        if case .checked = pointer.kind {
+            return nil
+        }
+        var trial = self
+        guard let t = try? trial.exprType(pointer, nil), isOwnedSlots(t) else {
+            return nil
+        }
+        let slot = Expr.call(.method(pointer, "__slot"), [Arg(label: "", value: index)]).placed(like: e)
+        return Expr.force(Expr.member(slot, "value").placed(like: e)).placed(like: e)
+    }
 }

@@ -1430,6 +1430,9 @@ fn lower_func<'a>(cx: &'a Ctx<'a>, f: &'a FuncDecl, body_only: bool) -> Result<F
             if sig.delegates {
                 defaults.clear();
             }
+            for d in &mut defaults {
+                *d = d.filter(|d| !f.takes_default(d));
+            }
             // `super.init` sets the inherited ones.
             let inherited = if cx.info(id).superclass.is_some() { cx.info(id).own_start } else { 0 };
             for (i, fi) in fields.iter().enumerate() {

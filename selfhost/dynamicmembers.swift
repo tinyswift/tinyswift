@@ -32,6 +32,9 @@ extension Checker {
         if !placedGetters.isEmpty, case .subscriptExpr = placedGetter(e).kind {
             return placedGetter(e)
         }
+        if ownedPointers, let place = ownedPlace(e) {
+            return place
+        }
         if !dynamicMembers {
             return e
         }

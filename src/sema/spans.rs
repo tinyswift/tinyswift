@@ -142,6 +142,9 @@ impl Checker {
         match t {
             Type::Struct(id) => {
                 // The library's types only if Swift's are.
+                if self.slots_of(t).is_some() || self.is_owned_slots(t) {
+                    return true;
+                }
                 let info = self.struct_info(id);
                 !info.noncopyable
                     && self.span_type(t).is_none()

@@ -1206,6 +1206,17 @@ pub enum FuncKind {
     Deinit,
 }
 
+impl FuncDecl {
+    /// Whether this is the memberwise initializer of a noncopyable struct,
+    /// and `default` the value that it takes for a stored property if there
+    /// is no argument: then the property does not start with it.
+    pub fn takes_default(&self, default: &Expr) -> bool {
+        self.kind == FuncKind::Init
+            && default.span != Span::default()
+            && self.params.iter().any(|p| p.default.as_ref().is_some_and(|d| d.span == default.span))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FuncDecl {
     /// Declared with `override`.

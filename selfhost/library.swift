@@ -1909,6 +1909,9 @@ extension Checker {
             guard let info = structs[n], !info.isClass, !info.noncopyable, spanType(t) == nil else {
                 return false
             }
+            if slotsName(t) != nil || isOwnedSlots(t) {
+                return true
+            }
             // One that contains itself is an error found later.
             if outer.contains(n) {
                 return true

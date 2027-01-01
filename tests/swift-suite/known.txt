@@ -7,7 +7,6 @@ test/AssociatedTypeInference/typed_throws_getter.swift:48  # accepts: a requirem
 test/Availability/availability_literals_inferred.swift:12  # accepts: 'S' is unavailable
 test/Availability/availability_literals_inferred.swift:21  # accepts: 'S1' is unavailable
 test/Availability/availability_unavailable_overrides.swift:244  # accepts: the superclass's `init` that an initializer calls without saying so is unavailable
-test/Concurrency/Runtime/cancellation_handler_concurrent.swift  # 100,000 tasks at once need more stacks than Linux maps for a program
 test/Concurrency/attr_execution/conversions.swift:94  # accepts: `@concurrent` and `nonisolated(nonsending)` on function types that are not `async`
 test/Concurrency/global_actor_function_types_swift6.swift:9  # accepts: a value that is not `Sendable` returned from another actor
 test/Concurrency/isolated_conformance.swift:146  # accepts: main actor-isolated conformance of 'PSendableS' to 'P' cannot satisfy conformance requirement for a 'Sendable' type parameter 'Self'
