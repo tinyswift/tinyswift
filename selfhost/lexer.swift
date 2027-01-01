@@ -202,6 +202,12 @@ func knownOperators(_ fix: Fix) -> [String] {
     }
 }
 
+// The operators of patterns and of the vectors in `simd.swift`, next to `.!`,
+// and their groups.
+let libraryOperators = [
+    "~=": 4, ".<": 4, ".<=": 4, ".>": 4, ".>=": 4, ".==": 4, ".!=": 4, ".&": 9, ".|": 8, ".^": 8, ".&=": 0, ".|=": 0, ".^=": 0,
+]
+
 // The operators that the lexer does not know by itself: how they are
 // written, by `Fix.word` and name.
 struct DeclaredOperators {
@@ -212,10 +218,19 @@ struct DeclaredOperators {
     // Looks for `infix operator +++` and the like in `src`.
     init(_ src: [Character]) {
         let word = Array("operator")
+        let afterDot = Array("<>=!&|^")
         for i in 0..<src.count {
             // Swift declares this one.
             if src[i] == "~" && i + 1 < src.count && src[i + 1] == "=" {
                 all["infix ~="] = true
+            }
+            if src[i] == "." && i > 0 && src[i - 1] != "." && i + 1 < src.count
+                && afterDot.contains(where: { $0 == src[i + 1] }) && all["prefix .!"] == nil
+            {
+                all["prefix .!"] = true
+                for op in libraryOperators.keys {
+                    all["infix " + op] = true
+                }
             }
             if src[i] != "o" || i + word.count >= src.count {
                 continue

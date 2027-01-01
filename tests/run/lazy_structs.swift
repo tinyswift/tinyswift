@@ -43,3 +43,13 @@ struct N: Named { lazy var name: String = "lazy" }
 func show<T: Named>(_ x: T) { var x = x; print(x.name) }
 show(N())
 dump(N())
+
+// A closure that reads properties with getters.
+struct Badge {
+    var level = 1
+    var doubled: Int { get { level * 2 } set { level = newValue / 2 } }
+    lazy var title: String = { "L\(doubled)" }()
+}
+var badge = Badge()
+badge.doubled = 14
+print(badge.title, badge.level)

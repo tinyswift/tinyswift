@@ -287,7 +287,17 @@ final class SourcePrinter {
         }
         // A line that starts with `.member` or a binary operator continues
         // the one before.
-        if closers == 0 && (first.spelling == "." || isBinary(line, line.lowerBound) || continues) {
+        // So does one that starts with the `?` or the `:` of a choice.
+        var isChoice = false
+        if first.spelling == "?" {
+            ternaries.append(stack.count)
+            isChoice = true
+        } else if first.spelling == ":" && ternaries.last == stack.count {
+            _ = ternaries.popLast()
+            ternaryColon = true
+            isChoice = true
+        }
+        if closers == 0 && (first.spelling == "." || isChoice || isBinary(line, line.lowerBound) || continues) {
             indent += 1
         }
         let commentIndent = closers > 0 ? indentation(stack.count) : indent

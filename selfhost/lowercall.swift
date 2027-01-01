@@ -1432,8 +1432,11 @@ extension Lower {
                 return Val(id: callRaw("c:fabs", [v.id], ["Double"])[0], ty: t)
             }
             let depth = f.env.count
-            let positive = branch(binary("Bool", "lt", v.id, zero(t)))
-            let negated = edge(op(irType(t), "neg %\(v.id)"))
+            let float = isFloat(t)
+            // (`0.0 - x` is `0.0` for both zeros.)
+            let positive = branch(binary("Bool", float ? "le" : "lt", v.id, zero(t)))
+            let negated = edge(
+                float ? binary(irType(t), "sub", zero(t), v.id) : op(irType(t), "neg %\(v.id)"))
             resume(positive)
             return Val(id: join([negated, edge(v.id)], depth, irType(t)), ty: t)
         case "min", "max":

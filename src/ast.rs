@@ -782,6 +782,8 @@ pub struct Closure {
     /// Written after the call's parentheses: `f(x) { ... }`. Such a
     /// closure may stand for a labeled last parameter.
     pub trailing: bool,
+    /// The argument of an `@autoclosure` parameter.
+    pub delays: bool,
     pub body: Block,
     /// Filled in by the type checker.
     pub symbol: String,
@@ -797,7 +799,7 @@ impl Closure {
     /// The closure that an `@autoclosure` parameter gets for `value`.
     pub fn delaying(value: Expr) -> Expr {
         let span = value.span;
-        Expr::new(ExprKind::Closure(Box::new(Closure::of(value))), span)
+        Expr::new(ExprKind::Closure(Box::new(Closure { delays: true, ..Closure::of(value) })), span)
     }
 
     /// `{ value }`.
@@ -811,6 +813,7 @@ impl Closure {
             is_async: false,
             throws: false,
             trailing: false,
+            delays: false,
             body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(value), span }] },
             symbol: String::new(),
             capture_list: Vec::new(),

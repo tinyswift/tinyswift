@@ -2,7 +2,7 @@
 //! at, and indices. Swift evaluates them in the order they are written, and
 //! before the value.
 
-use crate::ast::{AssignOp, BinOp, Block, Callee, Cond, Expr, ExprKind, Stmt, StmtKind, TryKind, Type};
+use crate::ast::{AssignOp, BinOp, Block, Callee, Cond, Expr, ExprKind, InterpPart, Stmt, StmtKind, TryKind, Type};
 
 /// Whether `e` leads to a part of something, or is a variable.
 pub fn is_path(e: &Expr) -> bool {
@@ -242,4 +242,70 @@ pub fn without_default(target: &mut Expr, op: AssignOp, value: &mut Expr) -> Vec
     out.push(Stmt { kind: StmtKind::If { conds, then: Block { stmts: vec![fill] }, els: None }, span });
     place.kind = ExprKind::ForceUnwrap(Box::new(element));
     out
+}
+
+/// Whether `e` is written out, so that nothing can change what it gives.
+fn is_written(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Nil
+        | ExprKind::ImplicitMember(..)
+        | ExprKind::Closure(_) => true,
+        ExprKind::Str(parts) => parts.iter().all(|p| matches!(p, InterpPart::Lit(_))),
+        ExprKind::Unary(_, x) | ExprKind::Paren(x) => is_written(x),
+        ExprKind::ArrayLit(all) => all.iter().all(is_written),
+        ExprKind::Tuple(all) => all.iter().all(|(l, x)| l.is_none() && is_written(x)),
+        _ => false,
+    }
+}
+
+/// The statements that `(a, _, b) = (1, f(), x)` stands for, where a part of
+/// the value takes its type from the variable that it is for, or a part is
+/// not wanted: `let $part1 = f(); let $part2 = x; a = 1; b = $part2`.
+pub fn apart(target: &Expr, value: &Expr) -> Option<Vec<Stmt>> {
+    let ExprKind::Tuple(to) = &target.kind else { return None };
+    let ignored = |e: &Expr| matches!(&e.kind, ExprKind::Name(n) if n == "_");
+    if to.iter().any(|(l, _)| l.is_some()) {
+        return None;
+    }
+    let from = match &value.kind {
+        ExprKind::Tuple(all) if all.len() == to.len() && all.iter().all(|(l, _)| l.is_none()) => Some(all),
+        _ => None,
+    };
+    let skips = to.iter().any(|(_, t)| ignored(t));
+    if !skips && !from.is_some_and(|all| all.iter().any(|(_, v)| is_written(v))) {
+        return None;
+    }
+    let part = |i: usize| format!("$part{i}");
+    let stmt = |kind| Stmt { kind, span: target.span.to(value.span) };
+    let mut first = Vec::new();
+    let mut then = Vec::new();
+    for (i, (_, t)) in to.iter().enumerate() {
+        let written = from.map(|all| &all[i].1).filter(|v| is_written(v));
+        if let (Some(all), None) = (from, written) {
+            first.push(stmt(StmtKind::VarDecl {
+                mutable: false,
+                name: part(i),
+                name_span: all[i].1.span,
+                ty: None,
+                init: Some(all[i].1.clone()),
+                resolved: Type::Unknown,
+            }));
+        }
+        if !ignored(t) {
+            let value = written.cloned().unwrap_or_else(|| Expr::new(ExprKind::Name(part(i)), value.span));
+            then.push(stmt(match apart(t, &value) {
+                Some(stmts) => StmtKind::Block(Block { stmts }),
+                None => StmtKind::Assign { target: t.clone(), op: AssignOp::Assign, value },
+            }));
+        }
+    }
+    if from.is_none() {
+        let names = to.iter().enumerate().map(|(i, (_, t))| (!ignored(t)).then(|| (part(i), t.span))).collect();
+        first.push(stmt(StmtKind::TupleDecl { mutable: false, names, init: value.clone(), types: Vec::new() }));
+    }
+    first.extend(then);
+    Some(first)
 }

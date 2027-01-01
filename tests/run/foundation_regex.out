@@ -1,0 +1,16 @@
+libfoo.1.so so /usr/local/lib 26
+/usr/local/lib/libfoo.1 /usr/local/lib/libfoo.1.so/x 5
+0 35 3 2
+2 9 3 ann x
+true
+13 9 3 Bob y
+true
+26 9 3 eve z
+true
+é x at ann, y at Bob 😀 z at eve
+a\.b\*c
+true
+bad
+3 true Ann Lee
+7 true
+a big text

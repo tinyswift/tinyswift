@@ -46,7 +46,7 @@ final class Escapes {
             return
         }
         let message = k.isCapture ? "escaping closure captures non-escaping parameter '\(k.name)'"
-        : "using non-escaping parameter '\(k.name)' in a context expecting an '@escaping' closure"
+            : "using non-escaping parameter '\(k.name)' in a context expecting an '@escaping' closure"
         throw CheckError(message: message, at: k.at, end: k.end)
             .noted("declare the parameter as '\(k.name): @escaping ...'")
     }

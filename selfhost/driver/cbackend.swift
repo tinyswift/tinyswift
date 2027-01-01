@@ -666,8 +666,8 @@ final class CBackend {
             lines += [
                 "void ts_lib_start(void) {",
                 noAlloc
-                ? "    static bool started;\n    if (started) return;\n    started = true;"
-                : "    if (ts_base) return;\n    ts_start(0, 0);",
+                    ? "    static bool started;\n    if (started) return;\n    started = true;"
+                    : "    if (ts_base) return;\n    ts_start(0, 0);",
                 "    \(functions[main].symbol)();", "}",
             ]
             for (f, name) in exports {
@@ -1388,4 +1388,5 @@ final class CBackend {
 let cMath = [
     "abs", "labs", "llabs", "sqrt", "floor", "ceil", "trunc", "round", "rint", "fabs", "sin", "cos", "tan", "exp",
     "log", "log2", "log10", "pow", "atan2", "hypot", "fmod", "fmin", "fmax",
+    "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp2", "expm1", "log1p", "cbrt",
 ]

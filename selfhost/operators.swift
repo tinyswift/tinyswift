@@ -152,7 +152,7 @@ struct OperatorTable {
     static let byDefault = 11
 
     var groups: [PrecedenceGroup] = []
-    var operators: [String: Int] = ["~=": 4]
+    var operators: [String: Int] = libraryOperators
     // The types declared inside functions, of all files.
     var localTypes: [LocalType] = []
     // What `@available(*, unavailable)` declares, in all files.
@@ -727,7 +727,7 @@ func firstAny(_ tokens: [Token]) -> Int {
         let t = tokens[k]
         switch t.tok {
         case .ident(let n):
-            if ["Any", "AnyHashable", "is", "Mirror", "dump", "FileManager", "FileHandle", "Pipe", "executableURL"].contains(n) || keyPathNames.contains(n) {
+            if ["Any", "AnyHashable", "is", "Mirror", "dump", "FileManager", "FileHandle", "Pipe", "executableURL", "JSONSerialization", "NSNull", "NSError", "CustomNSError", "CocoaError"].contains(n) || keyPathNames.contains(n) {
                 return t.at
             }
             if n == "as" && k + 1 < tokens.count {
@@ -847,13 +847,15 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
         expandAnyPatterns(&out[f])
     }
     expandLibraryAliases(&out)
+    expandFoundationErrors(&out)
     table.builders = try findBuilders(&out)
     return (out, table)
 }
 
 func checkImplements(_ fix: Fix, _ op: String, _ name: Token, _ found: [FoundOperator]) throws {
     func known(_ f: Fix) -> Bool {
-        return knownOperators(f).contains(op) || (f == .infix && op == "~=")
+        return knownOperators(f).contains(op) || (f == .infix && libraryOperators[op] != nil)
+            || (f == .prefix && op == ".!")
             || found.contains { $0.fix == f && $0.name == op }
     }
     if op == "=" || op == "->" || op == "." || op == "?" {
@@ -865,8 +867,8 @@ func checkImplements(_ fix: Fix, _ op: String, _ name: Token, _ found: [FoundOpe
     let unary = fix == .infix && (known(.prefix) || known(.postfix))
     throw ParseError(
         message: unary
-        ? "unary operator implementation must have a 'prefix' or 'postfix' modifier"
-        : "operator implementation without matching operator declaration", at: name.at, end: name.end)
+            ? "unary operator implementation must have a 'prefix' or 'postfix' modifier"
+            : "operator implementation without matching operator declaration", at: name.at, end: name.end)
 }
 
 // `Base.Member` split at its last dot, or nil without one.

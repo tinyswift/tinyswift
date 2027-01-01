@@ -116,3 +116,56 @@ func __tsCompared<C: SortComparator>(_ comparators: [C], _ a: C.Compared, _ b: C
 func __Array_compare<C: SortComparator>(_ xs: [C], _ a: C.Compared, _ b: C.Compared) -> ComparisonResult {
     return __tsCompared(xs, a, b)
 }
+// Like `KeyPathComparator`.
+struct SortDescriptor<Compared>: SortComparator {
+    let keyPath: PartialKeyPath<Compared>?
+    var order: SortOrder
+    let __compare: (Compared, Compared, SortOrder) -> ComparisonResult
+    init<Value: Comparable>(_ keyPath: KeyPath<Compared, Value>, order: SortOrder = .forward) {
+        let plain: PartialKeyPath<Compared> = keyPath
+        self.keyPath = plain
+        self.order = order
+        let get = keyPath.__get
+        __compare = { (a: Compared, b: Compared, order: SortOrder) in __tsOrdered(get(a), get(b), order) }
+    }
+    init<Value: Comparable>(_ keyPath: KeyPath<Compared, Value?>, order: SortOrder = .forward) {
+        let plain: PartialKeyPath<Compared> = keyPath
+        self.keyPath = plain
+        self.order = order
+        let get = keyPath.__get
+        __compare = { (a: Compared, b: Compared, order: SortOrder) in
+            guard let x = get(a) else {
+                if get(b) == nil {
+                    return .orderedSame
+                }
+                return order == .forward ? .orderedAscending : .orderedDescending
+            }
+            guard let y = get(b) else {
+                return order == .forward ? .orderedDescending : .orderedAscending
+            }
+            return __tsOrdered(x, y, order)
+        }
+    }
+    func compare(_ lhs: Compared, _ rhs: Compared) -> ComparisonResult {
+        return __compare(lhs, rhs, order)
+    }
+    static func == (a: SortDescriptor<Compared>, b: SortDescriptor<Compared>) -> Bool {
+        return a.keyPath == b.keyPath && a.order == b.order
+    }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(keyPath)
+        hasher.combine(order)
+    }
+}
+func __Array_sorted<T>(_ xs: [T], using c: SortDescriptor<T>) -> [T] {
+    return xs.sorted { (a: T, b: T) in c.compare(a, b) == .orderedAscending }
+}
+func __Array_sort<T>(_ xs: inout [T], using c: SortDescriptor<T>) {
+    xs.sort { (a: T, b: T) in c.compare(a, b) == .orderedAscending }
+}
+func __Array_sorted<T>(_ xs: [T], using c: [SortDescriptor<T>]) -> [T] {
+    return xs.sorted { (a: T, b: T) in __tsCompared(c, a, b) == .orderedAscending }
+}
+func __Array_sort<T>(_ xs: inout [T], using c: [SortDescriptor<T>]) {
+    xs.sort { (a: T, b: T) in __tsCompared(c, a, b) == .orderedAscending }
+}

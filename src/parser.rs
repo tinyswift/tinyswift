@@ -39,6 +39,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     wrappers::parameters(&mut tokens, &wrappers);
     crate::any_patterns::expand(&mut tokens);
     crate::library_aliases::expand(&mut tokens);
+    crate::ns_errors::expand(&mut tokens);
     let builders = builders::find(&mut tokens)?;
     let any = find_any(&tokens);
     let codable = tokens.iter().any(|t| crate::sema::CODABLE.contains(&word_of(t)));
@@ -50,8 +51,12 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let key_paths = crate::sema::more::uses_key_paths(&tokens);
     let extras = crate::sema::extras::uses(&tokens);
     let (sets, notifies, counts) = crate::sema::extras::needs(&extras);
+    let codable = codable || extras.contains(&"jsonObjects");
+    let dates = dates || ["dateFormats", "normalForms", "dateIntervals"].iter().any(|s| extras.contains(s));
+    let regex = regex || extras.contains(&"nsRegex");
     let (dispatch, threads) = crate::sema::more::uses_queues(&tokens);
-    let (threads, more, decimals) = (threads || notifies, more || notifies, decimals || counts);
+    let (threads, more, decimals) =
+        (threads || notifies, more || notifies || extras.contains(&"nsStrings"), decimals || counts);
     let (more, more_collections) = (more || mirrors, more_collections || mirrors);
     let task_locals = wrappers::uses_task_locals(&tokens);
     let async_sequences = tokens.iter().any(|t| crate::sema::ASYNC_SEQUENCES.contains(&word_of(t)));
@@ -180,6 +185,11 @@ fn find_any(tokens: &[Token]) -> Option<Span> {
                     | "FileManager"
                     | "FileHandle"
                     | "Pipe"
+                    | "JSONSerialization"
+                    | "NSNull"
+                    | "NSError"
+                    | "CustomNSError"
+                    | "CocoaError"
                     | "executableURL"
             ) =>
         {
@@ -458,7 +468,7 @@ fn access_marks(tokens: &[Token]) -> (HashMap<usize, AccessMark>, Vec<(usize, Sp
     (out, bodies)
 }
 
-fn word_of(t: &Token) -> &str {
+pub(crate) fn word_of(t: &Token) -> &str {
     match &t.tok {
         Tok::Ident(n) => n,
         _ => "",
@@ -490,7 +500,9 @@ fn drop_access_modifiers(tokens: Vec<Token>) -> Vec<Token> {
             && NO_OP_ATTRIBUTES.contains(&a.as_str())
         {
             let mut next = i + 1;
-            if (a == "@inline" || a == "@_spi") && matches!(tokens.get(next).map(|t| &t.tok), Some(Tok::LParen)) {
+            if (a == "@inline" || a == "@_spi")
+                && matches!(tokens.get(next..next + 3), Some([a, _, b]) if a.tok == Tok::LParen && b.tok == Tok::RParen)
+            {
                 next += 3;
             }
             if matches!(out.last().map(|t| &t.tok), Some(Tok::LBrace))
@@ -4475,6 +4487,8 @@ impl Parser {
                 r => wheres.push(r),
             }
         }
+        // What an actor has takes `await` from elsewhere.
+        let mut of_actors = false;
         for i in 0..parents.len() {
             if parents[i].0 == "class" {
                 if i > 0 {
@@ -4484,6 +4498,10 @@ impl Parser {
                     };
                     return Err(Diagnostic::error(parents[i].1, message));
                 }
+                parents[i].0 = "AnyObject".into();
+            }
+            if parents[i].0 == "Actor" && !self.declares_actor_protocol() {
+                of_actors = true;
                 parents[i].0 = "AnyObject".into();
             }
         }
@@ -4541,6 +4559,7 @@ impl Parser {
                 self.end_of_stmt()?;
                 continue;
             }
+            let isolated = of_actors && self.nonisolated_modifier().is_none();
             let start = self.span();
             let is_static = matches!(self.peek(), Tok::Ident(n) if n == "static");
             if is_static {
@@ -4554,7 +4573,7 @@ impl Parser {
                     let mut generics = self.generic_params()?;
                     let mut params = self.params()?;
                     operator_labels(&fname, &mut params)?;
-                    let is_async = self.eat_word("async");
+                    let is_async = self.eat_word("async") || isolated && !is_static;
                     let throws = self.throws_clause()?;
                     let ret = if self.eat(&Tok::Arrow) { Some(self.type_ref()?) } else { None };
                     let requires = self.where_clause(&mut generics, true)?;
@@ -4633,7 +4652,8 @@ impl Parser {
                     let (pname, pspan) = self.ident("property name")?;
                     self.expect(&Tok::Colon, "after property name")?;
                     let ty = self.type_ref()?;
-                    let (settable, effects) = self.required_accessors(pspan, "property")?;
+                    let (settable, mut effects) = self.required_accessors(pspan, "property")?;
+                    effects.is_async |= isolated && !is_static;
                     if effects.any() {
                         let (kind, body) = (FuncKind::Getter, Block::default());
                         let mut f = self.accessor(&pname, pspan, Some(ty), Vec::new(), body, kind, is_static, start);
@@ -4696,6 +4716,11 @@ impl Parser {
             return Err(Diagnostic::error(t.span, message));
         }
         Ok(ProtocolDecl { name, name_span, parents, funcs, props, assoc, primary, wheres })
+    }
+
+    /// Whether the program has a protocol named `Actor`, as `_Concurrency`.
+    fn declares_actor_protocol(&self) -> bool {
+        self.toks.windows(2).any(|w| word_of(&w[0]) == "protocol" && word_of(&w[1]) == "Actor")
     }
 
     /// `{ get }` or `{ get set }` after a requirement declared at `at`:
@@ -5990,7 +6015,11 @@ impl Parser {
                         let (mut target, mut value) = (e, value);
                         crate::places::cover(&mut target, &mut value);
                         let mut stmts = crate::places::without_default(&mut target, op, &mut value);
-                        let kind = StmtKind::Assign { target, op, value };
+                        let apart = if op == AssignOp::Assign { crate::places::apart(&target, &value) } else { None };
+                        let kind = match apart {
+                            Some(stmts) => StmtKind::Block(Block { stmts }),
+                            None => StmtKind::Assign { target, op, value },
+                        };
                         if stmts.is_empty() {
                             kind
                         } else {
@@ -6373,6 +6402,7 @@ impl Parser {
             is_async: false,
             throws: false,
             trailing: false,
+            delays: false,
             body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(body), span }] },
             symbol: String::new(),
             capture_list: Vec::new(),
@@ -6954,6 +6984,7 @@ impl Parser {
             throws,
             is_async,
             trailing: false,
+            delays: false,
             body,
             symbol: String::new(),
             capture_list,
@@ -7307,7 +7338,12 @@ impl Parser {
                         }
                         _ => None,
                     };
-                    elems.push((label, self.expr()?));
+                    // `(a, _) = f()` (see `places::apart`).
+                    if *self.peek() == Tok::Underscore && matches!(self.peek_at(1), Tok::Comma | Tok::RParen) {
+                        elems.push((label, Expr::new(ExprKind::Name("_".into()), self.bump().span)));
+                    } else {
+                        elems.push((label, self.expr()?));
+                    }
                     if !self.eat(&Tok::Comma) {
                         break;
                     }

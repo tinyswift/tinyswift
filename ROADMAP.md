@@ -381,6 +381,15 @@ Status: ✅ done · 🚧 in progress · ⏳ planned
   Not yet: looking behind.
 * ✅ Static members of protocols where `Self` is known (`show(.warning)` for a
   generic parameter, `any P` or `some P`), also generic ones.
+* ✅ More of Foundation: `JSONSerialization` (`src/sema/json_objects.swift`),
+  `NSError` and its relatives (`ns_errors.swift`), `NSRegularExpression`,
+  `NSString` and `NSRange` (`ns_regex.swift`, `ns_strings.swift`),
+  `formatted()` dates and durations.
+* ✅ Built-in types in a program's protocols: `extension Double: Ring {}`
+  where `Ring` asks for `*`, `zero` or `init(_: Int)`, `extension Array:
+  Container {}` (`src/sema/forwarding.rs`).
+* ✅ Names with their module (`Swift.max`, `Foundation.pow`), protocols that
+  only actors conform to.
 * ✅ `RegexBuilder`: `Regex { ... }` with `Capture`, `TryCapture`, `OneOrMore`,
   `ChoiceOf`, `Reference`, `CharacterClass`, `Anchor` and the rest
   (`src/sema/regex_builder.swift`). Not yet: `CustomConsumingRegexComponent`.

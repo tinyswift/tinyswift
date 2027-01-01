@@ -97,8 +97,15 @@ pub(super) const REGEX_NAMES: [&str; 3] = ["Regex", "RegexComponent", "AnyRegexO
 
 /// What shows the parts of values (`mirror.swift`).
 /// What `key_paths.swift` and `comparators.swift` declare.
-pub(crate) const KEY_PATH_NAMES: [&str; 6] =
-    ["PartialKeyPath", "AnyKeyPath", "KeyPathComparator", "SortComparator", "SortOrder", "ComparableComparator"];
+pub(crate) const KEY_PATH_NAMES: [&str; 7] = [
+    "PartialKeyPath",
+    "AnyKeyPath",
+    "KeyPathComparator",
+    "SortDescriptor",
+    "SortComparator",
+    "SortOrder",
+    "ComparableComparator",
+];
 
 const MIRROR_NAMES: [&str; 3] = ["Mirror", "dump", "CustomReflectable"];
 
@@ -212,11 +219,16 @@ impl Checker {
     pub(super) fn print_to(&self, e: &mut Expr) {
         let span = e.span;
         let ExprKind::Call { callee: Callee::Name(n, at), args, .. } = &mut e.kind else { return };
-        if n != "print" || !self.generic_funcs.contains_key("__tsPrintTo") || self.declares("print") {
+        // `Swift.print` where the program has a `print` of its own.
+        let named = n == "__tsSwift_print";
+        if !named && (n != "print" || !self.generic_funcs.contains_key("__tsPrintTo") || self.declares("print")) {
             return;
         }
-        let Some(k) = args.iter().position(|a| a.label.as_deref() == Some("to")) else { return };
-        let stream = args.remove(k).value;
+        let k = args.iter().position(|a| a.label.as_deref() == Some("to"));
+        if k.is_none() && !named {
+            return;
+        }
+        let stream = k.map(|k| args.remove(k).value);
         let mut items = Vec::new();
         let mut rest = Vec::new();
         for a in std::mem::take(args) {
@@ -227,9 +239,9 @@ impl Checker {
                 items.push(Expr::new(ExprKind::Str(vec![InterpPart::Expr(a.value)]), at));
             }
         }
-        *n = "__tsPrintTo".into();
+        *n = if stream.is_some() { "__tsPrintTo" } else { "__tsPrintTexts" }.into();
         let _ = at;
-        args.push(Arg { label: None, value: stream });
+        args.extend(stream.map(|value| Arg { label: None, value }));
         args.push(Arg { label: None, value: Expr::new(ExprKind::ArrayLit(items), span) });
         args.extend(rest);
     }

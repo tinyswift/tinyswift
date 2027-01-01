@@ -126,7 +126,7 @@ pub(super) fn has_member(t: Type, name: &str, foundation: bool) -> bool {
 }
 
 /// Whether the built-in type `t` has a property `name` by itself.
-fn has_property(t: Type, name: &str, foundation: bool) -> bool {
+pub(super) fn has_property(t: Type, name: &str, foundation: bool) -> bool {
     match t {
         Type::Array(_) => matches!(name, "count" | "isEmpty" | "first" | "last" | "span" | "description"),
         Type::Dict(_) => matches!(name, "count" | "isEmpty" | "keys" | "values" | "description"),
@@ -134,13 +134,13 @@ fn has_property(t: Type, name: &str, foundation: bool) -> bool {
         _ if name == "description" => true,
         Type::String => STRING_PROPERTIES.contains(&name) || (name == "capitalized" && foundation),
         Type::Character => CHARACTER_PROPERTIES.contains(&name),
-        Type::Double => DOUBLE_PROPERTIES.contains(&name),
+        Type::Double | Type::Float => DOUBLE_PROPERTIES.contains(&name),
         _ => t.int_info().is_some() && INTEGER_PROPERTIES.contains(&name),
     }
 }
 
 /// Whether the built-in type `t` has a method `name` by itself.
-fn has_method(t: Type, name: &str, foundation: bool) -> bool {
+pub(super) fn has_method(t: Type, name: &str, foundation: bool) -> bool {
     match t {
         Type::String => {
             STRING_METHODS.contains(&name)
@@ -175,9 +175,8 @@ fn has_method(t: Type, name: &str, foundation: bool) -> bool {
         Type::Optional(_) => matches!(name, "map" | "flatMap" | "take"),
         Type::Character => matches!(name, "uppercased" | "lowercased"),
         Type::Bool => name == "toggle",
-        Type::Double => matches!(name, "rounded" | "squareRoot" | "truncatingRemainder"),
-        Type::Int => matches!(name, "isMultiple" | "signum" | "quotientAndRemainder"),
-        _ => false,
+        Type::Double | Type::Float => matches!(name, "rounded" | "squareRoot" | "truncatingRemainder"),
+        _ => t.int_info().is_some() && matches!(name, "isMultiple" | "signum" | "quotientAndRemainder"),
     }
 }
 
@@ -413,68 +412,12 @@ impl Checker {
         self.struct_info(id).builtin.is_some_and(|t| has_method(t, name, self.foundation))
     }
 
-    /// Declares the built-in members of `ty` that the requirements of the
-    /// protocols `all` ask for, for witness tables and `check_requirements`.
-    /// Calls use the built-in ones (see `forwarded`).
-    pub(super) fn forward_requirements(&mut self, ty: &str, methods: &mut Vec<FuncDecl>, all: &[String], span: Span) {
-        // (Which properties and methods there are does not depend on the
-        // type arguments.)
-        let int = Type::Int;
-        let t = match ty {
-            "Array" => Type::array(int),
-            "Dictionary" => Type::dict(int, int),
-            "Optional" => Type::optional(int),
-            _ => extendable(ty).expect("a built-in type"),
-        };
-        let mut new = Vec::new();
-        let me = || Expr::new(ExprKind::SelfRef, span);
-        for p in all {
-            if p == "CustomStringConvertible" && has_property(t, "description", self.foundation) {
-                let string = TypeRef { kind: TypeRefKind::Name("String".into()), span };
-                let text = Expr::new(ExprKind::Member(Box::new(me()), "description".into(), span), span);
-                new.push(forwarder(FuncKind::Getter, "description", Vec::new(), Some(string), text, span));
-            }
-            let Some(d) = self.protocols.get(p) else { continue };
-            for r in d.props.iter().filter(|r| !r.is_static && !r.settable && has_property(t, &r.name, self.foundation))
-            {
-                let value = Expr::new(ExprKind::Member(Box::new(me()), r.name.clone(), span), span);
-                new.push(forwarder(FuncKind::Getter, &r.name, Vec::new(), Some(r.ty.clone()), value, span));
-            }
-            for r in &d.funcs {
-                let simple = r.kind == FuncKind::Normal
-                    && r.generics.is_empty()
-                    && !r.mutating
-                    && !r.params.iter().any(|p| p.inout || p.variadic);
-                if !simple || !has_method(t, &r.name, self.foundation) {
-                    continue;
-                }
-                let args = r
-                    .params
-                    .iter()
-                    .map(|p| Arg { label: p.label.clone(), value: Expr::new(ExprKind::Name(p.name.clone()), span) })
-                    .collect();
-                let callee = Callee::Method(Box::new(me()), r.name.clone(), span);
-                let call = Expr::new(ExprKind::Call { callee, args, target: CallTarget::Unresolved }, span);
-                new.push(forwarder(FuncKind::Normal, &r.name, r.params.clone(), r.ret.clone(), call, span));
-            }
-        }
-        for f in new {
-            let same = |m: &FuncDecl| m.kind == f.kind && m.name == f.name && param_labels(m) == param_labels(&f);
-            if !methods.iter().any(same) {
-                self.forwarded.insert((ty.to_string(), member_key(f.kind, &f.name), param_labels(&f)));
-                methods.push(f);
-            }
-        }
-    }
-
     /// The signature of an extension's member with this key, if there is
     /// one that code at `at` can mean. The library only knows the built-in
     /// members and those that itself adds (to a dictionary).
     fn extension_member(&self, key: &MethodKey, at: Span) -> Option<&FuncSig> {
-        let info = self.struct_info(key.0);
-        let name = info.type_args.as_ref().map_or(&info.name, |(n, _)| n);
         let coding = key.1 == "encode";
-        if self.forwarded.contains(&(name.clone(), key.1.clone(), key.2.clone())) {
+        if self.is_forwarded(key) {
             return None;
         }
         let known = |sig: &&FuncSig| !stdlib::is_library(at) || coding || stdlib::is_library(sig.decl);
@@ -503,9 +446,10 @@ impl Checker {
     /// built-in type `t`.
     pub(super) fn extension_static(&self, t: Type, name: &str, at: Span) -> bool {
         self.extended(t).is_some_and(|id| {
+            let key = (id, member_key(FuncKind::StaticGetter, name), vec![]);
             !stdlib::is_library(at)
                 && (self.statics.contains_key(&(id, name.to_string()))
-                    || self.methods.contains_key(&(id, member_key(FuncKind::StaticGetter, name), vec![])))
+                    || self.methods.contains_key(&key) && !self.is_forwarded(&key))
         })
     }
 
@@ -623,6 +567,11 @@ impl Checker {
         }
         let mut trial = e.clone();
         let Ok(t) = self.user_subscript(&mut trial, id) else { return Ok(None) };
+        if let ExprKind::Call { target: CallTarget::Method { symbol, .. } | CallTarget::Func(symbol), .. } = &trial.kind
+            && self.methods.iter().any(|(k, f)| k.0 == id && f.symbol == *symbol && self.is_forwarded(k))
+        {
+            return Ok(None);
+        }
         *e = trial;
         Ok(Some(t))
     }
@@ -679,6 +628,7 @@ impl Checker {
         let fits = |f: &FuncDecl| {
             let defaults: Vec<Option<Expr>> = f.params.iter().map(|p| p.default.clone()).collect();
             f.kind == FuncKind::Init
+                && !self.forwarded.contains(&(name.to_string(), member_key(f.kind, &f.name), param_labels(f)))
                 && fill_defaults(&param_labels(f), &defaults, &param_passing(f), &mut args.to_vec())
         };
         if library_means_builtin(args, at) || !s.methods.iter().any(fits) || self.lookup(name).is_some() {
@@ -707,7 +657,8 @@ impl Checker {
         let mut labels: Vec<Option<String>> = args.iter().map(|a| a.label.clone()).collect();
         let name = self.init_name(id, &labels, at.start);
         self.fill_member_defaults(id, &name, &mut args, &mut labels);
-        let Some(sig) = self.methods.get(&(id, name, labels.clone())).cloned() else { return false };
+        let key = (id, name, labels.clone());
+        let Some(sig) = self.methods.get(&key).filter(|_| !self.is_forwarded(&key)).cloned() else { return false };
         // `Int(x)` is a built-in initializer, too.
         labels != [None] || self.check_args(&mut args, &sig).is_ok()
     }
@@ -718,37 +669,6 @@ impl Checker {
 /// `x.encode(to: encoder)` (and `s.write(text)`, which is no built-in one).
 fn library_means_builtin(args: &[Arg], at: Span) -> bool {
     stdlib::is_library(at) && !matches!(args, [Arg { label: Some(l), .. }] if l == "from" || l == "to")
-}
-
-/// A member that is `value`.
-fn forwarder(
-    kind: FuncKind,
-    name: &str,
-    params: Vec<Param>,
-    ret: Option<TypeRef>,
-    value: Expr,
-    span: Span,
-) -> FuncDecl {
-    let value = if ret.is_some() { StmtKind::Return(Some(value)) } else { StmtKind::Expr(value) };
-    FuncDecl {
-        body_end: None,
-        is_override: false,
-        consuming: false,
-        throws: None,
-        extern_c: None,
-        is_async: false,
-        mutating: false,
-        kind,
-        symbol: String::new(),
-        name: name.to_string(),
-        name_span: span,
-        generics: Vec::new(),
-        requires: Vec::new(),
-        params,
-        ret,
-        body: Block { stmts: vec![Stmt { kind: value, span }] },
-        span,
-    }
 }
 
 /// How control can leave a block with `self` not given a value yet.

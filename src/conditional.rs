@@ -74,6 +74,16 @@ impl Conditions {
         self.arch == "wasm32"
     }
 
+    /// The module that Swift has for C's library.
+    fn c_module(&self) -> &str {
+        match self.os.as_str() {
+            "Linux" => "Glibc",
+            "macOS" => "Darwin",
+            "WASI" => "WASILibc",
+            _ => "",
+        }
+    }
+
     /// Whether addresses have 32 bits.
     fn has_small_pointers(&self) -> bool {
         ["wasm32", "arm", "armv7", "armv7em", "riscv32"].contains(&self.arch.as_str())
@@ -94,6 +104,21 @@ struct Open {
 /// Drops the directives and the branches not taken. `modules` are the
 /// modules `import` may name besides the library's.
 pub fn resolve(tokens: Vec<Token>, conditions: &Conditions, modules: &[String]) -> Result<Vec<Token>> {
+    let mut tokens = chosen(tokens, conditions, modules)?;
+    // `import Glibc`: what is known of C's library comes with Foundation.
+    for i in 1..tokens.len() {
+        if matches!(&tokens[i].tok, Tok::Ident(n) if n == conditions.c_module() && !modules.contains(n))
+            && matches!(&tokens[i - 1].tok, Tok::Ident(n) if n == "import")
+        {
+            tokens[i].tok = Tok::Ident("Foundation".into());
+        }
+    }
+    crate::module_names::expand(&mut tokens, conditions.c_module(), modules);
+    Ok(tokens)
+}
+
+/// The tokens of the branches that are taken.
+fn chosen(tokens: Vec<Token>, conditions: &Conditions, modules: &[String]) -> Result<Vec<Token>> {
     if !tokens.iter().any(|t| directive(t).is_some()) {
         return Ok(tokens);
     }
@@ -244,7 +269,9 @@ impl Condition<'_> {
                     "_endian" => arg == "little",
                     "_pointerBitWidth" => arg == if self.conditions.has_small_pointers() { "_32" } else { "_64" },
                     "canImport" => {
-                        crate::parser::LIBRARY_MODULES.contains(&arg.as_str()) || self.modules.contains(&arg)
+                        crate::parser::LIBRARY_MODULES.contains(&arg.as_str())
+                            || arg == self.conditions.c_module()
+                            || self.modules.contains(&arg)
                     }
                     _ => false,
                 }

@@ -772,7 +772,28 @@ The conformances are synthesized at compile time (no reflection), so
 encoding is plain generated code on every backend. A `CodingKeys` enum
 renames or leaves out properties, and `encode(to:)` and `init(from:)` can be
 written by hand with keyed, unkeyed and single value containers. Not yet:
-`userInfo`, strategies for dates and data, and other formats than JSON.
+`userInfo` and other formats than JSON. `JSONSerialization` reads and writes
+JSON of any shape as dictionaries, arrays, numbers and texts.
+
+### Vectors
+
+`SIMD2` to `SIMD64` hold numbers that are calculated with together:
+`SIMD4<Float>(1, 2, 3, 4) * 2`, `a .< b` (a `SIMDMask`), `sum()`,
+`replacing(with:where:)` and the rest of Swift's members. They are plain
+structs here: LLVM makes vector instructions of them where it can.
+
+### More of Foundation
+
+`NSError`, `CustomNSError` and `CocoaError`, `NSRegularExpression`,
+`NSString` and `NSRange` (counted in UTF-16, as in Swift), and `formatted()`
+dates and durations work as in Foundation. So do texts without accents
+(`folding`, normal forms, `localizedStandardContains`), searches with
+`.regularExpression`, `Scanner`, `DateInterval`, `SortDescriptor`, and the signs,
+significant digits and short forms of formatted numbers. `import Glibc` and
+`import Darwin`
+give the functions of C's library that `import Foundation` gives. C's
+functions on numbers (`pow`, `sin`, `cbrt` ...) work for `Double` and `Float`,
+in WebAssembly too, where tinyswift has its own.
 
 These are the first parts of the standard library, written in Swift
 (`src/sema/stdlib.rs`); a program's own declaration of the same name takes

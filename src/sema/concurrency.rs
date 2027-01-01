@@ -2061,6 +2061,7 @@ impl Checker {
             throws,
             is_async: true,
             trailing: false,
+            delays: false,
             body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(value), span }] },
             symbol: String::new(),
             capture_list: Vec::new(),

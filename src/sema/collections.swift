@@ -99,6 +99,14 @@ struct DefaultIndices<Elements: Collection>: Sequence, IteratorProtocol {
     var isEmpty: Bool {
         return __position == __elements.endIndex
     }
+    var first: Elements.Index? {
+        return __position == __elements.endIndex ? nil : __position
+    }
+}
+extension DefaultIndices where Elements: BidirectionalCollection {
+    var last: Elements.Index? {
+        return __position == __elements.endIndex ? nil : __elements.index(before: __elements.endIndex)
+    }
 }
 extension Collection {
     func makeIterator() -> IndexingIterator<Self> {

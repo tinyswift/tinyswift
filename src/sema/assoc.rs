@@ -164,6 +164,21 @@ impl Checker {
         Err(Diagnostic::error(span, format!("'{member}' is not a member type of '{base}'")))
     }
 
+    /// Whether `member` of the instance `t` of the program's generic type `n`
+    /// is a parameter of that and no associated type: `Box<Int>.T`.
+    pub(super) fn only_parameter(&self, n: &str, t: Type, member: &str, at: Span) -> bool {
+        let generics = match self.generic_types.get(n) {
+            Some(Item::Struct(d)) => &d.generics,
+            Some(Item::Enum(d)) => &d.generics,
+            _ => return false,
+        };
+        if stdlib::is_library(at) || !generics.iter().any(|g| g.name == member) {
+            return false;
+        }
+        let mut with = self.protocols.iter().filter(|(_, d)| d.assoc.iter().any(|a| a.name == member));
+        !with.any(|(p, _)| self.conforms_to(t, p)) && !(member == "Element" && self.conforms_to(t, "Sequence"))
+    }
+
     /// The type that `id` binds to the associated type (or alias) `member`.
     pub(super) fn assoc_binding(&mut self, id: StructId, member: &str) -> Result<Option<Type>> {
         let own = self.nominal_type(id);

@@ -71,7 +71,6 @@ test/Constraints/conditionally_defined_types.swift:43  # accepts: the requiremen
 test/Constraints/conditionally_defined_types.swift:44  # accepts: the requirements of the constrained extension that a nested type or alias is in
 test/Constraints/conditionally_defined_types.swift:45  # accepts: the requirements of the constrained extension that a nested type or alias is in
 test/Constraints/conditionally_defined_types.swift:46  # accepts: the requirements of the constrained extension that a nested type or alias is in
-test/Constraints/conditionally_defined_types.swift:52  # accepts: the requirements of the constrained extension that a nested type or alias is in
 test/Constraints/conditionally_defined_types.swift:77  # accepts: the requirements of the constrained extension that a nested type or alias is in
 test/Constraints/conditionally_defined_types.swift:78  # accepts: the requirements of the constrained extension that a nested type or alias is in
 test/Constraints/conditionally_defined_types.swift:79  # accepts: the requirements of the constrained extension that a nested type or alias is in
@@ -80,7 +79,6 @@ test/Constraints/conditionally_defined_types.swift:81  # accepts: the requiremen
 test/Constraints/conditionally_defined_types.swift:82  # accepts: the requirements of the constrained extension that a nested type or alias is in
 test/Constraints/conditionally_defined_types.swift:83  # accepts: the requirements of the constrained extension that a nested type or alias is in
 test/Constraints/conditionally_defined_types.swift:84  # accepts: the requirements of the constrained extension that a nested type or alias is in
-test/Constraints/conditionally_defined_types.swift:88  # accepts: the requirements of the constrained extension that a nested type or alias is in
 test/Constraints/diag_ambiguities.swift:100  # accepts: ambiguous use of 'ambiguous'
 test/Constraints/diag_ambiguities.swift:35  # accepts: ambiguous use of 'rdar29691909_callee' (the one without a conversion of the argument is chosen)
 test/Constraints/diag_ambiguities.swift:68  # accepts: ambiguous use of 'itemType'
@@ -123,6 +121,7 @@ test/Generics/variadic_generic_types.swift:14  # accepts: enums cannot declare a
 test/Generics/variadic_generic_types.swift:22  # accepts: cannot inherit from a class with a type pack
 test/IRGen/meta_meta_type.swift  # the type of a type is shown without the name of its module
 test/IRGen/retrofitted-noncopyable-types-and-external-conformance-extensions.swift  # an optional that conforms itself is not found by 'as?' in generic code, which looks at what it holds
+test/ImportResolution/disable-implicit-concurrency-module-import.swift:5  # accepts: needs the option that leaves out the module of `Actor`
 test/Interpreter/archetype_casts.swift  # `self` in a protocol extension's method, given to a generic function, has the type of the class that conforms, not of its subclass
 test/Interpreter/generalized_accessors.swift  # a change through '_modify' reads the property first
 test/Interpreter/moveonly_address_maximize.swift  # a value consumed on one path only is destroyed at the end of the scope on the others, in Swift where the paths join

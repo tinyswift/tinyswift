@@ -974,8 +974,8 @@ extension Parser {
         }
         if isPunct("{") && !token().newlineBefore {
             let message = observed()
-            ? "a property wrapper on a variable with observers is not supported yet"
-            : "property wrapper cannot be applied to a computed property"
+                ? "a property wrapper on a variable with observers is not supported yet"
+                : "property wrapper cannot be applied to a computed property"
             throw ParseError(message: message, at: v.at, end: v.end)
         }
         if isPunct(",") {

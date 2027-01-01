@@ -4,11 +4,19 @@
 extension Checker {
     // `print(a, b, to: &stream)` as a call of the library's `__tsPrintTo`.
     mutating func printTo(_ e: Expr) throws -> Ty? {
-        guard case .call(.name("print"), let args) = e.kind, args.contains(where: { $0.label == "to" }),
-            libraryFuncs["__tsPrintTo"] != nil || genericFuncs.contains(where: { $0.name == "__tsPrintTo" }),
-            !funcs.contains(where: { $0.name == "print" }), !genericFuncs.contains(where: { $0.name == "print" })
-        else {
+        guard case .call(.name(let called), let args) = e.kind else {
             return nil
+        }
+        // `Swift.print` where the program has a `print` of its own.
+        let named = called == "__tsSwift_print"
+        let streams = args.contains(where: { $0.label == "to" })
+        if !named {
+            guard called == "print", streams,
+                libraryFuncs["__tsPrintTo"] != nil || genericFuncs.contains(where: { $0.name == "__tsPrintTo" }),
+                !funcs.contains(where: { $0.name == "print" }), !genericFuncs.contains(where: { $0.name == "print" })
+            else {
+                return nil
+            }
         }
         var stream: [Arg] = []
         var items: [Expr] = []
@@ -23,7 +31,7 @@ extension Checker {
             }
         }
         stream.append(unlabeled(Expr.array(items).placed(like: e)))
-        return try redirectValue(.name("__tsPrintTo"), stream + rest, nil)
+        return try redirectValue(.name(streams ? "__tsPrintTo" : "__tsPrintTexts"), stream + rest, nil)
     }
 
     // An `AnyHashable` keeps a value of type `t` as an `Any`, and compares it

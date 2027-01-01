@@ -241,6 +241,8 @@ struct Closure {
     var isAsync = false
     // Written after the call's parentheses: `f(x) { ... }`.
     var trailing = false
+    // The argument of an `@autoclosure` parameter.
+    var delays = false
     // `[x, y = e]`: values copied when the closure is made.
     var captureNames: [String] = []
     var captureValues: [Expr] = []
@@ -254,7 +256,9 @@ let keyPathName = "__tsKeyPath"
 // The closure that an `@autoclosure` parameter gets for `value`.
 func delayed(_ value: Expr) -> Expr {
     let body = Stmt(kind: .expr(value), at: value.at, end: value.end)
-    return Expr.closure(Closure(params: [], implicitParams: true, ret: nil, body: [body])).placed(like: value)
+    var closure = Closure(params: [], implicitParams: true, ret: nil, body: [body])
+    closure.delays = true
+    return Expr.closure(closure).placed(like: value)
 }
 
 // The operators that make a statement an assignment.
@@ -616,7 +620,8 @@ let moreCollectionNames = ["KeyValuePairs", "ContiguousArray", "CollectionOfOne"
 // What shows the parts of values (`mirror.swift`).
 // What `key_paths.swift` and `comparators.swift` declare.
 let keyPathNames = [
-    "PartialKeyPath", "AnyKeyPath", "KeyPathComparator", "SortComparator", "SortOrder", "ComparableComparator",
+    "PartialKeyPath", "AnyKeyPath", "KeyPathComparator", "SortDescriptor", "SortComparator", "SortOrder",
+    "ComparableComparator",
 ]
 let mirrorNames = ["Mirror", "dump", "CustomReflectable"]
 let dateNames = ["TimeZone", "Calendar", "DateComponents", "DateFormatter", "Locale"]
@@ -1491,13 +1496,17 @@ func parseTokens(
             }
         }
         file.extras = extraSections(tokens)
+        file.dates = file.dates || file.extras.contains("dateFormats") || file.extras.contains("normalForms")
+            || file.extras.contains("dateIntervals")
+        file.regex = file.regex || file.extras.contains("nsRegex")
+        file.codable = file.codable || file.extras.contains("jsonObjects")
         file.collections = file.collections || file.extras.contains("indexSets") || file.extras.contains("searching")
-        file.more = file.more || file.extras.contains("notifications")
+        file.more = file.more || file.extras.contains("notifications") || file.extras.contains("nsStrings")
         file.threads = file.threads || file.extras.contains("notifications")
         file.decimals = file.decimals || file.extras.contains("byteCounts")
         file.taskLocals = usesTaskLocals(tokens)
         file.sendableNames = sendableNames(tokens)
-        file.regex = usesRegex(tokens) || importsRegexBuilder(tokens)
+        file.regex = file.regex || usesRegex(tokens) || importsRegexBuilder(tokens)
         file.collections = file.collections || file.regex || file.moreCollections || file.buffers || (importsFoundation && namesData)
         return file
     } catch let e as ParseError {
@@ -1672,7 +1681,9 @@ func dropAccessModifiers(_ tokens: [Token]) -> [Token] {
         // its `in` too).
         if noOpAttributes.contains(modifier) {
             var next = i + 1
-            if (modifier == "@inline" || modifier == "@_spi") && next < tokens.count && isPunctToken(tokens[next], "(") {
+            if (modifier == "@inline" || modifier == "@_spi") && next + 2 < tokens.count && isPunctToken(tokens[next], "("),
+                isPunctToken(tokens[next + 2], ")")
+            {
                 next += 3
             }
             if let last = out.last, isPunctToken(last, "{"), next < tokens.count, isPunctToken(tokens[next], "in") {
@@ -3708,7 +3719,13 @@ struct Parser {
                     _ = bump()
                 }
                 labels.append(label)
-                elems.append(try expr())
+                // `(a, _) = f()` (see `apart`).
+                if isPunct("_") && (isPunctAt(1, ",") || isPunctAt(1, ")")) {
+                    _ = bump()
+                    elems.append(Expr.name("_").placed(lastPlace(), end: lastEnd()))
+                } else {
+                    elems.append(try expr())
+                }
                 if !eat(",") {
                     break
                 }
@@ -5201,10 +5218,22 @@ struct Parser {
             if k > 0 {
                 throw ParseError(
                     message: parents[0] == "AnyObject"
-                    ? "redundant 'class' requirement": "'class' must come first in the requirement list",
+                        ? "redundant 'class' requirement" : "'class' must come first in the requirement list",
                     at: parentsAt[k])
             }
             parents[k] = "AnyObject"
+        }
+        // What an actor has takes `await` from elsewhere.
+        var ofActors = false
+        if let k = parents.firstIndex(of: "Actor") {
+            var own = false
+            for i in 1..<toks.count where identText(toks[i]) == "Actor" && identText(toks[i - 1]) == "protocol" {
+                own = true
+            }
+            if !own {
+                parents[k] = "AnyObject"
+                ofActors = true
+            }
         }
         try expect("{", "to start protocol body")
         var funcs: [FuncDecl] = []
@@ -5269,6 +5298,7 @@ struct Parser {
                 try endOfStmt()
                 continue
             }
+            let free = ofActors && eatIdent("nonisolated")
             let isStatic = isIdent("static")
             if isStatic {
                 _ = bump()
@@ -5280,10 +5310,7 @@ struct Parser {
                 let place = nameAt
                 var generics = try genericParams()
                 var params = try operandsOf(fname, try funcParams())
-                let isAsync = isIdent("async")
-                if isAsync {
-                    _ = bump()
-                }
+                let isAsync = eatIdent("async") || ofActors && !free && !isStatic
                 let (throwing, throwsType) = try throwsClause()
                 var ret: TypeRef? = nil
                 if eat("->") {
@@ -5337,7 +5364,10 @@ struct Parser {
                 let place = nameAt
                 try expect(":", "after property name")
                 let ty = try typeRef()
-                let (settable, effects) = try requiredAccessors(place, "property")
+                var (settable, effects) = try requiredAccessors(place, "property")
+                if ofActors && !free && !isStatic {
+                    effects.isAsync = true
+                }
                 if effects.any() {
                     var f = accessorDecl(pname, ty, [], [], isStatic ? "staticGetter" : "getter", place, place)
                     effects.put(&f)
@@ -5441,8 +5471,8 @@ struct Parser {
         let named = what == "subscript" ? "subscript" : settable ? "variable" : "property"
         throw ParseError(
             message: settable
-            ? "\(named) with a setter must also have a getter"
-            : "\(named) in protocol must have explicit { get } or { get set } specifier", at: place)
+                ? "\(named) with a setter must also have a getter"
+                : "\(named) in protocol must have explicit { get } or { get set } specifier", at: place)
     }
 
     // `async` and `throws` after `get`.
@@ -7590,7 +7620,11 @@ struct Parser {
                 let value = try expr()
                 var (target, covered) = covering(e, value)
                 var first = withoutDefault(&target, op, &covered)
-                s = .assign(target, op, covered)
+                if op == "=", let parts = apart(target, covered) {
+                    s = .block(parts)
+                } else {
+                    s = .assign(target, op, covered)
+                }
                 if !first.isEmpty {
                     first.append(s.placed(start, end: lastEnd()))
                     s = .block(first)

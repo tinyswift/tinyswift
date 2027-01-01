@@ -826,10 +826,13 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 74] = [
+const CHECKER: [&str; 77] = [
     "lexer.swift",
     "localtypes.swift",
     "captured.swift",
+    "forwarding.swift",
+    "modulenames.swift",
+    "nserrors.swift",
     "closuretypes.swift",
     "fallthrough.swift",
     "observers.swift",
@@ -2152,6 +2155,8 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
             "tokenrules.swift",
             "localtypes.swift",
             "captured.swift",
+            "modulenames.swift",
+            "nserrors.swift",
             "closuretypes.swift",
             "fallthrough.swift",
             "observers.swift",

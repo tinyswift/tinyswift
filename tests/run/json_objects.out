@@ -1,0 +1,27 @@
+3 true true
+2 Wash 2 2.5 -1
+1.0 ["home"]
+{"a":"x\/y","b":[1,2.5,true,null]}
+{
+  "items" : [
+    {
+      "id" : 1,
+      "tags" : [
+        "home"
+      ],
+      "title" : "Wash"
+    },
+    {
+      "id" : 2,
+      "title" : "Co/de",
+      "w" : 2.5
+    }
+  ],
+  "next" : null,
+  "ok" : true
+}
+true false
+bad
+[1, 2]
+double 2.5
+6

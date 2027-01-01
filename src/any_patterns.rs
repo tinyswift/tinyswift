@@ -67,8 +67,10 @@ pub fn bindings(b: &Block) -> usize {
 
 /// Rewrites the patterns of this kind in `tokens`.
 pub fn expand(tokens: &mut Vec<Token>) {
-    // An `Any` that holds an optional (`x as Any`) matches what that holds.
-    let of_optionals = tokens.windows(2).any(|t| word(t.first()) == "as" && word(t.get(1)) == "Any");
+    // An `Any` that holds an optional (`x as Any`) matches what that holds,
+    // and a number in JSON is of every type of numbers.
+    let of_optionals = tokens.windows(2).any(|t| word(t.first()) == "as" && word(t.get(1)) == "Any")
+        || tokens.iter().any(|t| word(Some(t)) == "JSONSerialization");
     let mut k = 0;
     while k + 3 < tokens.len() {
         let is_catch = word(tokens.get(k)) == "catch";

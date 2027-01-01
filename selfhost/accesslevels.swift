@@ -312,7 +312,7 @@ final class AccessRules {
         let mark = self.mark(at)
         if mark.explicit {
             return mark.level == .ownType
-            ? "cannot be declared in this context": "cannot be declared \(mark.level.word)"
+                ? "cannot be declared in this context" : "cannot be declared \(mark.level.word)"
         }
         if scope.rank <= 1 && owner(at).isEmpty {
             return "must be declared private or fileprivate"

@@ -270,7 +270,7 @@ func __tsTruncatingRemainder(_ x: Double, dividingBy y: Double) -> Double {
         }
         r = r - m
     }
-    return x < 0 ? -r : r
+    return x < 0 ? -r : x == 0 ? x : r
 }
 func __tsIsNaN(_ x: Double) -> Bool {
     return x != x
@@ -2754,6 +2754,8 @@ const FOUNDATION: &str = r#"@_extern(c) func floor(_ x: Double) -> Double
 @_extern(c) func round(_ x: Double) -> Double
 @_extern(c) func trunc(_ x: Double) -> Double
 @_extern(c) func sqrt(_ x: Double) -> Double
+// (For WebAssembly they are in `wasm_math.swift`.)
+#if !os(WASI)
 @_extern(c) func pow(_ x: Double, _ y: Double) -> Double
 @_extern(c) func exp(_ x: Double) -> Double
 @_extern(c) func log(_ x: Double) -> Double
@@ -2765,6 +2767,7 @@ const FOUNDATION: &str = r#"@_extern(c) func floor(_ x: Double) -> Double
 @_extern(c) func atan2(_ y: Double, _ x: Double) -> Double
 @_extern(c) func hypot(_ x: Double, _ y: Double) -> Double
 @_extern(c) func fmod(_ x: Double, _ y: Double) -> Double
+#endif
 struct CharacterSet: Equatable, Sendable {
     // Which of the sets below, or none (-1).
     let _kind: Int
@@ -2777,6 +2780,13 @@ struct CharacterSet: Equatable, Sendable {
     }
     init(_kind: Int) {
         self._kind = _kind
+    }
+    static func __fromArrayLiteral(_ all: [Unicode.Scalar]) -> CharacterSet {
+        var out = CharacterSet()
+        for u in all {
+            out.insert(u)
+        }
+        return out
     }
     init(charactersIn string: String) {
         _kind = -1
@@ -2856,7 +2866,7 @@ struct CharacterSet: Equatable, Sendable {
         self = union(other)
     }
     mutating func insert(charactersIn string: String) {
-        if _inverted {
+        if _inverted || _kind != -1 {
             self = union(CharacterSet(charactersIn: string))
             return
         }
@@ -2872,6 +2882,15 @@ struct CharacterSet: Equatable, Sendable {
     }
     mutating func insert(_ scalar: Unicode.Scalar) {
         insert(charactersIn: String(Character(scalar)))
+    }
+    mutating func remove(_ scalar: Unicode.Scalar) {
+        remove(charactersIn: String(Character(scalar)))
+    }
+    mutating func formIntersection(_ other: CharacterSet) {
+        self = intersection(other)
+    }
+    mutating func invert() {
+        self = inverted
     }
     mutating func remove(charactersIn string: String) {
         self = subtracting(CharacterSet(charactersIn: string))
@@ -2983,20 +3002,27 @@ func __tsStrComponents(_ s: String, separatedBy separator: String) -> [String] {
     out.append(current)
     return out
 }
+func __tsStrComponentsSet(_ s: String, separatedBy separators: CharacterSet) -> [String] {
+    var out: [String] = []
+    var current = ""
+    for c in s {
+        if separators.__has(c) {
+            out.append(current)
+            current = ""
+            if c == "\r\n" {
+                // (Both of its scalars end a part.)
+                out.append(current)
+            }
+        } else {
+            current.append(c)
+        }
+    }
+    out.append(current)
+    return out
+}
 extension String {
     func components(separatedBy separators: CharacterSet) -> [String] {
-        var out: [String] = []
-        var current = ""
-        for c in self {
-            if separators.__has(c) {
-                out.append(current)
-                current = ""
-            } else {
-                current.append(c)
-            }
-        }
-        out.append(current)
-        return out
+        return __tsStrComponentsSet(self, separatedBy: separators)
     }
 }
 struct __FoundationError: Error {
@@ -3649,7 +3675,8 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     let integers = &super::constraints::NUMBER_PROTOCOLS[3..];
     let numbers = extends(program, integers) && !super::constraints::NUMBER_PROTOCOLS.iter().any(|p| own.contains(*p));
     let strides = numbers || conforms_to(program, &["Strideable"]) && !own.contains("Strideable");
-    if decimals || strides || conforms_to(program, &["AdditiveArithmetic", "Numeric", "SignedNumeric"]) {
+    let vectors = program.extras.contains(&"simd");
+    if decimals || strides || vectors || conforms_to(program, &["AdditiveArithmetic", "Numeric", "SignedNumeric"]) {
         sources.push(ARITHMETIC);
     }
     if strides {

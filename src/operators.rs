@@ -78,6 +78,25 @@ const INFIX: [&str; 43] = [
 const PREFIX: [&str; 8] = ["+", "-", "!", "~", "&", "..<", "...", "."];
 const POSTFIX: [&str; 4] = ["!", "?", "...", "."];
 
+/// Operators that Swift's library declares, and their groups: of patterns,
+/// and of the vectors and masks in `simd.swift`. (`.!` stands before.)
+const LIBRARY: [(&str, usize); 14] = [
+    ("~=", 4),
+    (".<", 4),
+    (".<=", 4),
+    (".>", 4),
+    (".>=", 4),
+    (".==", 4),
+    (".!=", 4),
+    (".&", 9),
+    (".|", 8),
+    (".^", 8),
+    (".&=", 0),
+    (".|=", 0),
+    (".^=", 0),
+    (".!", DEFAULT),
+];
+
 /// The operators that the lexer does not know by itself.
 #[derive(Clone, Default)]
 pub struct Declared {
@@ -88,9 +107,12 @@ impl Declared {
     /// Looks for `infix operator +++` and the like in `text`.
     pub fn scan(text: &str) -> Declared {
         let mut all = HashSet::new();
-        // Swift declares this one.
-        if text.contains("~=") {
-            all.insert((Fix::Infix, "~=".to_string()));
+        let bytes = text.as_bytes();
+        let dotted = bytes.windows(3).any(|w| w[0] != b'.' && w[1] == b'.' && b"<>=!&|^".contains(&w[2]));
+        for (op, _) in LIBRARY {
+            if if op == "~=" { text.contains(op) } else { dotted } {
+                all.insert((if op == ".!" { Fix::Prefix } else { Fix::Infix }, op.to_string()));
+            }
         }
         for (at, word) in text.match_indices("operator") {
             let before = text[..at].trim_end_matches([' ', '\t']);
@@ -217,7 +239,7 @@ impl Default for Table {
             level: 2 * STEP + STEP / 2,
             above: HashSet::from([0, 1]),
         });
-        Table { groups, operators: HashMap::from([("~=".to_string(), 4)]) }
+        Table { groups, operators: LIBRARY.iter().map(|(op, group)| (op.to_string(), *group)).collect() }
     }
 }
 
@@ -480,7 +502,7 @@ fn check(tokens: &[Token], found: &[Found]) -> Result<()> {
                 Fix::Postfix => &POSTFIX,
             };
             own.contains(&op.as_str())
-                || f == Fix::Infix && op == "~="
+                || LIBRARY.iter().any(|(n, _)| n == op) && (f == Fix::Prefix) == (op == ".!")
                 || found.iter().any(|(g, o, ..)| *g == f && o == op)
         };
         if known(*fix) {

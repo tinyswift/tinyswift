@@ -1,0 +1,7 @@
+true false
+a b c 
+false 1 2
+2 false
+Pair<Double>(a: 1.0, b: 2.5) Pair<Double>(a: 0.5, b: 2.0) Pair<UInt8>(a: 3, b: 7) Pair<Int>(a: 1, b: 2)
+5 true 3
+[9, 1, 2, 0, 1]
