@@ -226,6 +226,24 @@ extension Checker {
         return some
     }
 
+    // Meets the requirement `name`, a `__wN`, for the type `t` after the
+    // check: for a cast in a method of the library, which is not checked.
+    mutating func lateWitness(_ name: String, _ t: Ty) throws {
+        guard name.hasPrefix("__w"), let n = Int(name.dropFirst(3)), n < erased.opened.count, openedWitness(name, t) == nil
+        else {
+            return
+        }
+        let o = erased.opened[n]
+        guard (erased.held[display(o.any)] ?? []).contains(where: { same($0, t) }) else {
+            return
+        }
+        var bound = o.names
+        bound["__X"] = t
+        try instantiateExtended(t)
+        let sig = try instance(o.decl, bound, nil, noPlace)
+        erased.opened[n].done.append((t, sig.symbol))
+    }
+
     // The function that meets the requirement `name`, a `__wN`, for a value
     // of the type `t` or a superclass of it.
     func openedWitness(_ name: String, _ t: Ty) -> String? {
@@ -270,7 +288,7 @@ extension Checker {
     mutating func covariant(_ t: TypeRef, _ any: [String]) -> Ty? {
         switch t.kind {
         case .name("Self"):
-            return .existential(any)
+            return classHeld(any) ?? .existential(any)
         case .name(let n):
             let plain = n.hasPrefix("Self.") ? String(n.dropFirst(5)) : n
             if let q = assocBound(plain, any) {
@@ -318,7 +336,7 @@ extension Checker {
             out += (protocols[p]?.funcs ?? []).filter { isNamed($0.name, name) }
         }
         for p in ps {
-            out += (protoMembers[p] ?? []).filter { isNamed($0.name, name) }
+            out += (protoMembers[p] ?? []).filter { isNamed($0.name, name) } + classTypeMembers(p, name)
         }
         let bounds = writtenBounds(any)
         return bounds.isEmpty ? out : out.map { withBounds($0, bounds) }
@@ -336,6 +354,11 @@ extension Checker {
                     return r
                 }
                 first = first ?? r
+            }
+        }
+        if first == nil && ofType {
+            for p in protocolClosure(any) {
+                first = first ?? classTypeProperty(p, name)
             }
         }
         return first
@@ -412,7 +435,7 @@ extension Checker {
             doing.inouts.append(p.isInout)
         }
         if kind == "init" {
-            doing.ret = .existential(any)
+            doing.ret = classHeld(any) ?? .existential(any)
         } else if let s = instance {
             doing.ret = s.ret
         } else if let r = f.ret {

@@ -856,6 +856,8 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
     });
     for item in program.items.iter().chain(&library) {
         let (name, span, generics, methods): (&str, Span, &[GenericParam], &[FuncDecl]) = match item {
+            // (What `captured` adds can be of any type.)
+            Item::Func(f) if f.generics.iter().any(|g| g.name.starts_with(crate::captured::TYPE)) => continue,
             Item::Func(f) if !f.generics.is_empty() => {
                 let before = maker.numbers;
                 if let Some(map) = maker.parameters(&f.generics, &[], &[], &signature(f)) {

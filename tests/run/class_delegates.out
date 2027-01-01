@@ -1,0 +1,10 @@
+will 3
+main [OK]Button(3) was 0
+button did 0 3
+will 3
+button did 3 3
+["[OK]Button(3)", "View(0)"] view-3 main 1 0
+["view", "button"] [?]Button(0) 1
+OK
+bye main 2
+Woof

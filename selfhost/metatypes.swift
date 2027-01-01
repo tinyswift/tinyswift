@@ -75,6 +75,53 @@ extension Checker {
         return try existentialType(names.isEmpty ? [anyMetatypeName] : names, [])
     }
 
+    // The type of the values of `C.Type` for the class `t`, if it has
+    // subclasses: `any` of the protocol named `C.Type`, as if `C` were a
+    // protocol to which it and its subclasses conform.
+    mutating func classMetatype(_ t: Ty) throws -> Ty? {
+        guard case .named(let c) = t, constraints.superclasses.contains(where: { $0.value == c }) else {
+            return nil
+        }
+        hasMetatypes = true
+        return try existentialType([metatypeProtocol(c)], [])
+    }
+
+    // The class `C` if `any` is what `C.Type` holds the types of.
+    func classHeld(_ any: [String]) -> Ty? {
+        return any.count == 1 && constraints.userClasses[any[0]] != nil ? .named(any[0]) : nil
+    }
+
+    // The members named `name` of the type of the class `c`, with those of
+    // its superclasses.
+    func classTypeMembers(_ c: String, _ name: String) -> [FuncDecl] {
+        var found: [FuncDecl] = []
+        var at: String? = constraints.userClasses[c] == nil ? nil : c
+        while let c = at {
+            for f in typeMembers[c]?.methods ?? [] where isNamed(f.name, name) {
+                let isInit = f.kind == "init" && requiredPlaces[f.nameAt] != nil
+                if (isInit || f.kind == "static" || f.kind == "staticGetter")
+                    && !found.contains(where: { $0.kind == f.kind && alike($0, f) })
+                {
+                    found.append(f)
+                }
+            }
+            at = constraints.superclasses[c]
+        }
+        return found
+    }
+
+    // The stored property `name` of the type of the class `c`.
+    func classTypeProperty(_ c: String, _ name: String) -> PropReq? {
+        var at: String? = constraints.userClasses[c] == nil ? nil : c
+        while let c = at {
+            if let v = structs[c]?.statics[name] {
+                return PropReq(name: name, type: written(v.ty), settable: false, isStatic: true)
+            }
+            at = constraints.superclasses[c]
+        }
+        return nil
+    }
+
     mutating func metatypeProtocol(_ p: String) -> String {
         let name = p + ".Type"
         if protocols[name] != nil {
@@ -235,6 +282,64 @@ extension Checker {
         return made
     }
 
+    // Whether `e` is a type that starts with a type parameter: `C.Element`.
+    func isMemberType(_ e: Expr) -> Bool {
+        if case .member(let base, let m) = e.kind {
+            return m.first?.isUppercase == true && startsWithParameter(base)
+        }
+        return false
+    }
+
+    func startsWithParameter(_ e: Expr) -> Bool {
+        if case .name(let n) = e.kind {
+            return param(n) != nil && !isVariable(n)
+        }
+        return isMemberType(e)
+    }
+
+    // The type that `e` names, as it is written.
+    mutating func memberTypeNamed(_ e: Expr) -> TypeRef? {
+        guard let named = namedType(e), let t = try? resolveValue(named) else {
+            return nil
+        }
+        return written(t).placed(e.at, end: e.end)
+    }
+
+    // What `C.Element` is, in `C.Element.zero` and `C.Element(3)`.
+    mutating func withMemberType(_ e: Expr) -> Expr {
+        func typed(_ base: Expr, _ t: TypeRef) -> Expr {
+            if case .name(let n) = t.kind {
+                return Expr.name(n).placed(like: base)
+            }
+            return Expr(kind: .typeExpr(t)).placed(like: base)
+        }
+        switch e.kind {
+        case .member(let base, let m):
+            guard isMemberType(base), let t = memberTypeNamed(base) else {
+                return e
+            }
+            return Expr.member(typed(base, t), m).placed(like: e)
+        case .call(.method(let base, let m), let args):
+            if isMemberType(base) {
+                guard let t = memberTypeNamed(base) else {
+                    return e
+                }
+                return Expr.call(.method(typed(base, t), m), args).placed(like: e)
+            }
+            guard m.first?.isUppercase == true && startsWithParameter(base),
+                let t = memberTypeNamed(Expr.member(base, m).placed(like: base))
+            else {
+                return e
+            }
+            if case .name(let n) = t.kind {
+                return Expr.call(.name(n), args).placed(like: e)
+            }
+            return Expr.call(.type(t), args).placed(like: e)
+        default:
+            return e
+        }
+    }
+
     // Whether `e`, which is no variable, may be the name of a type.
     func mayNameType(_ e: Expr) -> Bool {
         switch e.kind {
@@ -262,35 +367,7 @@ extension Checker {
 
     // The type that `e` names.
     func namedType(_ e: Expr) -> TypeRef? {
-        var t: TypeRef? = nil
-        switch e.kind {
-        case .array(let elems):
-            if let x = namedType(elems[0]) {
-                t = .array(x)
-            }
-        case .dict(let ks, let vs):
-            if let k = namedType(ks[0]), let v = namedType(vs[0]) {
-                t = .dict(k, v)
-            }
-        case .tuple(let labels, let elems):
-            var ts: [TypeRef] = []
-            for x in elems {
-                guard let m = namedType(x) else {
-                    return nil
-                }
-                ts.append(m)
-            }
-            t = .tuple(labels, ts)
-        case .paren(let x):
-            return namedType(x)
-        case .bind(let x):
-            if let m = namedType(x) {
-                t = .optional(m)
-            }
-        default:
-            t = typeRefOf(e)
-        }
-        return t?.placed(e.at, end: e.end)
+        namedTypeOf(e)
     }
 
     // `X.self`, `type(of: x)` and members of `T.Type` values as what they
@@ -350,7 +427,16 @@ extension Checker {
                     return try openedCall(sig, checked(t, args[0].value), []).placed(like: e)
                 }
                 if case .named(let c) = t, structs[c]!.isClass, !subclasses(c).isEmpty {
-                    return Expr.call(.name("__tsClassType"), [unlabeled(args[0].value)]).placed(like: e)
+                    let made = Expr.call(.name("__tsClassType"), [unlabeled(args[0].value)]).placed(like: e)
+                    if try classMetatype(t) == nil {
+                        return made
+                    }
+                    // (What the library makes of them is not checked.)
+                    for s in [c] + subclasses(c) {
+                        noteErased(try genericType(metatypeName, [.named(s)]), .existential([anyMetatypeName]))
+                    }
+                    let type = TypeRef.generic(metatypeName, [written(t)]).placed(e.at, end: e.end)
+                    return Expr(kind: .cast(made, "as!", type)).placed(like: e)
                 }
                 (typeAt, typeEnd) = (e.at, e.end)
                 return metatypeCall(try genericType(metatypeName, [t]), args).placed(like: e)

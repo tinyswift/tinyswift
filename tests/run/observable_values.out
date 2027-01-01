@@ -1,0 +1,12 @@
+r-x true --x -w- true
+[{"circle":{"radius":1}},{"rect":{"h":3,"w":2}},{"empty":{}}] true 9.142
+["ANN", "BOB", "BOBBY"] ZED
+9 30
+ok 2
+timeout
+1 success(10)
+1,2,fizz,4,buzz,fizz,7,8,fizz,buzz,11,fizz,13,14,fizzbuzz true
+found 1 1
+["WOOF!", "BUBBLES IS SILENT!"] true ["Bubbles"]
+["woof", "Bubbles is silent"]
+Base 12! Base 12!

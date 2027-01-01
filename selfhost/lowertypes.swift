@@ -663,6 +663,7 @@ extension Lower {
             case "show", "showNested":
                 terminate("return %\(try show(args[0], v, d.kind == "showNested"))")
             default:
+                try c.lateWitness(d.sig.name, t)
                 if let symbol = c.openedWitness(d.sig.name, t) {
                     let r = callRaw(need(symbol), [v.id], results)[0]
                     terminate("return %\(r)")

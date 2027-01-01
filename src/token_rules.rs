@@ -228,3 +228,41 @@ pub fn type_attribute(attribute: &str, at: Span) -> Result<()> {
         false => error(at, format!("unknown attribute '{}'", &attribute[1..])),
     }
 }
+
+/// The names of the properties and enum cases whose types mention
+/// `@Sendable` functions, themselves or through a type alias: the checker
+/// lets types that are `Sendable` have those.
+pub fn sendable_names(tokens: &[Token]) -> Vec<String> {
+    let word = |i: usize| match &tokens[i].tok {
+        Tok::Ident(n) => n.as_str(),
+        _ => "",
+    };
+    // Where the declaration that token `i` is in starts.
+    let start = |i: usize| {
+        let ends = |t: &Tok| matches!(t, Tok::LBrace | Tok::RBrace | Tok::Semi | Tok::Func);
+        let near = (i.saturating_sub(60)..i).rev().take_while(|&k| !ends(&tokens[k].tok));
+        near.into_iter().find(|&k| matches!(tokens[k].tok, Tok::Let | Tok::Var | Tok::Case) || word(k) == "typealias")
+    };
+    let mut names = Vec::new();
+    let mut aliases: Vec<String> = Vec::new();
+    let mut note = |i: usize, aliases: &mut Vec<String>| {
+        let Some(k) = start(i) else { return };
+        if word(k) == "typealias" {
+            aliases.push(word(k + 1).to_string());
+            return;
+        }
+        for n in k + 1..i {
+            if !word(n).is_empty() && matches!(tokens[n + 1].tok, Tok::Colon | Tok::LParen) {
+                names.push(word(n).to_string());
+            }
+        }
+    };
+    for i in (0..tokens.len()).filter(|&i| word(i) == "@Sendable") {
+        note(i, &mut aliases);
+    }
+    let known = aliases.clone();
+    for i in (0..tokens.len()).filter(|&i| known.iter().any(|a| a == word(i))) {
+        note(i, &mut aliases);
+    }
+    names
+}

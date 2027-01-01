@@ -98,6 +98,10 @@ impl Gen<'_> {
         for x in parts.iter().filter(|x| several && changed(x)) {
             self.add_storage(x, &mut later);
         }
+        // `x.map[1, default: x]`: and so is the value of a new entry.
+        if within && let ExprKind::DictDefault(base, ..) = &e.kind {
+            self.add_storage(base, &mut later);
+        }
         for (i, x) in parts.into_iter().enumerate().rev() {
             // Storage that the call changes is found after its arguments.
             let place = changed(x) || within && i == 0;

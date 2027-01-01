@@ -427,6 +427,73 @@ pub fn find(tokens: &mut Vec<Token>) -> Result<HashMap<String, Wrapper>> {
     Ok(found)
 }
 
+/// Wrappers of parameters: `func f(@Clamped(9) n: Int) { ... }` is read as
+/// `func f(n __w_n: Int) { @Clamped(9) var n: Int = __w_n; ... }`.
+pub fn parameters(tokens: &mut Vec<Token>, wrappers: &HashMap<String, Wrapper>) {
+    if wrappers.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].tok == Tok::LParen {
+            let end = close(tokens, i);
+            let mut starts = Vec::new();
+            let mut k = i + 1;
+            for list in split(&tokens[i + 1..end]) {
+                if word(list.first()).strip_prefix('@').is_some_and(|n| wrappers.contains_key(n)) {
+                    starts.push((k, k + list.len()));
+                }
+                k += list.len() + 1;
+            }
+            let open = (end..tokens.len()).find(|k| tokens[*k].tok == Tok::LBrace);
+            if let Some(open) = open.filter(|_| !starts.is_empty()) {
+                let mut inner = Vec::new();
+                let mut edits = Vec::new();
+                for (from, to) in starts {
+                    let mut after = from + 1;
+                    if is(tokens.get(after), &Tok::Lt) {
+                        after = close_angle(tokens, after) + 1;
+                    }
+                    if is(tokens.get(after), &Tok::LParen) && !tokens[after].space_before {
+                        after = close(tokens, after) + 1;
+                    }
+                    let Some(colon) = (after + 1..to).find(|k| tokens[*k].tok == Tok::Colon) else { continue };
+                    let (label, name) = (tokens[after].clone(), tokens[colon - 1].clone());
+                    let hidden = format!("__w_{}", word(Some(&name)));
+                    let ty = split_at_assign(&tokens[colon + 1..to]);
+                    inner.extend_from_slice(&tokens[from..after]);
+                    inner.extend(quote("var", name.span));
+                    inner.push(name.clone());
+                    inner.extend(quote(":", name.span));
+                    inner.extend_from_slice(ty);
+                    inner.extend(quote(&format!("= {hidden} ;"), name.span));
+                    let hidden = quote(&hidden, name.span).remove(0);
+                    edits.push((from, colon, vec![label, Token { space_before: true, ..hidden }]));
+                }
+                tokens.splice(open + 1..open + 1, inner);
+                for (from, to, new) in edits.into_iter().rev() {
+                    tokens.splice(from..to, new);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// What comes before a default value.
+fn split_at_assign(list: &[Token]) -> &[Token] {
+    let mut depth = 0;
+    for (k, t) in list.iter().enumerate() {
+        match t.tok {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+            Tok::RParen | Tok::RBracket | Tok::RBrace => depth -= 1,
+            Tok::Assign if depth == 0 => return &list[..k],
+            _ => {}
+        }
+    }
+    list
+}
+
 /// Reads the members of `wrapper` in the braces that open at `open`; the
 /// stored ones go to `stored` as parameters.
 /// The type of a value that is only the token `t`.

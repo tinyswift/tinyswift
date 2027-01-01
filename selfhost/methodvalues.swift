@@ -57,12 +57,20 @@ func fits(_ own: [Ty], _ ps: [Ty]) -> Bool {
     return sameTypes(own, ps)
 }
 
+// What `memberNames` has if a type of the program has a subscript with
+// `default:`.
+let ownDefault = "subscript(_:default:)"
+
 // What the methods and enum cases of `items` are called.
 func memberNames(_ items: [Item]) -> [String: Bool] {
     var out: [String: Bool] = [:]
     func add(_ methods: [FuncDecl]) {
         for m in methods where m.kind == "normal" || m.kind == "static" {
             out[m.name] = true
+        }
+        // `subscript(k: K, default d: V) -> V`: not only dictionaries have it.
+        if methods.contains(where: { $0.params.contains(where: { $0.label == "default" }) }) {
+            out[ownDefault] = true
         }
     }
     for item in items {

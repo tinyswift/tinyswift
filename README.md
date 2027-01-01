@@ -718,6 +718,13 @@ print(FileManager.default.fileExists(atPath: "greeting.txt"))
 try FileManager.default.removeItem(atPath: "greeting.txt")
 ```
 
+`FileManager` also makes, lists, copies, moves and removes directories,
+`FileHandle` reads and writes parts of files, and `Data` and `String` go to
+and come from `URL`s. Directories and `FileHandle` need an operating
+system, so WebAssembly has only whole files. Errors go to standard error with
+`fputs("…\n", stderr)` or `FileHandle.standardError`, on every backend.
+`Process` starts other programs and `Pipe` connects them (Linux and macOS).
+
 Under WASI, paths are relative to the first preopened directory
 (`wasmtime run --dir . prog.wasm`); WASI 0.2 components cannot use files
 yet, nor `TimeZone`, which reads the system's. Programs that `tinyswift mcp` runs for an AI agent cannot touch files.

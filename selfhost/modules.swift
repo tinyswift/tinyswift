@@ -207,28 +207,6 @@ func joinQualified(
     return out
 }
 
-// The library's top-level declarations: whether each is a function.
-func libraryNames(_ library: Library) -> [String: Bool] {
-    var out: [String: Bool] = [:]
-    for (part, items) in library.parts where part != "lowering" {
-        for item in items {
-            let name = declaredName(item)
-            // (A program has its own `globalsEnum`, for its global variables.)
-            if !name.isEmpty && name != globalsEnum {
-                if case .function = item {
-                    out[name] = true
-                } else {
-                    out[name] = false
-                }
-            }
-        }
-    }
-    for p in builtinProtocols + ["Error", "InlineArray"] {
-        out[p] = false
-    }
-    return out
-}
-
 // The name of a declaration, or "" for a statement or an extension.
 func declaredName(_ item: Item) -> String {
     switch item {
@@ -286,7 +264,11 @@ func fileTokens(_ chars: [Character], _ sources: SourceFiles, _ conditions: Cond
 func parseProgram(
     _ names: [String], _ chars: [Character], _ sources: SourceFiles, _ library: Library, _ all: [[Token]]
 ) throws -> File {
-    let (tokens, operators) = try resolveOperators(qualify(all, sources))
+    let qualified = qualify(all, sources)
+    for file in qualified {
+        try TokenRules(tokens: file).check()
+    }
+    let (tokens, operators) = try resolveOperators(qualified)
     var files: [File] = []
     for k in 0..<tokens.count {
         let source = SourceText(names[k], chars, sources.starts[k])
@@ -408,7 +390,7 @@ func resolveNames(_ files: [File], _ sources: SourceFiles, _ library: Library) t
         return files
     }
     var out = files
-    let known = libraryNames(library)
+    let known = library.names
     var clash = false
     for f in files {
         for item in f.items {

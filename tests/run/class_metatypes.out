@@ -1,0 +1,11 @@
+View view 3 view 2 view 7
+Button button 3 button 20 button 7
+Toggle toggle 3 button 20 toggle/button 7
+true false button
+["toggle/button 1", "toggle/button 2"] ["view 3"]
+Toggle toggle toggle/button 4 true
+button 5 none
+a view: button
+false false
+toggle/button 2 view+button+toggle
+4.0 Square

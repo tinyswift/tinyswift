@@ -1139,7 +1139,8 @@ fn run_backend(opts: &Opts, file: &SourceFile, mut m: tinyswift::ir::Module) -> 
     if let Some(steps) = opts.sandbox {
         // Only the trap's message goes to standard error.
         std::panic::set_hook(Box::new(|_| {}));
-        let (out, result) = ir::interp::run_sandboxed(m, steps);
+        let (out, errors, result) = ir::interp::run_sandboxed(m, steps);
+        eprint!("{errors}");
         return interpreted(&out, result);
     }
     // The program's path comes first, as in a compiled program's argv.
@@ -1151,7 +1152,7 @@ fn run_backend(opts: &Opts, file: &SourceFile, mut m: tinyswift::ir::Module) -> 
         .spawn(move || {
             let mut out = String::new();
             let mut stdin = std::io::stdin().lock();
-            let process = ir::interp::Process { args: run_args, stdin: Some(&mut stdin), files: true };
+            let process = ir::interp::Process { args: run_args, stdin: Some(&mut stdin), files: true, errors: None };
             let r = ir::interp::run_with(&m, &mut out, u64::MAX, process);
             (out, r)
         })

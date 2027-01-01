@@ -1229,6 +1229,10 @@ impl<'a> FnGen<'a> {
                 self.result_or_minus_one();
             }
             Op::FileRead(h, a, n) | Op::FileWrite(h, a, n) => {
+                if matches!(inst.op, Op::FileWrite(..)) {
+                    // Output so far comes before more of it, and errors.
+                    self.get(*h).i64(3).op(op::I64_LT_S).if_().call(RT_FLUSH).end();
+                }
                 self.code.i32(IOVEC);
                 self.get(*a).op(op::I32_WRAP_I64).mem(op::I32_STORE, 2, 0);
                 self.code.i32(IOVEC);

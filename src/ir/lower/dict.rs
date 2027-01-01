@@ -16,6 +16,37 @@ const CAP: u32 = 32;
 const NSLOTS: u32 = 40;
 const ENTRIES: u32 = 48;
 
+/// The value of an entry that is added because it is missing.
+pub(super) enum Missing<'a> {
+    Value(&'a Expr),
+    /// Already worked out, and used up in any case.
+    Ready(Vec<Value>),
+    /// None yet.
+    Zeros,
+}
+
+/// Whether `e` reads the variable that the place `base` is a part of.
+fn reads_root(base: &Expr, e: &Expr) -> bool {
+    fn names<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
+        if let ExprKind::Name(n) = &e.kind {
+            out.push(n);
+        }
+        crate::sema::definite::children(e).into_iter().for_each(|c| names(c, out));
+    }
+    let mut root = base;
+    while let ExprKind::Member(b, ..)
+    | ExprKind::Subscript(b, _)
+    | ExprKind::DictDefault(b, ..)
+    | ExprKind::ForceUnwrap(b) = &root.kind
+    {
+        root = b;
+    }
+    let (mut roots, mut read) = (Vec::new(), Vec::new());
+    names(root, &mut roots);
+    names(e, &mut read);
+    roots.iter().any(|r| read.contains(r))
+}
+
 const DUPLICATE_MSG: &str = "Fatal error: Dictionary literal contains duplicate keys";
 
 fn build_name(kind: u32) -> String {
@@ -529,8 +560,11 @@ impl<'a> FnBuilder<'a> {
         tys: Vec<Type>,
     ) -> Result<Place> {
         let k = self.expr(key)?;
+        // `a.map[1, default: a]`: the value is `a` as it was before.
+        let before = if reads_root(base, dflt) { Some(self.expr(dflt)?) } else { None };
         let pb = self.place(base)?;
-        let place = self.entry_of(pb, base.ty, &k, Some(dflt), key.span)?;
+        let dflt = before.map_or(Missing::Value(dflt), Missing::Ready);
+        let place = self.entry_of(pb, base.ty, &k, dflt, key.span)?;
         Ok(Place { tys, ..place })
     }
 
@@ -543,19 +577,12 @@ impl<'a> FnBuilder<'a> {
         let zero = self.int(0);
         let found = self.emit(Type::Bool, Op::Binary(BinOp::Ge, i, zero));
         self.need_value(found, forced, &pb, &k);
-        self.entry_of(pb, base.ty, &k, None, key.span)
+        self.entry_of(pb, base.ty, &k, Missing::Zeros, key.span)
     }
 
     /// The value for key `k` in the dictionary (of type `t`) in `pb`. If there
-    /// is none, it is `dflt`, or zeros, which are no value yet.
-    pub(super) fn entry_of(
-        &mut self,
-        pb: Place,
-        t: Type,
-        k: &[Value],
-        dflt: Option<&'a Expr>,
-        span: Span,
-    ) -> Result<Place> {
+    /// is none, it is `dflt`.
+    pub(super) fn entry_of(&mut self, pb: Place, t: Type, k: &[Value], dflt: Missing<'a>, span: Span) -> Result<Place> {
         let kind = self.cx.dict_kind(t);
         let (nk, _, esize) = self.cx.dict_shape(t);
         let tys = self.cx.leaves(t.dict_types().unwrap().1).expect("a value");
@@ -568,15 +595,24 @@ impl<'a> FnBuilder<'a> {
         let zero = self.int(0);
         let found = self.emit(Type::Bool, Op::Binary(BinOp::Ge, i, zero));
         let add = self.new_block();
-        self.terminate(Terminator::Branch(
-            found,
-            Target { block: join, args: vec![i] },
-            Target { block: add, args: vec![] },
-        ));
+        if let Missing::Ready(unused) = &dflt {
+            let drop = self.new_block();
+            self.branch(found, drop, add);
+            self.enter(drop);
+            self.release(unused);
+            self.jump_with(join, vec![i]);
+        } else {
+            self.terminate(Terminator::Branch(
+                found,
+                Target { block: join, args: vec![i] },
+                Target { block: add, args: vec![] },
+            ));
+        }
         self.enter(add);
         let v = match dflt {
-            Some(e) => self.expr(e)?,
-            None => self.zeros(&tys),
+            Missing::Value(e) => self.expr(e)?,
+            Missing::Ready(v) => v,
+            Missing::Zeros => self.zeros(&tys),
         };
         let mut a = vec![d, h];
         a.extend(k);

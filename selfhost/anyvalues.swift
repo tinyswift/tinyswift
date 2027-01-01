@@ -66,7 +66,11 @@ func onlyCasts(_ patterns: [Pattern]) -> Bool {
     var casts = false
     for p in patterns {
         switch p.kind {
-        case .cast:
+        case .cast(let sub, _):
+            // (`Tree<Int>.leaf(let x)` is for a value of just that type.)
+            if case .enumCase = sub.kind {
+                return false
+            }
             casts = true
         case .wildcard, .bind:
             break
@@ -86,6 +90,9 @@ extension Checker {
     // by other casts: by way of `Any`, which knows how to tell what a value
     // is, or of what an optional holds.
     func otherCast(_ x: Expr, _ kind: String, _ type: TypeRef, _ from: Ty, _ to: Ty, _ e: Expr) -> Expr? {
+        if let made = castPath(x, kind, from, to, e) {
+            return made
+        }
         let inner = optionalInner(from)
         let held = inner ?? from
         if case .existential = held {
@@ -234,6 +241,20 @@ extension Checker {
         for n in structOrder where isLibraryType(n) && conformsTo(n, "Error") {
             noteErased(.named(n), anyError)
         }
+        // What `addObserver` gives.
+        if structs["__Observer"] != nil {
+            noteErased(.named("__Observer"), .existential(["NSObjectProtocol"]))
+        }
+        // What `attributesOfItem` gives.
+        if structs["FileAttributeType"] != nil {
+            noteErased(.named("FileAttributeType"), .existential([]))
+            noteErased(.int, .existential([]))
+        }
+        // The standard input and output of a `Process`.
+        if structs["Process"] != nil && structs["Pipe"] != nil {
+            noteErased(.named("Pipe"), .existential([]))
+            noteErased(.named("FileHandle"), .existential([]))
+        }
         // What codes, and its containers.
         if addsCoding {
             for p in codingProtocols {
@@ -256,6 +277,17 @@ extension Checker {
         }
     }
 
+    func isAnyOrClass(_ t: Ty) -> Bool {
+        switch t {
+        case .existential:
+            return true
+        case .named(let n):
+            return structs[n]?.isClass == true
+        default:
+            return false
+        }
+    }
+
     // Reports casts to a type of array where the value could be another
     // array, whose elements Swift would cast.
     mutating func checkCollectionCasts() throws {
@@ -263,8 +295,17 @@ extension Checker {
         for c in erased.casts {
             var others: [String] = []
             for t in erased.held[c.from] ?? [] where !same(t, c.to) {
-                let alike = isCollection(t) && isCollection(c.to) && isArray(t) == isArray(c.to)
-                if !alike && !sameShape(t, c.to) && optionalInner(t) == nil {
+                // What an optional holds is cast, too.
+                var x = t
+                while let inner = optionalInner(x) {
+                    x = inner
+                }
+                let alike = isCollection(x) && isCollection(c.to) && isArray(x) == isArray(c.to)
+                var held = false
+                if optionalInner(t) != nil {
+                    held = same(x, c.to) || isAnyOrClass(x)
+                }
+                if !alike && !sameShape(x, c.to) && !held {
                     continue
                 }
                 others.append(display(t))

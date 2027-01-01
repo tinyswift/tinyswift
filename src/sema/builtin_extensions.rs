@@ -307,7 +307,12 @@ impl Checker {
             let known = self.extended(t).is_some();
             let Item::Struct(s) = &item else { unreachable!() };
             let span = s.name_span;
-            self.type_instance(name, types, item, false, false, Some(t), (span, span))?;
+            match self.type_instance(name, types, item, false, false, Some(t), (span, span)) {
+                // `func chunked() -> [[Element]]` works with arrays of its
+                // arrays, and so on: those at some depth go without it.
+                Err(d) if d.message.contains(TOO_DEEP) => return Ok(()),
+                r => r?,
+            };
             if self.record {
                 // (An instance's own members use it, too.)
                 let owner = self.self_ctx.map(|c| c.0).or(self.static_ctx);
@@ -320,6 +325,54 @@ impl Checker {
                     _ => {}
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Whether the members of `t` are what the parameter `g` of a method of
+    /// `id` says: `where C.Element == Element`.
+    fn has_members(&mut self, id: StructId, t: Type, g: &GenericParam) -> bool {
+        g.assoc_reqs.iter().all(|r| {
+            let AssocReq::Same(m, at, want) = r else { return true };
+            let Ok(have) = self.member_type(t, m, *at) else { return true };
+            let params = self.instance_params.get(&id).cloned().unwrap_or_default();
+            let saved = std::mem::replace(&mut self.type_params, params);
+            let want = self.resolve_type(want);
+            self.type_params = saved;
+            want.is_ok_and(|want| has_unknown(want) || want == have)
+        })
+    }
+
+    /// `.unit` where an optional is wanted, if an extension of `Optional` has
+    /// it: `Optional<Int>.unit`, not `Int.unit`.
+    pub(super) fn optional_member(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<()> {
+        let name = match &e.kind {
+            ExprKind::ImplicitMember(m, _) | ExprKind::Call { callee: Callee::ImplicitMember(m, _), .. } => m.clone(),
+            _ => return Ok(()),
+        };
+        let Some(t) = expected.filter(|t| t.optional_inner().is_some()) else { return Ok(()) };
+        if !self.extended_builtins.contains("Optional") {
+            return Ok(());
+        }
+        self.instantiate_extended(t)?;
+        let Some(id) = self.member_owner(t) else { return Ok(()) };
+        let keys = [FuncKind::Static, FuncKind::StaticGetter].map(|k| member_key(k, &name));
+        if !self.methods.keys().any(|(i, k, _)| *i == id && keys.iter().any(|x| is_named(k, x))) {
+            return Ok(());
+        }
+        let ty = |at| {
+            let of = self.written(t.optional_inner().unwrap(), at);
+            Expr::new(ExprKind::TypeExpr(standins::generic("Optional", vec![of], at)), at)
+        };
+        match &mut e.kind {
+            ExprKind::ImplicitMember(_, at) => {
+                e.kind = ExprKind::Member(Box::new(ty(*at)), name, *at);
+            }
+            ExprKind::Call { callee, .. } => {
+                let Callee::ImplicitMember(_, at) = *callee else { unreachable!() };
+                *callee = Callee::Method(Box::new(ty(at)), name, at);
+            }
+            _ => unreachable!(),
         }
         Ok(())
     }
@@ -498,13 +551,16 @@ impl Checker {
         if of_index && sig.is_none() {
             return Ok(None);
         }
-        if self.is_builtin_method(id, name) {
-            let fits = match sig {
+        if self.is_builtin_method(id, name) || self.is_library_method(id, name) {
+            let declared = match sig {
                 Some(sig) => {
                     let all = self.method_overloads.get(&key).cloned().unwrap_or_else(|| vec![sig]);
                     all.iter().any(|s| self.check_args(&mut trial.clone(), s).is_ok())
                 }
-                None => self.generic_candidates(&key).iter().any(|c| {
+                None => false,
+            };
+            let fits = declared
+                || self.generic_candidates(&key).iter().any(|c| {
                     let f = &c.decl;
                     // (A regular expression, not a text.)
                     let component = |n: &String| {
@@ -523,9 +579,22 @@ impl Checker {
                                 && self.conforms_to(t, "RegexComponent");
                     }
                     let closure = |a: &Arg| matches!(a.value.kind, ExprKind::Closure(_));
-                    !f.params.iter().zip(&trial).any(|(p, a)| closure(a) && p.ty.is_data())
-                }),
-            };
+                    // (`split(separator: 0)` is for no `C: Collection`.)
+                    let other = f.params.iter().zip(&trial).any(|(p, a)| {
+                        let TypeRefKind::Name(n) = &p.ty.kind else { return false };
+                        let Some(g) = f.generics.iter().find(|g| g.name == *n) else { return false };
+                        // (`split { $0 == 0 }` neither.)
+                        !g.constraints.is_empty() && closure(a)
+                            || !g.constraints.is_empty()
+                                && !is_implicit_member(&a.value)
+                                && self.expr(&mut a.value.clone(), None).is_ok_and(|t| {
+                                    !has_unknown(t)
+                                        && (!g.constraints.iter().all(|c| self.conforms_to(t, &c.0))
+                                            || !self.has_members(id, t, g))
+                                })
+                    });
+                    !other && !f.params.iter().zip(&trial).any(|(p, a)| closure(a) && p.ty.is_data())
+                });
             if !fits {
                 return Ok(None);
             }

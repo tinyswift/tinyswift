@@ -205,10 +205,8 @@ fn call(name: &str, args: &Json) -> Option<(String, bool)> {
                 return Some(("No errors.".into(), false));
             }
             let steps = args.get("max_steps").and_then(Json::as_i64).map_or(STEPS, |n| n.max(1) as u64);
-            let (text, failed) = run(&file, &checked, &module, steps);
-            // A test run fails unless its report ends with "✔ Test run ... passed."
-            let report_ok = text.lines().rev().nth(1).is_some_and(|l| l.starts_with('✔'));
-            (text, failed || (test && !report_ok))
+            let (text, failed) = run(&file, &checked, &module, steps, test);
+            (text, failed)
         }
         _ => return None,
     })
@@ -251,8 +249,10 @@ fn load(source: Option<&str>, path: &Path, test: bool) -> Result<(SourceFile, St
     Ok((file, pkg.module()))
 }
 
-/// Runs a checked program in the interpreter: its output and status.
-fn run(file: &SourceFile, checked: &crate::sema::Checked, module: &str, steps: u64) -> (String, bool) {
+/// Runs a checked program in the interpreter: its output, what it wrote to
+/// standard error and its status, and whether it failed. A `test` run fails
+/// unless its report ends with "✔ Test run ... passed."
+fn run(file: &SourceFile, checked: &crate::sema::Checked, module: &str, steps: u64, test: bool) -> (String, bool) {
     use crate::ir;
     let mut m = match ir::lower::lower(checked, module) {
         Ok(m) => m,
@@ -260,13 +260,21 @@ fn run(file: &SourceFile, checked: &crate::sema::Checked, module: &str, steps: u
     };
     ir::opt::optimize_program(&mut m);
     ir::rt::link_portable(&mut m, ir::suspend::Host::Interpreter);
-    let (out, result) = ir::interp::run_sandboxed(m, steps);
-    let sep = if out.is_empty() || out.ends_with('\n') { "" } else { "\n" };
+    let (out, mut errors, result) = ir::interp::run_sandboxed(m, steps);
+    let passed = !test || out.lines().last().is_some_and(|l| l.starts_with('✔'));
+    let ended = |s: &str| if s.is_empty() || s.ends_with('\n') { "" } else { "\n" };
+    let sep = ended(&out);
+    if let Err(ir::interp::Trap(msg)) = &result
+        && result.as_ref().is_err_and(|trap| trap.exit_status().is_none())
+    {
+        errors.push_str(msg);
+    }
+    errors.push_str(ended(&errors));
     match result {
-        Ok(_) => (format!("{out}{sep}[exit status 0]"), false),
+        Ok(_) => (format!("{out}{sep}{errors}[exit status 0]"), !passed),
         Err(trap) if let Some((status, _)) = trap.exit_status() => {
-            (format!("{out}{sep}[exit status {}]", status as u8), status != 0)
+            (format!("{out}{sep}{errors}[exit status {}]", status as u8), status != 0 || !passed)
         }
-        Err(ir::interp::Trap(msg)) => (format!("{out}{sep}{msg}\n[exit status 134]"), true),
+        Err(_) => (format!("{out}{sep}{errors}[exit status 134]"), true),
     }
 }

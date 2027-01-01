@@ -1,0 +1,28 @@
+> add milk !high -> added #1
+> add write tests -> added #2
+> add rest !l -> added #3
+> done 2 -> write tests: done
+> list -> [ ] 1 milk (high)
+[x] 2 write tests (medium)
+[ ] 3 rest (low)
+> list open -> [ ] 1 milk (high)
+[ ] 3 rest (low)
+> rm 1 -> removed milk
+> undo -> undone
+> undo -> undone
+> list -> [ ] 1 milk (high)
+[ ] 2 write tests (medium)
+[ ] 3 rest (low)
+> rm 9 -> 9
+> fly -> unknown command 'fly'
+>  -> error: empty
+> done x -> error: badNumber("x")
+{"created_at":"1970-01-01T00:00:00Z","extra":{"a":[1]},"item_count":2,"url":"https://a.b/c"}
+true
+missing itemCount
+3 0
+["a:[\"1\", \"2\"]", "b:[\"\"]", "c:[\"\"]"]
+["MCMXCIV", "MMXXIV", "IV"]
+2.0 nil 2
+success(14)
+1,234,567.89

@@ -70,6 +70,12 @@ struct OpenBrace {
     var names: [OuterName]
     // The local type that it is the body of, or -1.
     let local: Int
+    // The ones of `names` that can change.
+    var vars: [String] = []
+    // The type whose members they are, and whether it is a struct or an
+    // enum.
+    var owner = ""
+    var isValue = false
 }
 
 // A block's type.
@@ -114,6 +120,10 @@ struct LocalTypeFinder {
     // the next `{` declares.
     var function: Heading? = nil
     var names: [OuterName] = []
+    var vars: [String] = []
+    // The generic functions that move, and the members of types.
+    var moved: [MovedFunction] = []
+    var declared: [String: [String]] = [:]
     // In the header of a statement, as in `if let x = y {`.
     var header = false
 
@@ -254,6 +264,8 @@ struct LocalTypeFinder {
         var members = false
         var ofGeneric = false
         var local = -1
+        var owner = ""
+        var isValue = false
         for i in 0..<tokens.count {
             let kind = typeKeyword(i)
             if !kind.isEmpty {
@@ -279,6 +291,8 @@ struct LocalTypeFinder {
                     members = true
                     ofGeneric = kind == "extension" ? generic[name] != nil : kind == "protocol" || isPunct(i + 2, "<")
                     local = type
+                    owner = name
+                    isValue = kind == "struct" || kind == "enum"
                 }
                 continue
             }
@@ -293,14 +307,18 @@ struct LocalTypeFinder {
                 let isGeneric = (members && ofGeneric) || function?.isGeneric == true
                 braces.append(OpenBrace(
                     open: i, members: members, function: function?.text ?? "", isGeneric: isGeneric, names: names,
-                    local: members ? local : function?.local ?? -1))
+                    local: members ? local : function?.local ?? -1, vars: vars, owner: owner, isValue: isValue))
                 members = false
+                owner = ""
+                isValue = false
+                vars = []
                 function = nil
                 names = []
                 header = false
             case "}":
                 function = nil
                 names = []
+                vars = []
                 header = false
                 if let b = braces.popLast() {
                     close(b, i)
@@ -324,14 +342,19 @@ struct LocalTypeFinder {
                     }
                     found.append(FoundType(name: name, real: real, from: b.open, to: tokens.count))
                     h.local = locals.count
+                    moved.append(MovedFunction(local: locals.count, real: real))
                     let method = braces.contains(where: { $0.members })
                     locals.append(LocalType(
                         kind: "func", at: place, end: place, names: method ? [OuterName(name: "self", isFunc: false)] : []))
-                } else if let b = braces.last, !b.members {
+                } else if !braces.isEmpty {
                     braces[braces.count - 1].names.append(OuterName(name: name, isFunc: true))
                 }
                 function = h
                 names = h.names
+                vars = inoutParams(i)
+                if changesSelf(i) {
+                    vars.append("self")
+                }
             case ";":
                 // (A requirement of a protocol has no body.)
                 function = nil
@@ -366,10 +389,70 @@ struct LocalTypeFinder {
         if !word(i + 1).isEmpty {
             list.append(OuterName(name: word(i + 1), isFunc: false))
         }
+        let changing = isPunct(i, "var") ? list.map { $0.name } : []
         if header {
             names += list
-        } else if let b = braces.last, !b.members {
+            vars += changing
+        } else if !braces.isEmpty {
             braces[braces.count - 1].names += list
+            braces[braces.count - 1].vars += changing
+        }
+    }
+
+    // The `inout` parameters of the function at `i`.
+    func inoutParams(_ i: Int) -> [String] {
+        var out: [String] = []
+        var k = i + 3
+        while k < tokens.count && !isPunct(k, "{") {
+            if word(k) == "inout" && isPunct(k - 1, ":") && !word(k - 2).isEmpty {
+                out.append(word(k - 2))
+            }
+            k += 1
+        }
+        return out
+    }
+
+    // Whether the method or initializer at `i` can change `self`.
+    func changesSelf(_ i: Int) -> Bool {
+        guard let b = braces.last, b.members else {
+            return false
+        }
+        if isPunct(i, "init") && b.isValue {
+            return true
+        }
+        var k = i - 1
+        while k >= 0 && k >= i - 4 {
+            if isPunct(k, "mutating") {
+                return true
+            }
+            if word(k).isEmpty {
+                return false
+            }
+            k -= 1
+        }
+        return false
+    }
+
+    // What is known of the functions that move, where `b` ends.
+    mutating func note(_ b: OpenBrace) {
+        let from = tokens[b.open].at
+        for k in 0..<moved.count {
+            if locals[moved[k].local].at < from {
+                // (A block in its body, or that.)
+                if !moved[k].closed && !b.members {
+                    moved[k].own += b.names.map { $0.name }
+                }
+                if b.local == moved[k].local {
+                    moved[k].closed = true
+                }
+            } else if !b.members {
+                moved[k].vars += b.vars
+            } else if moved[k].owner.isEmpty {
+                moved[k].owner = b.owner
+            }
+        }
+        if b.members {
+            declared[b.owner, default: []] += b.names.map { $0.name }
         }
     }
 
@@ -386,6 +469,7 @@ struct LocalTypeFinder {
                 locals[k].names += b.names
             }
         }
+        note(b)
         if b.local >= 0 {
             locals[b.local].end = tokens[i].end
         }
@@ -456,8 +540,19 @@ func renameLocalTypes(_ files: [[Token]]) throws -> ([[Token]], [LocalType]) {
         for f in finder.found.sorted(by: { $0.from > $1.from }) {
             renameType(&renamed, f.from, f.to, f.name, f.real)
         }
-        out.append(renamed)
-        locals += finder.locals
+        if finder.moved.isEmpty {
+            out.append(renamed)
+            locals += finder.locals
+            continue
+        }
+        for k in 0..<finder.moved.count {
+            for n in finder.declared[finder.moved[k].owner] ?? [] where !finder.moved[k].own.contains(n) {
+                finder.moved[k].members[n] = true
+            }
+        }
+        var passer = CapturePasser(locals: finder.locals, moved: finder.moved)
+        out.append(passer.pass(renamed))
+        locals += passer.locals
     }
     return (out, locals)
 }

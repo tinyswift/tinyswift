@@ -629,6 +629,7 @@ class DateFormatter {
     var timeZone: TimeZone! = TimeZone.current
     var locale: Locale! = Locale(identifier: "en_US")
     var calendar: Calendar! = Calendar(identifier: .gregorian)
+    var isLenient = false
     init() {}
     // The parts of `dateFormat`: a letter and how often it comes, or text.
     func __parts() -> [(Character, Int, String)] {

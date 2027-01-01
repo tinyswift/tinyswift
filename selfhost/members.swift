@@ -545,7 +545,10 @@ extension Checker {
 
     // `e` with the name of what it means, if that shares its name.
     mutating func intended(_ e: Expr) -> Expr {
-        let e = choice.settled.isEmpty ? e : settled(e)
+        var e = choice.settled.isEmpty ? e : settled(e)
+        if !typeParams.isEmpty {
+            e = withMemberType(e)
+        }
         return access.shared.isEmpty ? e : renamed(e)
     }
 

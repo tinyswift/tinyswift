@@ -1,0 +1,10 @@
+Leaf(n: 5, tags: Optional(["a", "b"]))
+6 6
+[nested_chains.Leaf(n: 1, tags: Optional(["z"]))]
+9 1
+true
+nil
+nil
+side
+7
+8 nil

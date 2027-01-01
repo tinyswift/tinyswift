@@ -848,6 +848,13 @@ pub struct Expr {
 }
 
 impl Expr {
+    /// `self as t`.
+    pub fn converted(self, t: TypeRef) -> Expr {
+        let span = self.span;
+        let kind = ExprKind::Cast { value: Box::new(self), kind: CastKind::As, ty: t, target: Type::Unknown };
+        Expr::new(kind, span)
+    }
+
     /// What stands for the missing bound of a one-sided range pattern.
     pub fn no_bound(at: usize) -> Expr {
         Expr::new(ExprKind::Nil, Span { start: at, end: at })
@@ -1600,6 +1607,12 @@ pub struct Program {
     pub urls: bool,
     /// Whether it needs `mirror.swift`.
     pub mirrors: bool,
+    /// Whether it needs `key_paths.swift`.
+    pub key_paths: bool,
+    /// The parts of the library it needs that `sema/extras.rs` names.
+    pub extras: Vec<&'static str>,
+    /// What the `#if`s of the library see.
+    pub conditions: crate::conditional::Conditions,
     /// It names something of Dispatch, or a thread or lock of Foundation.
     pub dispatch: bool,
     pub threads: bool,
@@ -1611,6 +1624,9 @@ pub struct Program {
     pub async_sequences: bool,
     /// Whether it needs `task_locals.swift`.
     pub task_locals: bool,
+    /// The properties and cases with `@Sendable` functions in their types
+    /// (see `token_rules::sendable_names`).
+    pub sendable_names: Vec<String>,
     /// How long the library's sources in it are, which follow each other.
     pub library_len: usize,
     /// The types declared (or extended) `@unchecked Sendable`.

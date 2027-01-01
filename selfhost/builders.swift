@@ -53,7 +53,7 @@ struct BuilderParam {
     let label: String
     // Whether it takes a function.
     let function: Bool
-    let builder: BuilderUse?
+    var builder: BuilderUse?
 }
 
 // A type or an extension with its braces.
@@ -64,8 +64,22 @@ struct TypeBraces {
     let isProtocol: Bool
     // What stands after its `:`.
     let inherits: [String]
+    let generics: [String]
     let open: Int
     let end: Int
+}
+
+// The generic parameters after the name at `at`.
+func declaredGenerics(_ tokens: [Token], _ at: Int) -> [String] {
+    let open = at + 1
+    if !isPunctIn(tokens, open, "<") || tokens[open].spaceBefore {
+        return []
+    }
+    let end = min(closingAngle(tokens, open), tokens.count)
+    if end <= open {
+        return []
+    }
+    return splitTokens(Array(tokens[(open + 1)..<end])).map { wordText($0, 0) }
 }
 
 // The types and extensions of the program, outer ones first.
@@ -102,7 +116,7 @@ func typeBraces(_ files: [[Token]]) -> [TypeBraces] {
                 all.append(
                     TypeBraces(
                         file: f, name: name, isExtension: kind == "extension", isProtocol: kind == "protocol",
-                        inherits: inherits, open: open, end: closingBracket(tokens, open)))
+                        inherits: inherits, generics: declaredGenerics(tokens, i + 1), open: open, end: closingBracket(tokens, open)))
             }
         }
     }
@@ -463,6 +477,12 @@ struct BuilderFinder {
                 if open < 0 {
                     continue
                 }
+                var generics = declaredGenerics(tokens, at)
+                for b in all where b.file == f && b.open < i && b.end > i {
+                    for x in all where x.name == b.name {
+                        generics += x.generics
+                    }
+                }
                 var params: [BuilderParam] = []
                 var some = false
                 for p in splitTokens(Array(tokens[(open + 1)..<closingBracket(tokens, open)])) {
@@ -471,7 +491,13 @@ struct BuilderFinder {
                         builder = builder ?? ofParams[t.at]
                     }
                     some = some || builder != nil
-                    params.append(try param(p, builder))
+                    var made = try param(p, builder)
+                    // `@Rows<T>`: where such a function is called, `T` is
+                    // what the statements say.
+                    if let b = made.builder, b.args.contains(where: { generics.contains(identText($0)) }) {
+                        made.builder!.args = []
+                    }
+                    params.append(made)
                 }
                 if some {
                     functions[name, default: []].append(params)

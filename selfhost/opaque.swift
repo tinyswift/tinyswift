@@ -39,6 +39,31 @@ func opaqueMember(_ t: Ty) -> String? {
     return nil
 }
 
+// `t` with `new` for each `old` in it.
+func replacing(_ old: Ty, _ new: Ty, in t: Ty) -> Ty {
+    if same(t, old) {
+        return new
+    }
+    switch t {
+    case .optional(let x):
+        return .optional(replacing(old, new, in: x))
+    case .array(let x):
+        return .array(replacing(old, new, in: x))
+    case .inoutOf(let x):
+        return .inoutOf(replacing(old, new, in: x))
+    case .pointer(let x, let mutable):
+        return .pointer(replacing(old, new, in: x), mutable)
+    case .dict(let k, let v):
+        return .dict(replacing(old, new, in: k), replacing(old, new, in: v))
+    case .tuple(let labels, let ts):
+        return .tuple(labels, ts.map { replacing(old, new, in: $0) })
+    case .function(let ps, let r, let effects):
+        return .function(ps.map { replacing(old, new, in: $0) }, replacing(old, new, in: r), effects)
+    default:
+        return t
+    }
+}
+
 // The key of `f` in `Checker.opaque`, for what the type parameters around it
 // stand for.
 func opaqueKey(_ f: FuncDecl, _ owner: String?, _ params: [String: Ty]) -> String {
@@ -76,6 +101,12 @@ extension Checker {
         guard let key = opaqueMember(t), let work = opaqueMembers[key] else {
             return t
         }
+        if opaqueOpen.contains(key) {
+            // Its own body calls it.
+            return opaqueUnknown
+        }
+        opaqueOpen.append(key)
+        defer { opaqueOpen.removeLast() }
         let (found, failure) = try inferResult(work)
         guard let known = found else {
             throw failure!
@@ -118,6 +149,44 @@ extension Checker {
             }
         }
         return false
+    }
+
+    // Finds the types behind the opaque results that are associated types of
+    // the new instance `name`, and what its members' types say with them.
+    mutating func settleMembers(_ name: String, _ types: [String: Ty]) throws {
+        let mine = opaqueMembers.filter { $0.value.owner == name }
+        if mine.isEmpty {
+            return
+        }
+        let saved = typeParams
+        typeParams = types
+        defer { typeParams = saved }
+        if try awaitsOpaque(name) {
+            return
+        }
+        for (key, work) in mine {
+            guard let known = opaque[key] else {
+                continue
+            }
+            setOpaqueResult(work, known)
+            opaqueMembers[key] = nil
+            let vague = Ty.existential(["$opaque", key])
+            func complete(_ sigs: inout [Sig]) {
+                for k in 0..<sigs.count {
+                    sigs[k].ret = replacing(vague, known, in: sigs[k].ret)
+                    for n in 0..<sigs[k].params.count {
+                        sigs[k].params[n] = replacing(vague, known, in: sigs[k].params[n])
+                    }
+                }
+            }
+            var info = structs[name]!
+            complete(&info.methods)
+            complete(&info.getters)
+            complete(&info.staticMethods)
+            complete(&info.staticGetters)
+            complete(&info.inits)
+            structs[name] = info
+        }
     }
 
     // What the type parameters around the member `m` stand for: `params`,

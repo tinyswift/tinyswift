@@ -842,8 +842,8 @@ final class Lower {
         if case .string = want, c.isSubstring(v.ty) {
             return try lower(.member(held(v), "description"), want)
         }
-        if let how = c.pathConversion(v.ty, want) {
-            return try lower(.member(held(v), how), want)
+        if case .named(let n) = v.ty, isPathType(c.genericBase(n)), let made = c.pathConversion(held(v), v.ty, want) {
+            return try lower(made, want)
         }
         if c.fittingFunction(v.ty, want) {
             return try lower(c.fittedFunction(held(v), v.ty), want)

@@ -222,6 +222,24 @@ extension Checker {
         return takesLiteral(literal, plain) ? plain : nil
     }
 
+    // For `reduce(0, +)` and an `(R, Element) -> R`: `Element`, if `p` is an
+    // `R`. The operands of an operator have the same type.
+    mutating func combinedType(
+        _ g: FuncDecl, _ args: [Arg], _ p: TypeRef, _ names: [String], _ bound: [String: Ty]
+    ) -> Ty? {
+        guard case .name(let name) = p.kind else {
+            return nil
+        }
+        for k in 0..<min(args.count, g.params.count) where combines(args[k].value) {
+            if case .function(let ps, let r, _) = g.params[k].type.kind, ps.count == 2, case .name(name) = ps[0].kind,
+                case .name(name) = r.kind, let t = partialType(ps[1], bound, names), !hasUnknown(t)
+            {
+                return t
+            }
+        }
+        return nil
+    }
+
     // Whether `e`, a number or a text, can be a `t` that it is not by itself.
     func takesLiteral(_ e: Expr, _ t: Ty) -> Bool {
         var fits = isNumeric(t)

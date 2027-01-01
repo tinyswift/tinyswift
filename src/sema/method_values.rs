@@ -378,6 +378,10 @@ fn parts(written: &str) -> (String, Option<Vec<Option<String>>>) {
     }
 }
 
+/// What `member_names` has if a type of the program has a subscript with
+/// `default:`.
+pub(super) const OWN_DEFAULT: &str = "subscript(_:default:)";
+
 /// What the methods and enum cases of `program` are called.
 pub(super) fn member_names(program: &Program) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -393,6 +397,10 @@ pub(super) fn member_names(program: &Program) -> HashSet<String> {
         };
         let own = methods.iter().filter(|m| matches!(m.kind, FuncKind::Normal | FuncKind::Static));
         out.extend(own.map(|m| m.name.clone()));
+        // `subscript(k: K, default d: V) -> V`: not only dictionaries have it.
+        if methods.iter().any(|m| m.params.iter().any(|p| p.label.as_deref() == Some("default"))) {
+            out.insert(OWN_DEFAULT.into());
+        }
     }
     out
 }

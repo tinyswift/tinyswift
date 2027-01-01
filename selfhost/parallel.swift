@@ -89,20 +89,26 @@ extension Lower {
     // threads may use constants that are `Sendable`. (Random numbers come
     // from elsewhere there.)
     func usesGlobal(_ name: String, _ mutable: Bool, _ t: Ty) {
-        if mutable ? !name.hasPrefix("__Random.") && name != "__TopLocals.__values" : !c.isSendable(t, []) {
+        if mutable ? !name.hasPrefix("__Random.") && name != "__TopLocals.__values" : !sendable(t) {
             f.needsMain = true
         }
+    }
+
+    // Whether `t` is `Sendable`, without functions: what those use isn't
+    // known.
+    func sendable(_ t: Ty) -> Bool {
+        return c.isSendable(t, []) && !c.functionsIn(t, [])
     }
 
     // Notes a read of `field`, of type `t`, of the object `v` of class `n`.
     // A closure kept in an object may come from anywhere.
     func usesProperty(_ v: Val, _ n: String, _ field: String, _ t: Ty) {
-        if case .function = optionalInner(t) ?? t, !holdsTask(n) {
+        if !holdsTask(n) && c.functionsIn(t, []) {
             f.needsMain = true
         }
         if isActor(n) {
             if !isSelf(v) {
-                if !c.isSendable(t, []) {
+                if !sendable(t) {
                     leaky[n] = true
                 }
             } else if let x = fieldNamed(info(n), field), x.mutable {
@@ -118,10 +124,10 @@ extension Lower {
         if !isActor(n) {
             return
         }
-        for t in sig.params where !c.isSendable(t, []) {
+        for t in sig.params where !sendable(t) {
             leaky[n] = true
         }
-        if !isNamed(sig.name, "init") && !c.isSendable(sig.ret, []) {
+        if !isNamed(sig.name, "init") && !sendable(sig.ret) {
             leaky[n] = true
         }
     }
@@ -231,11 +237,11 @@ extension Lower {
 
     // Notes what the closure `name`, just lowered, needs as a task.
     func noteTask(_ name: String, _ kind: TaskKind, _ usesState: Bool) {
-        var sendable = true
+        var shared = true
         for uid in lastCaptured {
             let l = locals[uid]
-            if l.cell || !c.isSendable(l.ty, []) {
-                sendable = false
+            if l.cell || !sendable(l.ty) {
+                shared = false
             }
             if l.name == "self", case .named(let n) = l.ty, isActor(n) {
                 switch kind {
@@ -250,7 +256,7 @@ extension Lower {
                 }
             }
         }
-        if case .child = kind, sendable {
+        if case .child = kind, shared {
             candidates.append(name)
         }
     }

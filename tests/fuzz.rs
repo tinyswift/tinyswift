@@ -8,6 +8,8 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A small deterministic PRNG (xorshift64*).
 struct Rng(u64);
@@ -109,26 +111,45 @@ fn compile(src: &str) -> Option<String> {
 fn mutants_do_not_crash_the_compiler() {
     let iters: usize = std::env::var("TINYSWIFT_FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
     let seed: u64 = std::env::var("TINYSWIFT_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5eed);
+    // The programs being compiled, for crashes that abort (a stack overflow
+    // cannot be caught): `<TINYSWIFT_FUZZ_TRACE>.0` and so on, for each thread.
+    let trace = std::env::var("TINYSWIFT_FUZZ_TRACE").ok();
     std::panic::set_hook(Box::new(|_| {}));
-    let mut failures = Vec::new();
-    for (i, (path, src)) in sources().iter().enumerate() {
-        let mut rng = Rng(seed ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        for _ in 0..iters {
-            let mut m = mutate(src, &mut rng);
-            if rng.below(3) == 0 {
-                m = mutate(&m, &mut rng);
-            }
-            if let Some(trace) = std::env::var_os("TINYSWIFT_FUZZ_TRACE") {
-                // The program being compiled, for crashes that abort (a
-                // stack overflow cannot be caught).
-                std::fs::write(trace, &m).unwrap();
-            }
-            if let Some(msg) = compile(&m) {
-                failures.push(format!("--- {} (mutant) panicked: {msg}\n{m}", path.display()));
-                break;
+    let files = sources();
+    let next = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::new());
+    let work = |worker: usize| {
+        while let Some((i, (path, src))) = {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            files.get(i).map(|f| (i, f))
+        } {
+            let mut rng = Rng(seed ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            for _ in 0..iters {
+                let mut m = mutate(src, &mut rng);
+                if rng.below(3) == 0 {
+                    m = mutate(&m, &mut rng);
+                }
+                if let Some(trace) = &trace {
+                    std::fs::write(format!("{trace}.{worker}"), &m).unwrap();
+                }
+                if let Some(msg) = compile(&m) {
+                    let crash = format!("--- {} (mutant) panicked: {msg}\n{m}", path.display());
+                    failures.lock().unwrap().push(crash);
+                    break;
+                }
             }
         }
-    }
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|s| {
+        (0..workers).for_each(|k| {
+            drop(s.spawn({
+                let work = &work;
+                move || work(k)
+            }))
+        })
+    });
+    let failures = failures.into_inner().unwrap();
     let _ = std::panic::take_hook();
     assert!(failures.is_empty(), "{} crashes:\n{}", failures.len(), failures.join("\n"));
 }

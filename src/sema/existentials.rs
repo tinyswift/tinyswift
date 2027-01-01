@@ -430,9 +430,12 @@ impl Checker {
             let mut others: Vec<String> = held
                 .filter_map(|(id, _)| self.struct_info(*id).builtin)
                 .filter(|o| {
-                    let collections = o.is_collection() && t.is_collection();
-                    let alike = collections && o.array_elem().is_some() == t.array_elem().is_some();
-                    *o != *t && (alike || same_shape(*o, *t) || o.optional_inner().is_some())
+                    // What an optional holds is cast, too.
+                    let x = o.without_optionals();
+                    let collections = x.is_collection() && t.is_collection();
+                    let alike = collections && x.array_elem().is_some() == t.array_elem().is_some();
+                    let held = x != *o && (x == *t || matches!(x, Type::Existential(_) | Type::Class(_)));
+                    *o != *t && (alike || same_shape(x, *t) || held)
                 })
                 .map(|o| o.to_string())
                 .collect();

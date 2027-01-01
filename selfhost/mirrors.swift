@@ -61,9 +61,15 @@ extension Checker {
                 _ = try expr(Expr(kind: .cast(any, "as?", TypeRef.name(name))), nil)
             }
             // (`dump` looks for the objects.)
-            for t in erased.held["Any"] ?? [] where isClass(t) {
-                noteErased(t, .existential(["AnyObject"]))
+            noteObjects()
+        }
+        if isLibraryType("NotificationCenter") {
+            // It looks for the objects that send notifications, too.
+            let any = checked(.existential([]), .null)
+            for name in ["AnyObject", "__Observer"] {
+                _ = try expr(Expr(kind: .cast(any, "as?", TypeRef.name(name))), nil)
             }
+            noteObjects()
         }
         let bits = "__heldObjectBits"
         // (Only choosing between initializers made an object of a type.)
@@ -73,6 +79,13 @@ extension Checker {
         if erased.held["AnyObject"] != nil && (libraryFuncs[bits] != nil || libraryGenerics[bits] != nil) {
             let object = checked(.existential(["AnyObject"]), .null)
             _ = try expr(Expr.call(.name(bits), [unlabeled(object)]), nil)
+        }
+    }
+
+    // Notes that the objects in an `Any` become an `AnyObject`.
+    mutating func noteObjects() {
+        for t in erased.held["Any"] ?? [] where isClass(t) {
+            noteErased(t, .existential(["AnyObject"]))
         }
     }
 

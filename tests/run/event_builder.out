@@ -1,0 +1,8 @@
+balance 52
+owner Ann
+owner Bob
+Bob: 52 [] 6 Ann: 55 [] opened,moved,moved,moved,moved,opened
+I am Rex: Woof Dog
+I am Tom: Meow Cat
+Rex
+["WoofWoof", "MeowMeow"]

@@ -35,6 +35,22 @@ impl Checker {
         }
     }
 
+    /// `String.init`, or a generic function: what it takes says which it is.
+    fn is_open_function(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Member(base, name, _) => name == "init" && self.may_name_type(base),
+            ExprKind::Name(n) => self.generic_funcs.contains_key(n) && self.lookup(n).is_none(),
+            _ => false,
+        }
+    }
+
+    /// `Step { $0 * 2 }` for a generic type: the operator may say what the
+    /// closure takes.
+    fn makes_open(&self, e: &Expr) -> bool {
+        let ExprKind::Call { callee: Callee::Name(n, _), args, .. } = &e.kind else { return false };
+        self.generic_types.contains_key(n) && args.iter().any(|a| matches!(a.value.kind, ExprKind::Closure(_)))
+    }
+
     /// Checks an operand that doesn't depend on the operator, so that trying
     /// several functions checks it once.
     fn operand(&mut self, e: &Expr) -> Result<Operand> {
@@ -46,11 +62,13 @@ impl Checker {
             || is_str_lit(x)
             || is_collection_lit(x)
             || is_implicit_member(x)
-            || matches!(x.kind, ExprKind::Closure(_) | ExprKind::Nil | ExprKind::InOut(_) | ExprKind::Tuple(_));
+            || key_paths::is_key_path(x)
+            || matches!(x.kind, ExprKind::Closure(_) | ExprKind::Nil | ExprKind::InOut(_) | ExprKind::Tuple(_))
+            || self.is_open_function(x);
         let mut checked = e.clone();
         let t = match self.expr(&mut checked, None) {
             Ok(t) => t,
-            Err(_) if depends => return Ok(Operand { ty: None, value: e.clone() }),
+            Err(_) if depends || self.makes_open(x) => return Ok(Operand { ty: None, value: e.clone() }),
             // A name or a value that is wrong whatever the operator is.
             Err(d) => return Err(d),
         };
@@ -274,13 +292,41 @@ impl Checker {
         }
     }
 
+    /// Whether both are instances of one generic type, but not the same.
+    fn are_instances(&self, a: Type, b: Type) -> bool {
+        let template = |t: Type| match t {
+            Type::Struct(id) | Type::Class(id) | Type::Enum(id) => {
+                self.struct_info(id).type_args.as_ref().map(|(n, _)| n.as_str())
+            }
+            _ => None,
+        };
+        a != b && template(a).is_some_and(|n| template(b) == Some(n))
+    }
+
+    /// The call `e` as one that gives a `t`, if it can.
+    fn made_as(&mut self, e: &Expr, t: Type) -> Option<Expr> {
+        let fits =
+            matches!(e.kind, ExprKind::Call { .. }) && self.expr(&mut e.clone(), Some(t)).is_ok_and(|given| given == t);
+        fits.then(|| e.clone().converted(self.written(t, e.span)))
+    }
+
     /// `a op b` with one of Swift's own operators, for which the program has
     /// functions: a call of one if it suits, or else `None`.
     pub(super) fn own_binary(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Option<Type>> {
-        let ExprKind::Binary(op, l, r) = &e.kind else { return Ok(None) };
+        let ExprKind::Binary(op, l, r) = &mut e.kind else { return Ok(None) };
         let op = *op;
-        let lt = self.operand(l)?;
-        let rt = self.operand(r)?;
+        let mut lt = self.operand(l)?;
+        let mut rt = self.operand(r)?;
+        // `Matrix([[0.5]]) * Matrix([[4]])`: both are `Matrix<Double>`.
+        if let (Some(a), Some(b)) = (lt.ty, rt.ty)
+            && self.are_instances(a, b)
+        {
+            if let Some(x) = self.made_as(r, a) {
+                (**r, rt) = (x.clone(), self.operand(&x)?);
+            } else if let Some(x) = self.made_as(l, b) {
+                (**l, lt) = (x.clone(), self.operand(&x)?);
+            }
+        }
         let logic = matches!(op, BinOp::And | BinOp::Or);
         // `1.0 / 3` is a `Double`, not a `Decimal`.
         if is_literal_expr(l) && is_literal_expr(r) && lt.ty != rt.ty && expected.is_none_or(Type::is_numeric) {
@@ -352,11 +398,13 @@ impl Checker {
     pub(super) fn operator_decl(&mut self, f: &FuncDecl, sig: &FuncSig, owner: Option<StructId>) -> Result<()> {
         // (The library's generic ones are those of `RangeReplaceableCollection`,
         // and those that it gives a type of the program are of `Numeric`.
-        // Times also take seconds and intervals.)
+        // Times also take seconds and intervals, and measurements numbers.)
         let library = stdlib::is_library(f.name_span);
         let given = library
             && owner.is_some_and(|id| {
-                matches!(self.struct_info(id).name.as_str(), "DispatchTime" | "DispatchWallTime")
+                let name = self.struct_info(id).name.as_str();
+                matches!(name, "DispatchTime" | "DispatchWallTime")
+                    || name.starts_with("Measurement<")
                     || self.conforms_to(self.nominal_type(id), "AdditiveArithmetic")
             });
         if !operators::is_operator(&f.name) || library && f.generics.is_empty() && !given {

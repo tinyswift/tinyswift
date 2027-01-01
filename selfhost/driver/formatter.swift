@@ -374,6 +374,10 @@ final class SourcePrinter {
         if i + 1 < line.upperBound && !items[i + 1].space && !isComment(i + 1) {
             let after = shape(i + 1)
             right = !after.closes && !separates(after)
+            // `a??.b` looks into an optional in an optional.
+            if t.spelling == "??" && left && (after.spelling == "." || after.spelling == "[") {
+                return false
+            }
         }
         return left == right
     }

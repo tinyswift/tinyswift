@@ -686,6 +686,7 @@ impl Declarations<'_> {
                     _ if is_named(&m.name, "subscript") => "subscript".to_string(),
                     FuncKind::Getter | FuncKind::StaticGetter => format!("property '{}'", m.name),
                     FuncKind::Init => format!("initializer 'init({labels})'"),
+                    _ if is_named(&m.name, FAILABLE) => format!("initializer 'init({labels})'"),
                     _ => format!("method '{}'", m.name),
                 };
                 return Err(fail(&what, m.name_span));

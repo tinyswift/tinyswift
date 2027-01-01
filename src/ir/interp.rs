@@ -42,22 +42,23 @@ pub fn run(m: &Module, out: &mut String) -> Result<u64, Trap> {
 /// untrusted programs, such as from an AI agent, without hanging). The
 /// program cannot touch files.
 pub fn run_limited(m: &Module, out: &mut String, steps: u64) -> Result<u64, Trap> {
-    run_with(m, out, steps, Process { args: vec!["main".into()], stdin: None, files: false })
+    run_with(m, out, steps, Process { args: vec!["main".into()], stdin: None, files: false, errors: None })
 }
 
 /// `run_limited` on a thread with enough stack for deeply recursive
-/// programs: the output and how it ended.
-pub fn run_sandboxed(m: Module, steps: u64) -> (String, Result<u64, Trap>) {
+/// programs: the output, what went to standard error and how it ended.
+pub fn run_sandboxed(m: Module, steps: u64) -> (String, String, Result<u64, Trap>) {
     std::thread::Builder::new()
         .stack_size(1 << 30)
         .spawn(move || {
-            let mut out = String::new();
-            let r = run_limited(&m, &mut out, steps);
-            (out, r)
+            let (mut out, mut errors) = (String::new(), String::new());
+            let process = Process { args: vec!["main".into()], stdin: None, files: false, errors: Some(&mut errors) };
+            let r = run_with(&m, &mut out, steps, process);
+            (out, errors, r)
         })
         .expect("interpreter thread")
         .join()
-        .unwrap_or_else(|_| (String::new(), Err(Trap("internal error: the interpreter crashed".into()))))
+        .unwrap_or_else(|_| (String::new(), String::new(), Err(Trap("internal error: the interpreter crashed".into()))))
 }
 
 /// What a program sees of its process: its command-line arguments (the
@@ -79,6 +80,8 @@ pub struct Process<'a> {
     /// Whether the program may open and delete files (when false, every
     /// attempt fails, as for a missing file).
     pub files: bool,
+    /// Where its standard error goes, or to this process's.
+    pub errors: Option<&'a mut String>,
 }
 
 /// Like `run_limited`, with arguments and standard input.
@@ -90,7 +93,8 @@ pub fn run_with<'a>(m: &'a Module, out: &'a mut String, steps: u64, process: Pro
         funcs: m.funcs.iter().rev().map(|f| (f.name.as_str(), f)).collect(),
         out,
         process,
-        files: Vec::new(),
+        // Standard input, output and error are none of these.
+        files: vec![None, None, None],
         fuel: steps,
         globals: HashMap::new(),
         types: HashMap::new(),
@@ -625,9 +629,25 @@ impl Interp<'_> {
                     Op::FileWrite(h, a, n) => {
                         use std::io::Write;
                         let (at, n) = (int(get(a)) as usize, int(get(n)) as usize);
-                        let file = self.files.get_mut(int(get(h)) as usize).and_then(Option::as_mut);
-                        let done = file.map(|f| f.write_all(&self.memory[at..at + n]));
-                        Val::Int(if matches!(done, Some(Ok(()))) { n as i128 } else { -1 })
+                        let bytes = &self.memory[at..at + n];
+                        let done = match int(get(h)) {
+                            1 => {
+                                self.out.push_str(&String::from_utf8_lossy(bytes));
+                                true
+                            }
+                            2 => match &mut self.process.errors {
+                                Some(errors) => {
+                                    errors.push_str(&String::from_utf8_lossy(bytes));
+                                    true
+                                }
+                                None => std::io::stderr().write_all(bytes).is_ok(),
+                            },
+                            h => {
+                                let file = self.files.get_mut(h as usize).and_then(Option::as_mut);
+                                file.is_some_and(|f| f.write_all(bytes).is_ok())
+                            }
+                        };
+                        Val::Int(if done { n as i128 } else { -1 })
                     }
                     Op::FileClose(h) => {
                         let file = self.files.get_mut(int(get(h)) as usize).and_then(Option::take);

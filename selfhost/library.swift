@@ -14,10 +14,15 @@ struct RawLayout {
     let scalar: Bool
 }
 
+// The declarations of the sections that were needed.
+final class ParsedSections {
+    var items: [String: [Item]] = [:]
+}
+
 struct Library {
-    // The declarations of each section, and the source of `InlineArray`,
-    // where `$N` stands for the count.
-    var parts: [String: [Item]] = [:]
+    // The sources of the declarations of each section, and of
+    // `InlineArray`, where `$N` stands for the count.
+    var parts: [String: String] = [:]
     var inlineArray = ""
     // The part of the runtime that is written in tinyIR.
     var runtime = ""
@@ -26,17 +31,36 @@ struct Library {
     var runtimeParallel = ""
     // The first part of the main file of a test run.
     var testRunner = ""
+    // The top-level declarations, whichever modules a program imports:
+    // whether each is a function.
+    var names: [String: Bool] = [:]
+    let parsed = ParsedSections()
+    // What its conditions see.
+    var conditions = Conditions()
+
+    // The declarations of a section. (A program needs few of them.)
+    func items(_ name: String) throws -> [Item] {
+        if let items = parsed.items[name] {
+            return items
+        }
+        guard let source = parts[name] else {
+            return []
+        }
+        let items = try parseItems(source, operators: name == "arithmetic" || name == "decimals", conditions)
+        parsed.items[name] = items
+        return items
+    }
 }
 
 // (`operators` if it declares `prefix` ones.)
-func parseItems(_ text: String, operators: Bool = false) throws -> [Item] {
+func parseItems(_ text: String, operators: Bool = false, _ conditions: Conditions = Conditions()) throws -> [Item] {
     let chars = Array(text)
     var lexer = Lexer(src: chars, end: chars.count, pos: 0, inner: false, library: true)
     var tokens = try lexer.run()
     if operators {
         tokens = try resolveOperators([tokens]).0[0]
     }
-    var parser = Parser(toks: try parserTokens(tokens), pos: 0)
+    var parser = Parser(toks: try parserTokens(tokens, conditions), pos: 0)
     return try parser.file().items
 }
 
@@ -60,10 +84,15 @@ func parseLibrary(_ text: String) throws -> Library {
             library.runtimeOne = source
         } else if name == "runtimeParallel" {
             library.runtimeParallel = source
+        } else if name == "names" {
+            for line in lines {
+                let parts = line.split(separator: " ")
+                library.names[String(parts[0])] = parts[1] == "true"
+            }
         } else if name == "testRunner" {
             library.testRunner = source + "\n"
         } else if !name.isEmpty {
-            library.parts[name] = try parseItems(source, operators: name == "arithmetic" || name == "decimals")
+            library.parts[name] = source
         }
         name = String(line.split(separator: " ")[2])
         lines = []
@@ -161,10 +190,48 @@ func typeText(_ t: TypeRef) -> String {
 
 // The type `T` of the expression `T.self`.
 func typeSelf(_ e: Expr) -> TypeRef? {
-    guard case .member(let base, "self") = e.kind else {
+    switch e.kind {
+    case .optional(let x):
+        // `Int?.self` reads like a member of an optional value.
+        return typeSelf(x)
+    case .member(let base, "self"):
+        return namedTypeOf(base)
+    default:
         return nil
     }
-    return typeRefOf(base)
+}
+
+// The type that `e` names, which may have a `?` or be a dictionary's.
+func namedTypeOf(_ e: Expr) -> TypeRef? {
+    var t: TypeRef? = nil
+    switch e.kind {
+    case .array(let elems):
+        if let first = elems.first, let x = namedTypeOf(first) {
+            t = .array(x)
+        }
+    case .dict(let ks, let vs):
+        if !ks.isEmpty, let k = namedTypeOf(ks[0]), let v = namedTypeOf(vs[0]) {
+            t = .dict(k, v)
+        }
+    case .tuple(let labels, let elems):
+        var ts: [TypeRef] = []
+        for x in elems {
+            guard let m = namedTypeOf(x) else {
+                return nil
+            }
+            ts.append(m)
+        }
+        t = .tuple(labels, ts)
+    case .paren(let x):
+        return namedTypeOf(x)
+    case .bind(let x):
+        if let m = namedTypeOf(x) {
+            t = .optional(m)
+        }
+    default:
+        t = typeRefOf(e)
+    }
+    return t?.placed(e.at, end: e.end)
 }
 
 func typeRefOf(_ e: Expr) -> TypeRef? {
@@ -510,6 +577,20 @@ extension Checker {
         if source.mirrors && own["Mirror"] == nil && own["CustomReflectable"] == nil {
             names.append("mirror")
         }
+        if source.keyPaths && !keyPathNames.contains(where: { own[$0] != nil }) {
+            names.append("keyPaths")
+            if foundation {
+                names.append("comparators")
+            }
+        }
+        for x in libraryExtras where source.extras.contains(x.section) && (foundation || !x.foundation) {
+            if !x.names.contains(where: { own[$0] != nil }) {
+                names.append(x.section)
+            }
+        }
+        if urls && names.contains("files") {
+            names.append("filesURLs")
+        }
         if source.imports.contains("_Volatile") {
             names.append("volatile")
         }
@@ -534,10 +615,15 @@ extension Checker {
         }
         var items: [Item] = []
         for n in names {
-            items += library.parts[n] ?? []
+            items += try library.items(n)
         }
         for n in source.inlineArrays {
-            items += try parseItems(library.inlineArray.replacing("$N", with: String(n)))
+            // (`replacing` would add a part of the library to this compiler.)
+            var text = ""
+            for (k, part) in library.inlineArray.split(separator: "$", omittingEmptySubsequences: false).enumerated() {
+                text += k == 0 ? String(part) : part.hasPrefix("N") ? String(n) + String(part.dropFirst()) : "$" + String(part)
+            }
+            items += try parseItems(text)
         }
         var types: [Item] = []
         // Protocols the program declares, and those that refine them.
@@ -921,25 +1007,32 @@ extension Checker {
         return isClockInstant(l) ? (l, duration) : nil
     }
 
-    // `deadline + .seconds(1)` for `deadline += .seconds(1)`.
-    mutating func clockSum(_ target: Expr, _ op: String, _ value: Expr) -> Expr? {
-        if (op != "+=" && op != "-=") || !isMoment(target) {
+    // `deadline += .seconds(1)` and `total *= 2`, for times and durations,
+    // are calls of functions of the library.
+    mutating func changeMoment(_ target: Expr, _ op: String, _ value: Expr) -> Expr? {
+        let names = ["+=": "__add", "-=": "__subtract", "*=": "__multiply", "/=": "__divide"]
+        var plain = plainExpr(target)
+        if case .subscriptDefault(let base, let key, _) = target.kind {
+            plain = plainExpr(base) && plainExpr(key)
+        }
+        guard let name = names[op], plain, let t = try? expr(target, nil), case .named(let of) = t else {
             return nil
         }
-        return Expr(kind: .binary(op == "+=" ? "+" : "-", target, value)).placed(target.at, end: value.end)
+        let duration = of == "Duration" && isLibraryType("Duration")
+        if !duration && !((op == "+=" || op == "-=") && (isClockInstant(t) || isDate(t))) {
+            return nil
+        }
+        var base = Expr.name(of).placed(like: target)
+        if of.hasSuffix(".Instant") {
+            base = Expr.member(Expr.name(String(of.dropLast(8))).placed(like: target), "Instant").placed(like: target)
+        }
+        let args = [unlabeled(Expr.inOut(target).placed(like: target)), unlabeled(value)]
+        return Expr.call(.method(base, name), args).placed(target.at, end: value.end)
     }
 
     // Whether `t` is Foundation's `Date`.
     func isDate(_ t: Ty) -> Bool {
         return same(t, .named("Date")) && isLibraryType("Date")
-    }
-
-    // Whether `e` is a time that `+=` moves with the library's `+`.
-    mutating func isMoment(_ e: Expr) -> Bool {
-        guard plainExpr(e), let t = try? expr(e, nil) else {
-            return false
-        }
-        return isClockInstant(t) || isDate(t)
     }
 
     // `(1...9).contains(x)` for an `x` of another type than `Int`: the range
@@ -957,10 +1050,15 @@ extension Checker {
             }
             return Expr(kind: .cast(recv, "as", written(.array(t)).placed(recv.at, end: recv.end))).placed(like: recv)
         }
-        if name != "contains" || labels != [""] || !isLiteralRange(recv) || !plainExpr(args[0].value) {
+        // `("0"..."9").contains(c)`, too.
+        let text = isTextRange(recv)
+        if name != "contains" || labels != [""] || (!text && !isLiteralRange(recv)) || !plainExpr(args[0].value) {
             return nil
         }
-        guard let t = try? expr(args[0].value, nil), isNumeric(t), !same(t, .int) else {
+        guard let t = try? expr(args[0].value, nil) else {
+            return nil
+        }
+        if text ? (!same(t, .character) && !same(t, .named("Unicode.Scalar"))) : (!isNumeric(t) || same(t, .int)) {
             return nil
         }
         var range = recv
@@ -1324,7 +1422,7 @@ extension Checker {
         if n == "Double" && labels == ["bitPattern"] {
             return try redirect(.name("__tsDoubleFromBitPattern"), withoutLabels(args), expected)
         }
-        if (n == "Int" || n == "UInt") && labels == ["bitPattern"], case .pointer(.void, _) = try expr(args[0].value, nil) {
+        if (n == "Int" || n == "UInt") && labels == ["bitPattern"], case .pointer = try expr(args[0].value, nil) {
             return n == "Int" ? .int : .sized("UInt")
         }
         if let target = numericByName(n), isInteger(target), labels == ["clamping"] {
@@ -1385,9 +1483,12 @@ extension Checker {
             try utf8Encoding(args[0].value)
             return try redirect(.name("__tsDataOfString"), [unlabeled(recv)], nil)
         }
-        if foundation && name == "write" && labels == ["toFile", "atomically", "encoding"] {
+        if foundation && name == "write"
+            && (labels == ["toFile", "atomically", "encoding"] || labels == ["to", "atomically", "encoding"])
+        {
             try utf8Encoding(args[2].value)
-            return try redirect(.name("__tsWriteString"), [unlabeled(recv), unlabeled(args[0].value)], nil)
+            let write = labels[0] == "to" ? "__tsWriteStringTo" : "__tsWriteString"
+            return try redirect(.name(write), [unlabeled(recv), unlabeled(args[0].value)], nil)
         }
         return nil
     }
@@ -1563,7 +1664,7 @@ extension Checker {
                 }
                 if let f = endingSequenceMethod(name, args) {
                     // It may go on forever.
-                    return try redirect(.name(f), [unlabeled(checked(rt, recv)), unlabeled(args[0].value)], expected)
+                    return try redirect(.name(f), [unlabeled(checked(rt, recv))] + args.map { unlabeled($0.value) }, expected)
                 }
                 let elems = try redirect(.name("__tsCollect"), [unlabeled(checked(rt, recv))], nil)
                 return try redirectMethod(checked(elems, Expr.call(.name("__tsCollect"), [unlabeled(recv)]).placed(recv.at, end: recv.end)), name, args, labels, expected)
@@ -2026,7 +2127,7 @@ extension Checker {
                 message: "non-final class '\(name)' cannot conform to 'Sendable'; use '@unchecked Sendable'")
         }
         for c in info.cases {
-            for t in c.payload where !isSendable(t, [name]) {
+            for t in c.payload where !isSendableMember(c.name, t, name) {
                 throw CheckError(
                     message:
                     "associated value '\(c.name)' of 'Sendable'-conforming enum '\(name)' has non-Sendable type '\(display(t))'"
@@ -2038,7 +2139,7 @@ extension Checker {
                 throw CheckError(
                     message: "stored property '\(f.name)' of 'Sendable'-conforming class '\(name)' is mutable")
             }
-            if let t = f.ty, !isSendable(t, [name]) {
+            if let t = f.ty, !isSendableMember(f.name, t, name) {
                 throw CheckError(
                     message:
                     "stored property '\(f.name)' of 'Sendable'-conforming \(kind) '\(name)' has non-Sendable type '\(display(t))'"

@@ -679,17 +679,14 @@ func __tsLastWhere<T>(_ xs: [T], _ test: (T) throws -> Bool) rethrows -> T? {
     return nil
 }
 func zip<S: Sequence, T: Sequence>(_ first: S, _ second: T) -> [(S.Element, T.Element)] {
-    // (`first` may not end.)
-    let b = __tsCollect(second)
+    // (One of them may not end.)
+    var others = second.makeIterator()
     var out: [(S.Element, T.Element)] = []
-    if b.isEmpty {
-        return out
-    }
     for a in first {
-        out.append((a, b[out.count]))
-        if out.count == b.count {
+        guard let b = others.next() else {
             break
         }
+        out.append((a, b))
     }
     return out
 }
@@ -762,27 +759,84 @@ final class __UnownedBox<T: AnyObject> {
     init(_ value: T) { self.value = value }
 }
 // Key paths: see `sema/key_paths.rs`.
-struct KeyPath<Root, Value> {
+struct KeyPath<Root, Value>: Hashable {
     let __get: (Root) -> Value
+    // `.a[1].b`, which tells key paths with the same root apart.
+    let __id: String
+    // How to set it, for a key path that is one of the kinds below too.
+    let __set: ((inout Root, Value) -> Void)?
+    let __ref: ((Root, Value) -> Void)?
     func __read(_ root: Root) -> Value {
         return __get(root)
     }
+    static func == (a: KeyPath<Root, Value>, b: KeyPath<Root, Value>) -> Bool {
+        return a.__id == b.__id
+    }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(__id)
+    }
+    var debugDescription: String {
+        return __tsPathText(Root.self, __id)
+    }
+    func appending<Next>(path: KeyPath<Value, Next>) -> KeyPath<Root, Next> {
+        let first = __get
+        let next = path.__get
+        let set = path.__ref
+        var ref: ((Root, Next) -> Void)? = nil
+        if let set = set {
+            ref = { (root: Root, value: Next) in set(first(root), value) }
+        }
+        return KeyPath<Root, Next>(__get: { (root: Root) in next(first(root)) }, __id: __id + path.__id, __set: nil, __ref: ref)
+    }
+    var __asWritable: WritableKeyPath<Root, Value>? {
+        if let ref = __ref {
+            return WritableKeyPath<Root, Value>(__get: __get, __id: __id, __set: { (root: inout Root, value: Value) in ref(root, value) }, __ref: ref)
+        }
+        guard let set = __set else { return nil }
+        return WritableKeyPath<Root, Value>(__get: __get, __id: __id, __set: set, __ref: nil)
+    }
+    var __asReference: ReferenceWritableKeyPath<Root, Value>? {
+        guard let ref = __ref else { return nil }
+        return ReferenceWritableKeyPath<Root, Value>(__get: __get, __id: __id, __set: ref)
+    }
 }
-struct WritableKeyPath<Root, Value> {
+struct WritableKeyPath<Root, Value>: Hashable {
     let __get: (Root) -> Value
+    let __id: String
     let __set: (inout Root, Value) -> Void
+    let __ref: ((Root, Value) -> Void)?
     func __read(_ root: Root) -> Value {
         return __get(root)
     }
     func __write(_ root: inout Root, _ value: Value) {
         __set(&root, value)
     }
+    static func == (a: WritableKeyPath<Root, Value>, b: WritableKeyPath<Root, Value>) -> Bool {
+        return a.__id == b.__id
+    }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(__id)
+    }
+    var debugDescription: String {
+        return __tsPathText(Root.self, __id)
+    }
+    func appending<Next>(path: WritableKeyPath<Value, Next>) -> WritableKeyPath<Root, Next> {
+        let (first, next, put, set) = (__get, path.__get, __set, path.__set)
+        return WritableKeyPath<Root, Next>(
+            __get: { (root: Root) in next(first(root)) }, __id: __id + path.__id,
+            __set: { (root: inout Root, value: Next) in
+                var part = first(root)
+                set(&part, value)
+                put(&root, part)
+            }, __ref: nil)
+    }
     var __asKeyPath: KeyPath<Root, Value> {
-        return KeyPath<Root, Value>(__get: __get)
+        return KeyPath<Root, Value>(__get: __get, __id: __id, __set: __ref == nil ? __set : nil, __ref: __ref)
     }
 }
-struct ReferenceWritableKeyPath<Root, Value> {
+struct ReferenceWritableKeyPath<Root, Value>: Hashable {
     let __get: (Root) -> Value
+    let __id: String
     let __set: (Root, Value) -> Void
     func __read(_ root: Root) -> Value {
         return __get(root)
@@ -790,13 +844,36 @@ struct ReferenceWritableKeyPath<Root, Value> {
     func __write(_ root: Root, _ value: Value) {
         __set(root, value)
     }
+    static func == (a: ReferenceWritableKeyPath<Root, Value>, b: ReferenceWritableKeyPath<Root, Value>) -> Bool {
+        return a.__id == b.__id
+    }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(__id)
+    }
+    var debugDescription: String {
+        return __tsPathText(Root.self, __id)
+    }
+    func appending<Next>(path: WritableKeyPath<Value, Next>) -> ReferenceWritableKeyPath<Root, Next> {
+        let (first, next, put, set) = (__get, path.__get, __set, path.__set)
+        return ReferenceWritableKeyPath<Root, Next>(
+            __get: { (root: Root) in next(first(root)) }, __id: __id + path.__id,
+            __set: { (root: Root, value: Next) in
+                var part = first(root)
+                set(&part, value)
+                put(root, part)
+            })
+    }
     var __asKeyPath: KeyPath<Root, Value> {
-        return KeyPath<Root, Value>(__get: __get)
+        return KeyPath<Root, Value>(__get: __get, __id: __id, __set: nil, __ref: __set)
     }
     var __asWritableKeyPath: WritableKeyPath<Root, Value> {
         let set = __set
-        return WritableKeyPath<Root, Value>(__get: __get, __set: { (root: inout Root, value: Value) in set(root, value) })
+        return WritableKeyPath<Root, Value>(
+            __get: __get, __id: __id, __set: { (root: inout Root, value: Value) in set(root, value) }, __ref: set)
     }
+}
+func __tsPathText<Root>(_ root: Root.Type, _ id: String) -> String {
+    return "\\\(root)\(id)"
 }
 // A success or a failure (Swift requires `Failure: Error`).
 enum Result<Success, Failure> {
@@ -848,7 +925,7 @@ enum Result<Success, Failure> {
         }
     }
 
-    init(catching body: () throws -> Success) where Failure == any Error {
+    init(catching body: () throws(Failure) -> Success) {
         do {
             self = .success(try body())
         } catch {
@@ -1858,6 +1935,23 @@ func __tsClosedRange<Bound: Comparable>(_ lo: Bound, _ hi: Bound) -> ClosedRange
     precondition(lo <= hi, "Range requires lowerBound <= upperBound")
     return ClosedRange(uncheckedBounds: (lo, hi))
 }
+// What `dropFirst` gives for a sequence, which may go on forever.
+struct DropFirstSequence<Base: Sequence>: Sequence {
+    let __base: Base
+    let __limit: Int
+    func makeIterator() -> Base.Iterator {
+        var i = __base.makeIterator()
+        var left = __limit
+        while left > 0 && i.next() != nil {
+            left -= 1
+        }
+        return i
+    }
+}
+func __Sequence_dropFirst<S: Sequence>(_ s: S, _ n: Int = 1) -> DropFirstSequence<S> {
+    precondition(n >= 0, "Can't drop a negative number of elements from a sequence")
+    return DropFirstSequence<S>(__base: s, __limit: n)
+}
 struct StrideTo: Sequence {
     let _start: Int
     let _end: Int
@@ -1936,13 +2030,19 @@ func stride(from start: Double, through end: Double, by stride: Double) -> __Dou
 func readLine(strippingNewline: Bool = true) -> String? {
     return __tsReadLine(strippingNewline)
 }
-struct Duration: Comparable, CustomStringConvertible {
+struct Duration: Comparable, Hashable, CustomStringConvertible {
     let _nanoseconds: Int
     var components: (seconds: Int64, attoseconds: Int64) {
         return (Int64(_nanoseconds / 1_000_000_000), Int64(_nanoseconds % 1_000_000_000) * 1_000_000_000)
     }
     static var zero: Duration {
         return Duration(_nanoseconds: 0)
+    }
+    init(_nanoseconds: Int) {
+        self._nanoseconds = _nanoseconds
+    }
+    init(secondsComponent: Int64, attosecondsComponent: Int64) {
+        _nanoseconds = Int(secondsComponent) * 1_000_000_000 + Int(attosecondsComponent / 1_000_000_000)
     }
     static func seconds(_ seconds: Int) -> Duration {
         return Duration(_nanoseconds: seconds * 1_000_000_000)
@@ -1986,6 +2086,24 @@ struct Duration: Comparable, CustomStringConvertible {
     static func / (a: Duration, b: Int) -> Duration {
         return Duration(_nanoseconds: a._nanoseconds / b)
     }
+    static func __add(_ a: inout Duration, _ b: Duration) {
+        a = a + b
+    }
+    static func __subtract(_ a: inout Duration, _ b: Duration) {
+        a = a - b
+    }
+    static func __multiply(_ a: inout Duration, _ b: Double) {
+        a = a * b
+    }
+    static func __divide(_ a: inout Duration, _ b: Double) {
+        a = a / b
+    }
+    static func __multiply(_ a: inout Duration, _ b: Int) {
+        a = a * b
+    }
+    static func __divide(_ a: inout Duration, _ b: Int) {
+        a = a / b
+    }
     static func == (a: Duration, b: Duration) -> Bool {
         return a._nanoseconds == b._nanoseconds
     }
@@ -2017,10 +2135,10 @@ struct ContinuousClock {
         static func - (a: ContinuousClock.Instant, b: Duration) -> ContinuousClock.Instant {
             return ContinuousClock.Instant(_nanoseconds: a._nanoseconds - b._nanoseconds)
         }
-        static func += (a: inout ContinuousClock.Instant, b: Duration) {
+        static func __add(_ a: inout ContinuousClock.Instant, _ b: Duration) {
             a = a + b
         }
-        static func -= (a: inout ContinuousClock.Instant, b: Duration) {
+        static func __subtract(_ a: inout ContinuousClock.Instant, _ b: Duration) {
             a = a - b
         }
         static func == (a: ContinuousClock.Instant, b: ContinuousClock.Instant) -> Bool {
@@ -2075,10 +2193,10 @@ struct SuspendingClock {
         static func - (a: SuspendingClock.Instant, b: Duration) -> SuspendingClock.Instant {
             return SuspendingClock.Instant(_nanoseconds: a._nanoseconds - b._nanoseconds)
         }
-        static func += (a: inout SuspendingClock.Instant, b: Duration) {
+        static func __add(_ a: inout SuspendingClock.Instant, _ b: Duration) {
             a = a + b
         }
-        static func -= (a: inout SuspendingClock.Instant, b: Duration) {
+        static func __subtract(_ a: inout SuspendingClock.Instant, _ b: Duration) {
             a = a - b
         }
         static func == (a: SuspendingClock.Instant, b: SuspendingClock.Instant) -> Bool {
@@ -2159,6 +2277,13 @@ func __tsScalarUTF8(_ v: UInt32) -> [UInt8] {
         UInt8(0xF0 | (v >> 18)), UInt8(0x80 | ((v >> 12) & 0x3F)), UInt8(0x80 | ((v >> 6) & 0x3F)),
         UInt8(0x80 | (v & 0x3F)),
     ]
+}
+func __tsTextOfScalars(_ scalars: [Unicode.Scalar]) -> String {
+    var bytes: [UInt8] = []
+    for u in scalars {
+        bytes += Array(String(Character(u)).utf8)
+    }
+    return String(decoding: bytes, as: UTF8.self)
 }
 func __tsUnicodeScalars(_ s: String) -> [Unicode.Scalar] {
     var out: [Unicode.Scalar] = []
@@ -2588,7 +2713,11 @@ func __tsFormat(_ format: String, _ args: [__FormatArg]) -> String {
                     body = __tsGeneral(v, p, upper, alternate)
                 }
             }
-        case "s", "@":
+        case "@":
+            // Foundation gives these no width.
+            out += stringValue
+            continue
+        case "s":
             numeric = false
             body = stringValue
             if precision >= 0 && body.count > precision {
@@ -2884,17 +3013,6 @@ func __tsWriteString(_ s: String, _ path: String) throws {
         throw __FoundationError(path: path)
     }
 }
-class FileManager {
-    static let `default` = FileManager()
-    func fileExists(atPath path: String) -> Bool {
-        return __tsFileExists(path)
-    }
-    func removeItem(atPath path: String) throws {
-        if !__tsRemoveFile(path) {
-            throw __FoundationError(path: path)
-        }
-    }
-}
 typealias TimeInterval = Double
 struct Date: Comparable, Hashable, CustomStringConvertible, Sendable {
     let timeIntervalSinceReferenceDate: Double
@@ -2938,6 +3056,12 @@ struct Date: Comparable, Hashable, CustomStringConvertible, Sendable {
     }
     func advanced(by n: Double) -> Date {
         return addingTimeInterval(n)
+    }
+    static func __add(_ a: inout Date, _ b: Double) {
+        a = a + b
+    }
+    static func __subtract(_ a: inout Date, _ b: Double) {
+        a = a - b
     }
     static func + (a: Date, b: Double) -> Date {
         return a.addingTimeInterval(b)
@@ -3029,6 +3153,11 @@ func __tsParseDate(_ text: String) -> Date? {
 }
 @_extern(c) func getenv(_ name: UnsafePointer<Int8>) -> UnsafePointer<Int8>?
 @_extern(c) func getpid() -> Int32
+#if os(WASI)
+func __tsCSysconf(_ name: Int32) -> Int { 1 }
+#else
+@_extern(c, "sysconf") func __tsCSysconf(_ name: Int32) -> Int
+#endif
 @_extern(c, "exit") func __tsExit(_ status: Int32)
 var EXIT_SUCCESS: Int32 { return 0 }
 var EXIT_FAILURE: Int32 { return 1 }
@@ -3082,6 +3211,16 @@ struct ProcessInfo {
     }
     var processIdentifier: Int32 {
         return getpid()
+    }
+    var activeProcessorCount: Int {
+        #if os(macOS)
+        return max(__tsCSysconf(58), 1)
+        #else
+        return max(__tsCSysconf(84), 1)
+        #endif
+    }
+    var processorCount: Int {
+        return activeProcessorCount
     }
     var systemUptime: Double {
         return Double(__tsMonotonicNanos()) / 1e9
@@ -3152,10 +3291,15 @@ const DATA_BUFFERS: &str = include_str!("data_buffers.swift");
 /// Foundation's types for dates and for decimal numbers.
 const MIRROR: &str = include_str!("mirror.swift");
 const REGEX: &str = include_str!("regex.swift");
+/// Key paths that do not say what type they lead to, and what sorts by key
+/// paths (for programs that import Foundation).
+const KEY_PATHS: &str = include_str!("key_paths.swift");
+const COMPARATORS: &str = include_str!("comparators.swift");
 const REGEX_BUILDER: &str = include_str!("regex_builder.swift");
 const DATES: &str = include_str!("dates.swift");
 const URLS: &str = include_str!("urls.swift");
 const URLS_JSON: &str = include_str!("urls_json.swift");
+const FILES_URLS: &str = include_str!("files_urls.swift");
 const DECIMALS: &str = include_str!("decimals.swift");
 const DECIMALS_JSON: &str = include_str!("decimals_json.swift");
 
@@ -3526,12 +3670,22 @@ pub(super) fn add_prelude(program: &mut Program, foundation: bool) {
     if program.mirrors && !own.contains("Mirror") && !own.contains("CustomReflectable") {
         sources.push(MIRROR);
     }
+    if program.key_paths && !super::more::KEY_PATH_NAMES.iter().any(|n| own.contains(*n)) {
+        sources.push(KEY_PATHS);
+        if foundation {
+            sources.push(COMPARATORS);
+        }
+    }
     let threads = foundation && program.threads;
     if threads || program.dispatch && (foundation || imports("Dispatch")) {
         sources.push(DISPATCH);
     }
     if threads {
         sources.push(THREADS);
+    }
+    sources.extend(super::extras::sources(&program.extras, foundation, &own));
+    if urls && super::extras::has_files(&program.extras, &own) {
+        sources.push(FILES_URLS);
     }
     if volatile {
         sources.push(VOLATILE);
@@ -3616,8 +3770,10 @@ pub(super) fn add_library(program: &mut Program, own: &std::collections::HashSet
         t.span.end += LIBRARY_BASE + program.library_len;
     }
     program.library_len += src.len() + 1;
+    let tokens = crate::conditional::resolve(tokens, &program.conditions, &[]).expect("the library's conditions");
     let lib = crate::parser::parse(tokens).expect("the standard library parses");
     program.unchecked_sendable.extend(lib.unchecked_sendable);
+    program.class_members.extend(lib.class_members);
     // Its computed global variables join those of the program.
     let mut items = lib.items;
     let globals = |i: &Item| matches!(i, Item::Enum(e) if e.name == FILE_GLOBALS);
@@ -3710,9 +3866,11 @@ pub(super) fn inline_array(n: impl std::fmt::Display) -> String {
 /// The library's sources, each under a line `// === <name> ===`, for the
 /// self-hosted compiler (`tinyswift library-source`). In `inlineArray`,
 /// `$N` stands for the count; `lowering` and `runtime` (tinyIR) are the
-/// runtime of the code that compiler makes, and `testRunner` starts the
-/// main file of a test run.
+/// runtime of the code that compiler makes, `testRunner` starts the main
+/// file of a test run, and `names` lists `library_names`.
 pub(super) fn sources() -> String {
+    let mut names: Vec<_> = library_names().iter().map(|(n, func)| format!("{n} {func}")).collect();
+    names.sort();
     let sections = [
         ("prelude", PRELUDE),
         ("members", MEMBERS),
@@ -3737,11 +3895,14 @@ pub(super) fn sources() -> String {
         ("dates", DATES),
         ("urls", URLS),
         ("urlsJSON", URLS_JSON),
+        ("filesURLs", FILES_URLS),
         ("decimals", DECIMALS),
         ("decimalsJSON", DECIMALS_JSON),
         ("regex", REGEX),
         ("regex_builder", REGEX_BUILDER),
         ("mirror", MIRROR),
+        ("keyPaths", KEY_PATHS),
+        ("comparators", COMPARATORS),
         ("volatile", VOLATILE),
         ("synchronization", SYNCHRONIZATION),
         ("concurrency", super::concurrency::PRELUDE),
@@ -3753,8 +3914,10 @@ pub(super) fn sources() -> String {
         ("runtimeOne", include_str!("../../selfhost/one.tir")),
         ("runtimeParallel", include_str!("../../selfhost/parallel.tir")),
         ("testRunner", crate::TEST_RUNNER),
+        ("names", &names.join("\n")),
     ];
-    sections.iter().map(|(name, text)| format!("// === {name} ===\n{}\n", text.trim_end())).collect()
+    let extras = super::extras::ALL.iter().map(|x| (x.section, x.source));
+    sections.into_iter().chain(extras).map(|(name, text)| format!("// === {name} ===\n{}\n", text.trim_end())).collect()
 }
 
 /// The library's top-level declarations, whichever modules a program
@@ -3859,11 +4022,15 @@ pub(super) fn foundation_call(e: &mut Expr) -> Result<()> {
         Callee::Name(n, span) if n == "String" && labels == [Some("contentsOfFile"), Some("encoding")] => {
             ("__tsContentsOfFile", *span, None)
         }
+        Callee::Name(n, span) if n == "String" && labels == [Some("contentsOf"), Some("encoding")] => {
+            ("__tsContentsOfURL", *span, None)
+        }
         Callee::Method(recv, n, span)
-            if n == "write" && labels == [Some("toFile"), Some("atomically"), Some("encoding")] =>
+            if n == "write"
+                && matches!(labels.as_slice(), [Some("toFile" | "to"), Some("atomically"), Some("encoding")]) =>
         {
             let r = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, *span));
-            ("__tsWriteString", *span, Some(r))
+            (if labels[0] == Some("to") { "__tsWriteStringTo" } else { "__tsWriteString" }, *span, Some(r))
         }
         Callee::Method(recv, n, span) if n == "data" && labels == [Some("using")] => {
             let r = std::mem::replace(&mut **recv, Expr::new(ExprKind::Nil, *span));

@@ -48,7 +48,7 @@ fn shape(f: &FuncDecl) -> String {
 }
 
 /// Whether a literal has a fraction: `1.5` and `-1.5`.
-fn has_fraction(e: &Expr) -> bool {
+pub(super) fn has_fraction(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Float(_) => true,
         ExprKind::Paren(x) | ExprKind::Unary(_, x) => has_fraction(x),
@@ -181,8 +181,31 @@ impl Checker {
         told.get(name).map(|t| t.optional_inner().unwrap_or(*t)).filter(|t| self.takes_literal(literal, *t))
     }
 
+    /// For `reduce(0, +)` and an `(R, Element) -> R`: `Element`, if `p` is an
+    /// `R`. The operands of an operator have the same type.
+    pub(super) fn combined_type(
+        &mut self,
+        decl: &FuncDecl,
+        args: &[Arg],
+        p: &Param,
+        names: &[String],
+        bound: &HashMap<String, Type>,
+    ) -> Option<Type> {
+        let TypeRefKind::Name(name) = &p.ty.kind else { return None };
+        for (a, q) in args.iter().zip(&decl.params) {
+            if combines(&a.value)
+                && let TypeRefKind::Func(ps, r, ..) = &q.ty.kind
+                && let [first, second] = ps.as_slice()
+                && [first, &**r].iter().all(|t| matches!(&t.kind, TypeRefKind::Name(n) if n == name))
+            {
+                return self.partial_type(second, names, bound).filter(|t| !has_unknown(*t));
+            }
+        }
+        None
+    }
+
     /// Whether `e`, a number or a text, can be a `t` that it is not by itself.
-    fn takes_literal(&self, e: &Expr, t: Type) -> bool {
+    pub(super) fn takes_literal(&self, e: &Expr, t: Type) -> bool {
         let fits = match &e.kind {
             ExprKind::Str(_) if self.is_substring(t) => true,
             ExprKind::Str(parts) if t == Type::Character => {

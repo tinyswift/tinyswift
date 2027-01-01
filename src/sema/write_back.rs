@@ -304,6 +304,9 @@ impl Checker {
         self.counter += 1;
         let bound = format!("chained {}", self.counter);
         let Some(base) = take_bind(&mut call, &bound) else { return Ok(false) };
+        if has_bind(&mut call) {
+            call = Expr::new(ExprKind::OptionalEval(Box::new(call)), span);
+        }
         let t = self.expr(&mut base.clone(), None)?;
         let is_class = matches!(t.optional_inner(), Some(Type::Class(_)));
         if !is_class && !plain_expr(&base) {
@@ -406,12 +409,27 @@ fn put_place(e: &mut Expr, copy: &str, place: &Expr) {
     }
 }
 
-/// Replaces the first `x?` in `e` with the variable `bound`; gives `x`.
+/// Whether the chain `e` has an `x?`.
+fn has_bind(e: &mut Expr) -> bool {
+    let mut found = matches!(e.kind, ExprKind::BindOptional(_));
+    if !found && !matches!(e.kind, ExprKind::OptionalEval(_)) {
+        moves::for_each_child(e, &mut |c| found = found || has_bind(c));
+    }
+    found
+}
+
+/// Replaces the `x?` that the chain `e` starts with with the variable
+/// `bound`; gives `x`.
 fn take_bind(e: &mut Expr, bound: &str) -> Option<Expr> {
-    if let ExprKind::BindOptional(inner) = &mut e.kind {
+    if let ExprKind::BindOptional(inner) = &mut e.kind
+        && !has_bind(inner)
+    {
         let inner = std::mem::replace(&mut **inner, Expr::new(ExprKind::Nil, e.span));
         e.kind = ExprKind::Name(bound.to_string());
         return Some(inner);
+    }
+    if matches!(e.kind, ExprKind::OptionalEval(_)) {
+        return None;
     }
     let mut found = None;
     moves::for_each_child(e, &mut |c| {

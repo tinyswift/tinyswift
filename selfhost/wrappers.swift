@@ -525,7 +525,85 @@ func findWrappers(_ files: inout [[Token]]) throws -> [String: Wrapper] {
         }
         found[plain(name)] = wrapper
     }
+    if !found.isEmpty {
+        for f in 0..<files.count {
+            wrappedParameters(&files[f], found)
+        }
+    }
     return found
+}
+
+// Wrappers of parameters: `func f(@Clamped(9) n: Int) { ... }` is read as
+// `func f(n __w_n: Int) { @Clamped(9) var n: Int = __w_n; ... }`.
+func wrappedParameters(_ tokens: inout [Token], _ wrappers: [String: Wrapper]) {
+    var i = 0
+    while i < tokens.count {
+        defer { i += 1 }
+        if !isPunctToken(tokens[i], "(") {
+            continue
+        }
+        let end = closingBracket(tokens, i)
+        if end <= i + 1 {
+            continue
+        }
+        var starts: [(Int, Int)] = []
+        var at = i + 1
+        for list in splitTokens(Array(tokens[(i + 1)..<end])) {
+            let word = list.isEmpty ? "" : identText(list[0])
+            if word.hasPrefix("@") && wrappers[String(word.dropFirst())] != nil {
+                starts.append((at, at + list.count))
+            }
+            at += list.count + 1
+        }
+        if starts.isEmpty {
+            continue
+        }
+        var open = end
+        while open < tokens.count && !isPunctToken(tokens[open], "{") {
+            open += 1
+        }
+        if open == tokens.count {
+            continue
+        }
+        var inner: [Token] = []
+        var edits: [(Int, Int, [Token])] = []
+        for (from, to) in starts {
+            var after = from + 1
+            if isPunctIn(tokens, after, "<") {
+                after = closingAngle(tokens, after) + 1
+            }
+            if isPunctIn(tokens, after, "(") && !tokens[after].spaceBefore {
+                after = closingBracket(tokens, after) + 1
+            }
+            var colon = after + 1
+            while colon < to && !isPunctToken(tokens[colon], ":") {
+                colon += 1
+            }
+            if colon >= to {
+                continue
+            }
+            let name = tokens[colon - 1]
+            let hidden = "__w_" + identText(name)
+            inner += Array(tokens[from..<after])
+            inner += quotedTokens("var", name.at, name.end)
+            inner.append(name)
+            inner += quotedTokens(":", name.at, name.end)
+            var depth = 0
+            for k in (colon + 1)..<to {
+                depth += bracketStep(tokens[k])
+                if depth == 0 && isPunctToken(tokens[k], "=") {
+                    break
+                }
+                inner.append(tokens[k])
+            }
+            inner += quotedTokens("= " + hidden + " ;", name.at, name.end)
+            edits.append((from, colon, [tokens[after], nameToken(hidden, name.at, name.end, space: true)]))
+        }
+        tokens.insert(contentsOf: inner, at: open + 1)
+        for (from, to, new) in edits.reversed() {
+            tokens.replaceSubrange(from..<to, with: new)
+        }
+    }
 }
 
 // Reads the members of `wrapper` in the braces that open at `open`; returns

@@ -36,3 +36,32 @@ pub(super) fn type_ref_of(e: &Expr) -> Option<TypeRef> {
     };
     Some(TypeRef { kind, span: e.span })
 }
+
+/// `T` in `T.self`, where a type must stand.
+pub(super) fn type_in_self(e: &Expr) -> Option<TypeRef> {
+    match &e.kind {
+        // `Int?.self` reads like a member of an optional value.
+        ExprKind::OptionalEval(x) => type_in_self(x),
+        ExprKind::Member(base, m, _) if m == "self" => named_type(base),
+        _ => None,
+    }
+}
+
+/// The type `e` names, which may have a `?` or be a dictionary's.
+pub(super) fn named_type(e: &Expr) -> Option<TypeRef> {
+    let kind = match &e.kind {
+        ExprKind::ArrayLit(elems) => TypeRefKind::Array(Box::new(named_type(elems.first()?)?)),
+        ExprKind::DictLit(pairs) => {
+            let (k, v) = pairs.first()?;
+            TypeRefKind::Dict(Box::new(named_type(k)?), Box::new(named_type(v)?))
+        }
+        ExprKind::Tuple(elems) => {
+            let elems: Option<Vec<_>> = elems.iter().map(|(l, x)| Some((l.clone(), named_type(x)?))).collect();
+            TypeRefKind::Tuple(elems?)
+        }
+        ExprKind::Paren(x) => return named_type(x),
+        ExprKind::BindOptional(x) => TypeRefKind::Optional(Box::new(named_type(x)?), false),
+        _ => return type_ref_of(e),
+    };
+    Some(TypeRef { kind, span: e.span })
+}

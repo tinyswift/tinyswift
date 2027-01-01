@@ -1,8 +1,25 @@
-false
+["first", "second"]
+[255, 0, 65, 195]
+4 true
 true
-25 2
-first line
-second: héllo
+true
+no directory x
+["a", "empty", "note.txt", "raw.bin", "settings.json"]
+["b", "b/c"]
+["settings.json"]
+true true
+true false
+false true
+13 true
+true
+false true
+raw.bin is there
 false
-missing file throws
-removing a missing file throws
+already removed
+one
+4
+two
+three
+true
+two
+true

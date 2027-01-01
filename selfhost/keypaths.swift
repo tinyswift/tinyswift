@@ -6,13 +6,19 @@
 let referencePath = "ReferenceWritableKeyPath"
 let writablePath = "WritableKeyPath"
 let readPath = "KeyPath"
+// One that does not say what it leads to, and one that says nothing.
+let partialPath = "PartialKeyPath"
+let anyPath = "AnyKeyPath"
 
 func isPathType(_ name: String) -> Bool {
-    return name == readPath || name == writablePath || name == referencePath
+    return name == readPath || name == writablePath || name == referencePath || name == partialPath
 }
 
 // Whether a key path of the type `have` is one of the type `want` too.
 func isPathKind(_ have: String, _ want: String) -> Bool {
+    if want == partialPath {
+        return have == readPath || have == writablePath || have == referencePath
+    }
     return want == readPath && (have == writablePath || have == referencePath) || want == writablePath && have == referencePath
 }
 
@@ -23,7 +29,9 @@ func isPathType(_ t: TypeRef?) -> Bool {
     switch t.kind {
     case .generic(let n, _):
         return isPathType(n)
-    case .optional(let x):
+    case .name(let n):
+        return n == anyPath
+    case .optional(let x), .array(let x):
         return isPathType(x)
     default:
         return false
@@ -224,25 +232,123 @@ extension Checker {
         return Expr.call(.method(k, "__write"), [unlabeled(place), unlabeled(new)]).placed(target.at, end: target.end)
     }
 
-    // `KeyPath` and `[Root, Value]` if `t` is a key path.
+    // `KeyPath` and `[Root, Value]` if `t` is a key path. (Or
+    // `PartialKeyPath` and `[Root]`, or `AnyKeyPath`.)
     func pathFamily(_ t: Ty) -> (String, [Ty])? {
-        guard case .named(let n) = t, isPathType(genericBase(n)), let members = typeMembers[n],
-            let root = members.params["Root"], let value = members.params["Value"]
-        else {
+        guard case .named(let n) = t else {
             return nil
         }
-        return (genericBase(n), [root, value])
+        if n == anyPath && isLibraryType(n) {
+            return (n, [])
+        }
+        guard isPathType(genericBase(n)), let members = typeMembers[n], let root = members.params["Root"] else {
+            return nil
+        }
+        if let value = members.params["Value"] {
+            return (genericBase(n), [root, value])
+        }
+        return (genericBase(n), [root])
     }
 
-    // The property that gives a key path of the type `have` as a `want`, if
-    // it is a kind of that.
-    func pathConversion(_ have: Ty, _ want: Ty) -> String? {
-        guard case .named(let h) = have, isPathType(genericBase(h)), let (of, args) = pathFamily(have),
-            let (name, wanted) = pathFamily(want), isPathKind(of, name), sameTypes(args, wanted)
+    // The checked key path `x`, a `have`, as a `want`, if it is a kind of
+    // that.
+    func pathConversion(_ x: Expr, _ have: Ty, _ want: Ty) -> Expr? {
+        guard case .named = want, let (of, args) = pathFamily(have), let (name, wanted) = pathFamily(want), of != name,
+            of != anyPath
         else {
             return nil
         }
-        return "__as" + name
+        if name == partialPath || name == anyPath {
+            if name == partialPath && !same(args[0], wanted[0]) {
+                return nil
+            }
+            return erasedPath(x, of, args, name)
+        }
+        if of == partialPath || !isPathKind(of, name) || !sameTypes(args, wanted) {
+            return nil
+        }
+        return Expr.member(x, "__as" + name).placed(like: x)
+    }
+
+    // The checked key path `x`, a `have` with the types `args`, as a
+    // `PartialKeyPath` or `AnyKeyPath`.
+    func erasedPath(_ x: Expr, _ have: String, _ args: [Ty], _ name: String) -> Expr {
+        let any = TypeRef.name("Any").placed(x.at, end: x.end)
+        func closure(_ from: TypeRef, _ kind: String, _ to: TypeRef) -> Arg {
+            let held = Expr(kind: .cast(Expr.name("$x").placed(like: x), kind, to)).placed(like: x)
+            var c = Closure(params: [Param(name: "$x", type: from, at: x.at)], implicitParams: false, ret: nil, body: [])
+            c.body = [Stmt(kind: .expr(held), at: x.at, end: x.end)]
+            return unlabeled(Expr.closure(c).placed(like: x))
+        }
+        let root = written(args[0])
+        var path = x
+        if have != partialPath {
+            if have != readPath {
+                path = Expr.member(path, "__as" + readPath).placed(like: x)
+            }
+            let value = written(args[1])
+            let whole = TypeRef.generic(readPath, [root, value]).placed(x.at, end: x.end)
+            path = Expr.call(
+                    .name("__tsPartialKeyPath"), [unlabeled(path), closure(value, "as", any), closure(whole, "as", any)]
+            ).placed(like: x)
+        }
+        if name == partialPath {
+            return path
+        }
+        let whole = TypeRef.generic(partialPath, [root]).placed(x.at, end: x.end)
+        return Expr.call(
+                .name("__tsAnyKeyPath"), [unlabeled(path), closure(any, "as?", root), closure(whole, "as", any)]
+        ).placed(like: x)
+    }
+
+    // The cast of the checked key path `x`, of the type `from`, to the key
+    // path type `to`.
+    func castPath(_ x: Expr, _ kind: String, _ from: Ty, _ to: Ty, _ e: Expr) -> Expr? {
+        let inner = optionalInner(from)
+        guard optionalInner(to) == nil, let (have, args) = pathFamily(inner ?? from), let (name, wanted) = pathFamily(to),
+            name != anyPath, name != partialPath || have == anyPath
+        else {
+            return nil
+        }
+        func member(_ x: Expr, _ m: String) -> Expr {
+            return Expr.member(x, m).placed(like: e)
+        }
+        func ask(_ x: Expr, _ of: String) -> Expr {
+            let type = TypeRef.generic(of, wanted.map { written($0) }).placed(e.at, end: e.end)
+            return Expr(kind: .cast(x, "as?", type)).placed(like: e)
+        }
+        let path = inner == nil ? x : Expr(kind: .bind(x)).placed(like: e)
+        let asRead = have == readPath ? path : member(path, "__as" + readPath)
+        let how = name == writablePath ? "__asWritable" : "__asReference"
+        var asked: Expr
+        if name == partialPath {
+            asked = ask(member(path, "__partial"), partialPath)
+        } else if sameTypes(args, wanted) {
+            if name == readPath {
+                if have == readPath {
+                    return nil
+                }
+                asked = asRead
+            } else {
+                asked = member(asRead, how)
+            }
+        } else {
+            asked = ask(have == partialPath || have == anyPath ? member(path, "__path") : asRead, readPath)
+            if name != readPath {
+                asked = Expr(kind: .optional(member(Expr(kind: .bind(asked)).placed(like: e), how))).placed(like: e)
+            }
+        }
+        if inner != nil {
+            asked = Expr(kind: .optional(asked)).placed(like: e)
+        }
+        switch kind {
+        case "as!":
+            return Expr.force(asked).placed(like: e)
+        case "is":
+            return Expr.binary("!=", asked, Expr(kind: .null).placed(like: e)).placed(e.at, e.at, end: e.end)
+        default:
+            return asked
+        }
     }
 
     // What the key path `e` stands for: the closure if that is what is
@@ -256,26 +362,117 @@ extension Checker {
             return Expr.closure(c).placed(like: e)
         }
         let family = want == nil ? nil : pathFamily(want!)
-        let parts = try pathParts(c, family?.1[0], family?.0 ?? "", e)
-        let value = family?.1[1] ?? parts.value
-        guard case .named(let made) = try genericType(parts.name, [parts.root, value]) else {
+        let types = family?.1 ?? []
+        let parts = try pathParts(c, types.first, family?.0 ?? "", e)
+        let value = types.count == 2 ? types[1] : parts.value
+        let name = family?.0 == readPath ? readPath : parts.name
+        guard case .named(let made) = try genericType(name, [parts.root, value]) else {
             return nil
         }
-        var args = [Arg(label: "__get", value: parts.get)]
-        if parts.name != readPath {
-            args.append(Arg(label: "__set", value: pathSetter(c, parts.root, value, parts.name == writablePath, e)))
+        var args = [Arg(label: "__get", value: parts.get), Arg(label: "__id", value: pathText(c, e))]
+        let nothing = Expr(kind: .null).placed(like: e)
+        if name == readPath {
+            for (label, kind) in [("__set", writablePath), ("__ref", referencePath)] {
+                let has = parts.name == kind && same(value, parts.value)
+                let set = has ? pathSetter(c, parts.root, value, kind == writablePath, e) : nothing
+                args.append(Arg(label: label, value: set))
+            }
+        } else {
+            args.append(Arg(label: "__set", value: pathSetter(c, parts.root, value, name == writablePath, e)))
+            if name == writablePath {
+                args.append(Arg(label: "__ref", value: nothing))
+            }
         }
-        return Expr.call(.name(made), args).placed(like: e)
+        let path = Expr.call(.name(made), args).placed(like: e)
+        if let to = want, let from = family?.0, from == partialPath || from == anyPath {
+            return pathConversion(path, .named(made), to) ?? path
+        }
+        return path
+    }
+
+    // `.a[1].b` for the key path `c`: with the values of its indices.
+    func pathText(_ c: Closure, _ e: Expr) -> Expr {
+        guard case .expr(let body) = c.body[0].kind else {
+            return e
+        }
+        var parts: [Piece] = []
+        func index(_ i: Expr) {
+            guard case .name(let n) = i.kind else {
+                parts.append(.interp(i))
+                return
+            }
+            guard let k = c.captureNames.firstIndex(of: n) else {
+                return
+            }
+            if case .implicitMember(let m) = c.captureValues[k].kind {
+                // (`.first` alone says no type.)
+                parts.append(.lit("." + m))
+            } else {
+                parts.append(.interp(c.captureValues[k]))
+            }
+        }
+        func add(_ e: Expr) {
+            switch e.kind {
+            case .subscriptExpr(let x, let i):
+                add(x)
+                parts.append(.lit("["))
+                if case .tuple(let labels, let all) = i.kind {
+                    for k in 0..<all.count {
+                        parts.append(.lit((labels[k].isEmpty ? "_" : labels[k]) + ": "))
+                        index(all[k])
+                        parts.append(.lit(", "))
+                    }
+                } else {
+                    index(i)
+                }
+                parts.append(.lit("]"))
+            case .subscriptDefault(let x, let i, let d):
+                add(x)
+                parts.append(.lit("["))
+                index(i)
+                parts.append(.lit(", default: "))
+                index(d)
+                parts.append(.lit("]"))
+            case .member(let x, let m):
+                add(x)
+                parts.append(.lit("." + m))
+            case .field(let x, let k):
+                add(x)
+                parts.append(.lit(".\(k)"))
+            case .force(let x):
+                add(x)
+                parts.append(.lit("!"))
+            case .bind(let x):
+                add(x)
+                parts.append(.lit("?"))
+            case .optional(let x):
+                add(x)
+            default:
+                break
+            }
+        }
+        add(body)
+        // (One piece for `.a.b`, so that it is a literal.)
+        var joined: [Piece] = []
+        for p in parts {
+            if case .lit(let next) = p, case .lit(let before)? = joined.last {
+                joined[joined.count - 1] = .lit(before + next)
+            } else {
+                joined.append(p)
+            }
+        }
+        return Expr(kind: .str(joined)).placed(like: e)
     }
 
     // The type of the key path `e` with the root `root`, unless it is written
     // in it, as a `family`.
     mutating func keyPathType(_ e: Expr, _ root: Ty?, _ family: String) throws -> Ty {
         let parts = try pathParts(pathLiteral(e)!, root, family, e)
-        return try genericType(parts.name, [parts.root, parts.value])
+        return try genericType(family, family == partialPath ? [parts.root] : [parts.root, parts.value])
     }
 
-    // The type of the key path `c` (`family` unless empty), its root and value
+    // The type of the key path `c` (`family` if that says that it can be
+    // set), its root and value
     // types and the closure that reads the value.
     mutating func pathParts(_ c: Closure, _ root: Ty?, _ family: String, _ e: Expr) throws -> PathParts {
         var get = c
@@ -295,7 +492,7 @@ extension Checker {
             throw CheckError(message: "cannot infer key path type from context", at: e.at, end: e.end)
         }
         var name = family
-        if name.isEmpty {
+        if name != writablePath && name != referencePath {
             name = readPath
             for inout in [false, true] where name == readPath {
                 var trial = self

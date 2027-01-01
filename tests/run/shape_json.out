@@ -1,0 +1,29 @@
+d1 [shape_json.Shape.circle(radius: 2.0), shape_json.Shape.rect(w: 3.0, h: 1.0), shape_json.Shape.empty] true 1709287200.0 top
+{
+  "made" : "2024-03-01T10:00:00Z",
+  "meta" : {
+    "a" : 1
+  },
+  "name" : "d1",
+  "parent" : {
+    "title" : "top"
+  },
+  "shapes" : [
+    {
+      "height" : 1,
+      "type" : "rect",
+      "width" : 3
+    },
+    {
+      "type" : "empty"
+    }
+  ],
+  "tags" : [
+    "x"
+  ]
+}
+missing radius 0
+corrupted ["type"]
+mismatch Double ["width"]
+corrupted []
+[shape_json.Shape.empty] nil

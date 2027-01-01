@@ -1,0 +1,13 @@
+["Hello", "World", "x"] ["a", "b", "c"]
+["a", "b", "", "c"] ["a", "b--c"]
+[[1], [4]] 2
+true true false
+= 2 x=1
+2 [Range(0..<1), Range(2..<3), Range(3..<4)] [Range(0..<2)]
+x [2] x
+a+b+c abXc 1: 2
+[1, 9, 4, 9] [1, 4]
+one 2 2
+2 2
+1 [1, 2]
+["a", "b"] a

@@ -2154,9 +2154,44 @@ impl Checker {
         self.struct_info(id).name == "Date" && self.type_places.get("Date").is_some_and(|p| stdlib::is_library(*p))
     }
 
-    /// Whether `e` is a time that `+=` moves with the library's `+`.
-    pub(super) fn is_moment(&mut self, e: &Expr) -> bool {
-        plain_expr(e) && self.expr(&mut e.clone(), None).is_ok_and(|t| self.is_instant(t) || self.is_date(t))
+    /// `deadline += .seconds(1)` and `total *= 2`, for times and durations,
+    /// are calls of functions of the library.
+    pub(super) fn change_moment(&mut self, target: &Expr, op: BinOp, value: &Expr) -> Option<Expr> {
+        let name = match op {
+            BinOp::Add => "__add",
+            BinOp::Sub => "__subtract",
+            BinOp::Mul => "__multiply",
+            BinOp::Div => "__divide",
+            _ => return None,
+        };
+        let plain = match &target.kind {
+            ExprKind::DictDefault(base, key, _) => plain_expr(base) && plain_expr(key),
+            _ => plain_expr(target),
+        };
+        if !plain {
+            return None;
+        }
+        let t = self.expr(&mut target.clone(), None).ok()?;
+        let Type::Struct(id) = t else { return None };
+        let of = self.struct_info(id).name.clone();
+        let duration = of == "Duration" && self.type_places.get("Duration").is_some_and(|p| stdlib::is_library(*p));
+        if !duration && !(matches!(op, BinOp::Add | BinOp::Sub) && (self.is_instant(t) || self.is_date(t))) {
+            return None;
+        }
+        // (Not the place of `target`, which `write_back` looks for.)
+        let at = Span::new(target.span.start, target.span.start);
+        let base = match of.split_once('.') {
+            Some((clock, member)) => {
+                let clock = Expr::new(ExprKind::Name(clock.into()), at);
+                ExprKind::Member(Box::new(clock), member.into(), at)
+            }
+            None => ExprKind::Name(of),
+        };
+        let place = Expr::new(ExprKind::InOut(Box::new(target.clone())), target.span);
+        let args = vec![Arg { label: None, value: place }, Arg { label: None, value: value.clone() }];
+        let callee = Callee::Method(Box::new(Expr::new(base, at)), name.into(), at);
+        let kind = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
+        Some(Expr::new(kind, at.to(value.span)))
     }
 
     /// `(1...9).contains(x)` for an `x` of another type than `Int`: the
@@ -2185,11 +2220,13 @@ impl Checker {
             return;
         }
         let [Arg { label: None, value }] = whole else { return };
-        if name != "contains" || !is_literal_range(recv) || !plain_expr(value) {
+        // `("0"..."9").contains(c)`, too.
+        let text = is_text_range(recv);
+        if name != "contains" || !text && !is_literal_range(recv) || !plain_expr(value) {
             return;
         }
         let Ok(t) = self.expr(&mut value.clone(), None) else { return };
-        if !t.is_numeric() || t == Type::Int {
+        if if text { t != Type::Character && !self.is_scalar_type(t) } else { !t.is_numeric() || t == Type::Int } {
             return;
         }
         if let ExprKind::Paren(inner) = &mut recv.kind {
@@ -2383,10 +2420,7 @@ fn resumed_with(c: &Closure) -> Option<&Expr> {
 
 /// `T` in `T.self`.
 fn type_named(x: &Expr) -> Option<TypeRef> {
-    match &x.kind {
-        ExprKind::Member(base, m, _) if m == "self" => type_refs::type_ref_of(base),
-        _ => None,
-    }
+    type_refs::type_in_self(x)
 }
 
 /// `AsyncStream.makeStream(of: Int.self)`, `AsyncStream<Int>.makeStream()`
@@ -2477,10 +2511,7 @@ fn rewrite_task_group(e: &mut Expr, group: &str) -> Result<()> {
     for a in std::mem::take(args) {
         match a.label.as_deref() {
             Some(l @ ("of" | "returning")) => {
-                let t = match &a.value.kind {
-                    ExprKind::Member(base, m, _) if m == "self" => type_refs::type_ref_of(base),
-                    _ => None,
-                };
+                let t = type_refs::type_in_self(&a.value);
                 let Some(t) = t else {
                     return Err(Diagnostic::error(a.value.span, "expected a type, as in 'Int.self'"));
                 };

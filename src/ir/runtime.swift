@@ -3151,24 +3151,36 @@ func _tsReadFile(_ path: Int) -> (Bool, Int) {
     return (ok, s)
 }
 
+/// Writes string `s` to the open file `h`: whether it worked.
+func _writeText(_ h: Int, _ s: Int) -> Bool {
+    let n = _tsStrCount(s)
+    var done = 0
+    while done < n {
+        let wrote = _tsFileWrite(h, s + 32 + done, n - done)
+        if wrote <= 0 {
+            return false
+        }
+        done += wrote
+    }
+    return true
+}
+
 /// Replaces the file at `path` with string `s`: whether it worked.
 func _tsWriteFile(_ path: Int, _ s: Int) -> Bool {
     let h = _openPath(path, 1)
     if h < 0 {
         return false
     }
-    let n = _tsStrCount(s)
-    var done = 0
-    var ok = true
-    while done < n {
-        let wrote = _tsFileWrite(h, s + 32 + done, n - done)
-        if wrote <= 0 {
-            ok = false
-            break
-        }
-        done += wrote
-    }
+    let ok = _writeText(h, s)
     return _tsFileClose(h) == 0 && ok
+}
+
+/// Writes string `s` to standard output (`h` is 1), after all that was printed
+/// before, or to standard error (2): whether it worked.
+func _tsWriteStream(_ h: Int, _ s: Int) -> Bool {
+    // This writes what was printed, even if `s` is empty.
+    _ = _tsFileWrite(h, s + 32, 0)
+    return _writeText(h, s)
 }
 
 /// Traps with a message made of strings `prefix` and `s`.

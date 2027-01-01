@@ -1,0 +1,17 @@
+nil 1 ["a", "c"] 2
+["c"]
+0 100
+1 70
+2 short 30
+3 70
+4 closed
+[{"deposited":{"_0":100,"note":"x"}},{"withdrawn":{"amount":30}},{"withdrawn":{"amount":100}},{"closed":{}},{"deposited":{"_0":1}}]
+true
+14 32
+32 77
+1 4
+2 5
+3 6
+2.0
+bc true b true false a 14.0
+[(name: "Ada", age: 36)] Optional(36)

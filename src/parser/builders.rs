@@ -87,6 +87,7 @@ struct Body {
     protocol: bool,
     /// What stands after its `:`.
     inherits: Vec<String>,
+    generics: Vec<String>,
     open: usize,
     end: usize,
 }
@@ -104,6 +105,7 @@ fn types(tokens: &[Token]) -> Vec<Body> {
         if name.is_empty() || is(tokens.get(i.wrapping_sub(1)), &Tok::Dot) {
             continue;
         }
+        let generics = parameters(tokens, i + 1);
         let mut open = i + 2;
         while kind == "extension" && is(tokens.get(open), &Tok::Dot) {
             name = word(tokens.get(open + 1)).to_string();
@@ -118,10 +120,21 @@ fn types(tokens: &[Token]) -> Vec<Body> {
         }
         if is(tokens.get(open), &Tok::LBrace) {
             let end = close(tokens, open);
-            all.push(Body { name, extension: kind == "extension", protocol: kind == "protocol", inherits, open, end });
+            let (extension, protocol) = (kind == "extension", kind == "protocol");
+            all.push(Body { name, extension, protocol, inherits, generics, open, end });
         }
     }
     all
+}
+
+/// The generic parameters after the name at `at`.
+fn parameters(tokens: &[Token], at: usize) -> Vec<String> {
+    let open = at + 1;
+    if !is(tokens.get(open), &Tok::Lt) || tokens[open].space_before {
+        return Vec::new();
+    }
+    let end = close_angle(tokens, open).min(tokens.len());
+    split(tokens.get(open + 1..end).unwrap_or_default()).iter().map(|p| word(p.first()).to_string()).collect()
 }
 
 /// The labels of the parameters between two parentheses.
@@ -402,6 +415,16 @@ fn attributes(
         if !(open..end).any(|k| own.contains_key(&k)) {
             continue;
         }
+        let mut generics = parameters(tokens, at);
+        for b in all.iter().filter(|b| b.open < i && b.end > i) {
+            generics.extend(all.iter().filter(|x| x.name == b.name).flat_map(|x| x.generics.clone()));
+        }
+        // `@Rows<T>`: where such a function is called, `T` is what the
+        // statements say.
+        let seen = |b: &Use| {
+            let own = b.1.iter().any(|t| matches!(&t.tok, Tok::Ident(n) if generics.contains(n)));
+            (b.0.clone(), if own { Vec::new() } else { b.1.clone() })
+        };
         let mut from = open + 1;
         let mut params = Vec::new();
         for p in split(&tokens[open + 1..end]) {
@@ -421,7 +444,7 @@ fn attributes(
                     format!("result builder attribute '{}' can only be applied to a parameter of function type", b.0);
                 return Err(Diagnostic::error(p[0].span, message));
             }
-            params.push(Param { label, function: function || builder.is_some(), builder: builder.cloned() });
+            params.push(Param { label, function: function || builder.is_some(), builder: builder.map(seen) });
             from += p.len() + 1;
         }
         takers.entry(name).or_default().push(params);

@@ -187,7 +187,8 @@ extension Lower {
             if case .name("super") = base.kind {
                 return try place(.member(.selfRef, field))
             }
-            if let o = typeNamed(base) {
+            if let named = typeNamed(base) {
+                let o = c.staticHolder(named, field)
                 let t = try typeOf(e, nil)
                 usesGlobal(o + "." + field, c.structs[o]!.statics[field]?.mutable ?? true, t)
                 return Place(root: .global(try staticGlobal(o, field)), ty: t)
@@ -294,7 +295,7 @@ extension Lower {
             guard let x = fieldNamed(info(n), field), let t = x.ty else {
                 throw missing("this place")
             }
-            if isClass, case .function = optionalInner(t) ?? t, !holdsTask(n) {
+            if isClass && !holdsTask(n) && c.functionsIn(t, []) {
                 f.needsMain = true
             }
             if case .memory(let at, let offset) = p.root, p.steps.isEmpty {

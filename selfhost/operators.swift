@@ -165,7 +165,8 @@ struct OperatorTable {
     var builders = BuilderTable()
     // The associated types that protocols name in their headers, which are
     // looked for in all files, too: what `P<Int>` is about.
-    var primary: [String: [String]] = ["Sequence": ["Element"], "IteratorProtocol": ["Element"], "AsyncSequence": ["Element", "Failure"],
+    var primary: [String: [String]] = [
+        "RawRepresentable": ["RawValue"], "Identifiable": ["ID"], "Strideable": ["Stride"], "SetAlgebra": ["Element"], "Sequence": ["Element"], "IteratorProtocol": ["Element"], "AsyncSequence": ["Element", "Failure"],
         "AsyncIteratorProtocol": ["Element", "Failure"], "RangeExpression": ["Bound"]]
 
     // The `typealias` declarations at the top level.
@@ -726,7 +727,7 @@ func firstAny(_ tokens: [Token]) -> Int {
         let t = tokens[k]
         switch t.tok {
         case .ident(let n):
-            if ["Any", "AnyHashable", "is", "Mirror", "dump"].contains(n) {
+            if ["Any", "AnyHashable", "is", "Mirror", "dump", "FileManager", "FileHandle", "Pipe", "executableURL"].contains(n) || keyPathNames.contains(n) {
                 return t.at
             }
             if n == "as" && k + 1 < tokens.count {

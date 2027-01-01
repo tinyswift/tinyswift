@@ -33,7 +33,7 @@ extension Checker {
             if isCall && member == "init" {
                 inst = try inferGenericInit(name, args, args.map { $0.label }, nil)
             } else {
-                inst = try inferMemberBase(name, member, args)
+                inst = try inferMemberBase(name, member, args, expected)
             }
         }
         let named = Expr.name(inst).placed(like: base)
@@ -91,6 +91,8 @@ extension Checker {
                 return false
             }
             return isGenericName(base) || isImplicitMember(base)
+        case .call(.name(keyPathName), _):
+            return true
         case .call(.name(let n), let args):
             return differInResults(n, args)
         default:
@@ -151,7 +153,7 @@ extension Checker {
 
     // The instance of `name` whose static method or case `member` takes
     // `args`.
-    mutating func inferMemberBase(_ name: String, _ member: String, _ args: [Arg]) throws -> String {
+    mutating func inferMemberBase(_ name: String, _ member: String, _ args: [Arg], _ expected: Ty?) throws -> String {
         let d = genericDecl(name)!
         var failed: CheckError? = nil
         for c in d.body.cases where c.name == member && c.payload.count == args.count {
@@ -173,6 +175,17 @@ extension Checker {
                 return try inferArguments(name, d.generics, m.generics, m.params.map { Optional($0.type) }, m.requires, filled)
             } catch let error as CheckError {
                 failed = failed ?? error
+            }
+            // `let xs: [Row<Int>] = Rows.none()`: what it gives says more.
+            if let want = expected, !hasUnknown(want), let ret = m.ret {
+                let value = checked(want, .null)
+                var params: [TypeRef?] = [ret]
+                params += m.params.map { Optional($0.type) }
+                if let t = try? inferArguments(
+                    name, d.generics, m.generics, params, m.requires, [Arg(label: "", value: value)] + filled)
+                {
+                    return t
+                }
             }
         }
         throw failed

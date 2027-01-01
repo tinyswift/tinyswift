@@ -75,6 +75,27 @@ func __String_range(
     }
     return found
 }
+func __String_enumerateLines(_ s: String, invoking body: @escaping (String, inout Bool) -> Void) {
+    var stop = false
+    var line = ""
+    var open = false
+    for c in s {
+        if c.isNewline {
+            body(line, &stop)
+            if stop {
+                return
+            }
+            line = ""
+            open = false
+        } else {
+            line.append(c)
+            open = true
+        }
+    }
+    if open {
+        body(line, &stop)
+    }
+}
 func __String_replacingOccurrences(
     _ s: String, of target: String, with replacement: String, options: __CompareOptions,
     range: Range<__StringIndex>? = nil
@@ -252,4 +273,107 @@ func __tsHexDigit(_ b: UInt8) -> UInt8? {
     default:
         return nil
     }
+}
+// `1,234,567` for `1234567`.
+func __tsGrouped(_ digits: String) -> String {
+    var out = ""
+    var left = digits.count
+    for c in digits {
+        out.append(c)
+        left -= 1
+        if left > 0 && left % 3 == 0 {
+            out.append(",")
+        }
+    }
+    return out
+}
+func __Int_formatted(_ x: Int) -> String {
+    return (x < 0 ? "-" : "") + __tsGrouped("\(x.magnitude)")
+}
+func __Double_formatted(_ x: Double) -> String {
+    if x.isNaN {
+        return "NaN"
+    }
+    let sign = x < 0 || (x == 0 && 1 / x < 0) ? "-" : ""
+    if x.isInfinite {
+        return sign + "∞"
+    }
+    let parts = String(format: "%.6f", abs(x)).split(separator: ".")
+    var fraction = String(parts[1])
+    while fraction.last == "0" {
+        fraction.removeLast()
+    }
+    return sign + __tsGrouped(String(parts[0])) + (fraction.isEmpty ? "" : "." + fraction)
+}
+// `a, b, and c`
+func __Array_formatted(_ xs: [String]) -> String {
+    if xs.count < 3 {
+        return xs.joined(separator: " and ")
+    }
+    return xs.dropLast().joined(separator: ", ") + ", and " + xs[xs.count - 1]
+}
+// What `.number`, `.percent` and `.currency(code:)` say of a number's text.
+struct __NumberStyle {
+    struct Precision {
+        let __low: Int
+        let __high: Int
+        static func fractionLength(_ n: Int) -> Precision {
+            return Precision(__low: n, __high: n)
+        }
+        static func fractionLength(_ r: ClosedRange<Int>) -> Precision {
+            return Precision(__low: r.lowerBound, __high: r.upperBound)
+        }
+    }
+    struct Grouping {
+        let __on: Bool
+        static let automatic = Grouping(__on: true)
+        static let never = Grouping(__on: false)
+    }
+    var __before = ""
+    var __after = ""
+    var __times = 1.0
+    var __low = 0
+    var __high = 6
+    var __groups = true
+    static var number: __NumberStyle {
+        return __NumberStyle()
+    }
+    static var percent: __NumberStyle {
+        return __NumberStyle(__after: "%", __times: 100)
+    }
+    static func currency(code: String) -> __NumberStyle {
+        let signs = ["USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "INR": "₹"]
+        let digits = code == "JPY" ? 0 : 2
+        return __NumberStyle(__before: signs[code] ?? code + "\u{a0}", __low: digits, __high: digits)
+    }
+    func precision(_ p: Precision) -> __NumberStyle {
+        var s = self
+        s.__low = p.__low
+        s.__high = p.__high
+        return s
+    }
+    func grouping(_ g: Grouping) -> __NumberStyle {
+        var s = self
+        s.__groups = g.__on
+        return s
+    }
+    func __text(_ sign: String, _ digits: String, _ fraction: String) -> String {
+        var f = fraction
+        while f.count > __low && f.last == "0" {
+            f.removeLast()
+        }
+        return sign + __before + (__groups ? __tsGrouped(digits) : digits) + (f.isEmpty ? "" : "." + f) + __after
+    }
+}
+func __Int_formatted(_ x: Int, _ style: __NumberStyle) -> String {
+    let zeros = String(repeating: "0", count: style.__low)
+    return style.__text(x < 0 ? "-" : "", "\(x.magnitude)", zeros)
+}
+func __Double_formatted(_ x: Double, _ style: __NumberStyle) -> String {
+    if x.isNaN || x.isInfinite {
+        return x.formatted()
+    }
+    let parts = String(format: "%.\(style.__high)f", abs(x * style.__times)).split(separator: ".")
+    let sign = x < 0 || (x == 0 && 1 / x < 0) ? "-" : ""
+    return style.__text(sign, String(parts[0]), parts.count > 1 ? String(parts[1]) : "")
 }

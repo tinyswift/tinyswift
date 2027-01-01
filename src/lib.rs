@@ -3,7 +3,9 @@
 pub mod any_patterns;
 pub mod ast;
 pub mod build_cache;
+mod captured;
 pub mod cheader;
+mod closure_types;
 pub mod codegen_c;
 pub mod conditional;
 pub mod coro;

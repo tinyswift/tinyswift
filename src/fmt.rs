@@ -428,7 +428,10 @@ impl<'a> Printer<'a> {
         };
         op && {
             let (l, r) = self.bound(line, j);
-            l == r
+            // `a??.b` looks into an optional in an optional.
+            let chain = self.toks[t].tok == Tok::QuestionQuestion
+                && matches!(line.get(j + 1).and_then(|i| self.tok(*i)), Some(Tok::Dot | Tok::LBracket));
+            l == r && !(chain && l)
         }
     }
 

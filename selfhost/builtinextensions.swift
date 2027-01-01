@@ -336,8 +336,31 @@ extension Checker {
             return
         }
         if builtinInstances[instanceName(t)] == nil {
-            _ = try typeInstance(parts.0, parts.1, d, nil, t)
+            do {
+                _ = try typeInstance(parts.0, parts.1, d, nil, t)
+            } catch let error as CheckError {
+                // `func chunked() -> [[Element]]` works with arrays of its
+                // arrays, and so on: those at some depth go without it.
+                if !error.message.contains(tooDeep) {
+                    throw error
+                }
+            }
         }
+    }
+
+    // `Optional<Int>` in `.unit` where an `Int?` is wanted, if an extension of
+    // `Optional` has it: `Int.unit` is another one.
+    mutating func optionalWith(_ name: String, _ expected: Ty?) throws -> Expr? {
+        guard let t = expected, optionalInner(t) != nil, extendedGenerics["Optional"] != nil else {
+            return nil
+        }
+        try instantiateExtended(t)
+        guard let n = memberOwner(t), let info = structs[n],
+            staticMember(n, name) != nil || info.staticMethods.contains(where: { $0.name == name })
+        else {
+            return nil
+        }
+        return Expr.name(n).placed(access.nameAt, end: access.nameAt)
     }
 
     // The type of `self` in the members of the type `n`.
@@ -487,6 +510,9 @@ extension Checker {
     // The library's version of a sequence's method that stops as soon as it
     // knows enough: the sequence may go on forever.
     func endingSequenceMethod(_ name: String, _ args: [Arg]) -> String? {
+        if name == "dropFirst" && args.count < 2 {
+            return "__Sequence_dropFirst"
+        }
         guard args.count == 1 else {
             return nil
         }
@@ -697,6 +723,32 @@ extension Checker {
         }
     }
 
+    // Whether `e` can be a `t` if that is one of the parameters `generics`.
+    mutating func fitsConstraints(_ owner: String, _ e: Expr, _ t: TypeRef, _ generics: [GenericParam]) throws -> Bool {
+        guard case .name(let n) = t.kind, let g = generics.first(where: { $0.name == n }), !g.constraints.isEmpty,
+            !isImplicitMember(e), let given = try? expr(e, nil), !hasUnknown(given)
+        else {
+            return true
+        }
+        if !g.constraints.allSatisfy({ conforms(given, $0) }) {
+            return false
+        }
+        // `where C.Element == Element`
+        for r in g.assocReqs {
+            guard case .same(let m, let at, let written) = r, !m.isEmpty, let have = try? memberType(given, m, at) else {
+                continue
+            }
+            let saved = typeParams
+            typeParams = typeMembers[owner]?.params ?? [:]
+            let found = try? resolve(written)
+            typeParams = saved
+            guard let want = found, hasUnknown(want) || same(want, have) else {
+                return false
+            }
+        }
+        return true
+    }
+
     // Whether a `t` is a regular expression, and not a text.
     func isRegex(_ t: Ty) -> Bool {
         guard case .named(let n) = t else {
@@ -728,7 +780,7 @@ extension Checker {
         guard let n = extendedName(rt), declares(n, name), !ofIndex || isDictionary(rt) else {
             return nil
         }
-        if isBuiltinMethod(n, sourceMember(name)) {
+        if isBuiltinMethod(n, sourceMember(name)) || isLibraryMethod(n, sourceMember(name)) {
             let declared = structs[n]!.methods.filter { $0.name == name }
             let generic = (genericMethods[n] ?? []).filter { $0.decl.name == name && $0.decl.kind != "static" }
             let (all, given) = withMemberDefaults(declared, args, labels)
@@ -748,14 +800,23 @@ extension Checker {
                 }
                 // (A closure is for another one than `sorted(by: KeyPath<...>)`.)
                 var suits = true
-                for (k, a) in all.enumerated() {
-                    if case .closure = a.value.kind, k < g.decl.params.count, isData(g.decl.params[k].type) {
+                for (k, a) in all.enumerated() where k < g.decl.params.count {
+                    if case .closure = a.value.kind {
+                        let p = g.decl.params[k].type
+                        var bounded = false
+                        if case .name(let n) = p.kind {
+                            bounded = g.decl.generics.contains(where: { $0.name == n && !$0.constraints.isEmpty })
+                        }
+                        // (`split { $0 == 0 }` neither.)
+                        suits = suits && !isData(p) && !bounded
+                    } else if try !fitsConstraints(n, a.value, g.decl.params[k].type, g.decl.generics) {
+                        // (`split(separator: 0)` is for no `C: Collection`.)
                         suits = false
                     }
                 }
                 fits = fits || suits
             }
-            if !same.isEmpty {
+            if !fits && !same.isEmpty {
                 fits = try accepts(same, all)
             }
             access.recording = saved
@@ -782,6 +843,18 @@ extension Checker {
         guard let n = extendedName(t), hasSubscript(n) else {
             return nil
         }
+        // (Most indices of dictionaries are keys: what those are need not be
+        // tried with the library's subscript again and again.)
+        if usesExtensions && isDictionary(t) && takesOnlyIndices(n) {
+            switch index.kind {
+            case .str, .int, .tuple, .binary:
+                return nil
+            default:
+                guard let it = try? expr(index, nil), case .named(let name) = it, name.contains("__DictionaryIndex<") else {
+                    return nil
+                }
+            }
+        }
         let recording = access.recording
         access.recording = false
         defer { access.recording = recording }
@@ -794,6 +867,16 @@ extension Checker {
         }
         access.recording = recording
         return try userSubscript(n, index)
+    }
+
+    // Whether the only subscript of the dictionary type `n` is the library's.
+    func takesOnlyIndices(_ n: String) -> Bool {
+        for g in structs[n]!.getters where isNamed(g.name, "subscript") {
+            guard g.params.count == 1, case .named(let name) = g.params[0], name.contains("__DictionaryIndex<") else {
+                return false
+            }
+        }
+        return !(genericMethods[n] ?? []).contains { isNamed($0.decl.name, "subscript") }
     }
 
     // The type whose subscript `x[index]` means, for an `x` of type `t`.
