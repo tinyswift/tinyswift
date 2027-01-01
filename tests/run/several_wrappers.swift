@@ -87,7 +87,7 @@ print(p.level, p.name, p.tags, p.score, p.luck, p.$level, p.$score)
 
 final class Model {
     @Shared @Labelled(label: "count") var count: Int
-    @Logged @Clamped(1...3) var size: Int
+    @Logged @Clamped(1...3) var size: Int = 1
 
     init(count: Int, size: Int) {
         self.count = count

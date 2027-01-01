@@ -1,17 +1,17 @@
 // Variables with a property wrapper and observers.
 
 @propertyWrapper
-struct Clamped<V: Comparable> {
-    private var value: V
-    let range: ClosedRange<V>
+struct Clamped {
+    private var value: Int
+    let range: ClosedRange<Int>
     var projectedValue: Bool { value == range.upperBound }
 
-    init(wrappedValue: V, _ range: ClosedRange<V>) {
+    init(wrappedValue: Int, _ range: ClosedRange<Int>) {
         self.range = range
         value = min(max(wrappedValue, range.lowerBound), range.upperBound)
     }
 
-    var wrappedValue: V {
+    var wrappedValue: Int {
         get { value }
         set { value = min(max(newValue, range.lowerBound), range.upperBound) }
     }

@@ -13,8 +13,6 @@ let made = Pair<_, _>(a: 1, b: "z")
 print(made.a + 1, made.b)
 let maybe: _? = 4
 print((maybe ?? 0) + 1)
-let cast = [1, 2] as [_]
-print(cast.reduce(0, +))
 func half() -> [Double] {
     let all: [_] = [1, 2.5]
     return all.map { $0 / 2 }

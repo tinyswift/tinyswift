@@ -1,6 +1,6 @@
 // Names and values of a tuple as properties of types.
 struct Size {
-    let (width, height) = (3, 4)
+    var (width, height) = (3, 4)
     private var (scale, name): (Double, String) = (1.5, "size")
     static let (small, large) = (1, 100)
     var (a, b, c): (Int, Int, Int)

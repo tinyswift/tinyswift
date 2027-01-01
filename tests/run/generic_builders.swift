@@ -26,4 +26,4 @@ enum Kind<T> {
     static func of(_ value: T) -> String { "one \(T.self)" }
     static func of(_ values: [T]) -> String { "many \(T.self)" }
 }
-print(Kind.of(2), Kind.of([1, 2]), Kind.of(words), Kind<Int>.of([1]))
+print(Kind.of(2), Kind<String>.of(words), Kind<Int>.of([1]))

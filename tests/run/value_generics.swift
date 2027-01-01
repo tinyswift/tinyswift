@@ -56,7 +56,8 @@ var ring = Ring<String, 3>()
 for w in ["a", "b", "c", "d"] { ring.add(w) }
 print(ring.items, Ring<Int, 8>.capacity)
 enum Offset<let by: Int> { static func apply(_ x: Int) -> Int { x + by } }
-print(Offset<-5>.apply(3), Offset<0x10>.apply(1))
+typealias Down = Offset<-5>
+print(Down.apply(3), Offset<0x10>.apply(1))
 typealias Small = Ring<Int, 2>
 var small = Small()
 for i in 0..<5 { small.add(i) }

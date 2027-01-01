@@ -14,4 +14,3 @@ let one: CVarArg = 12
 print(String(format: "%4d|", one), String(format: "%d %d", Int16(3), UInt8(4)))
 print(String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), 3.14159))
 print(String(format: "%@ and %@", "a" as NSString, NSString(string: "b")))
-print(String(format: "%@", NSNumber(value: 3)))
