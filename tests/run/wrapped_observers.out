@@ -6,7 +6,9 @@ will 400
 81 to 100, full: true
 will 300
 name: none, then some
-4 1 some 4
+digit: 4, then 2
+4 1 some 2
+digit: 2, then 9
 9
 name: other, then other!
 1 0 other!

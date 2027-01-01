@@ -56,7 +56,7 @@ struct Settings {
         willSet(next) { print("name: \(name), then \(next)") }
     }
     @Shared @Clamped(0...9) var digit = 4 {
-        didSet { digit = max(digit, oldValue) }
+        didSet { print("digit: \(oldValue), then \(digit)") }
     }
     var changes = 0
 }
