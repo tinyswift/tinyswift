@@ -683,7 +683,9 @@ struct TestPass {
         }
         call += q(")")
         var shown = "\(identText(name))(\(labels))"
-        if let d = attribute.display {
+        // (`a name with spaces` is shown as one that '@Test' gives.)
+        let isRaw = identText(name).contains { !$0.isLetter && !$0.isNumber && $0 != "_" }
+        if let d = attribute.display ?? (isRaw ? identText(name) : nil) {
             shown = "\"\(d)\""
         }
 

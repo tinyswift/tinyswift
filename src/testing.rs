@@ -460,6 +460,11 @@ impl Pass<'_> {
             return Err(Diagnostic::error(at, "'@Test' can only be applied to a function"));
         }
         let name = tokens[func + 1].clone();
+        // (`a name with spaces` is shown as one that '@Test' gives.)
+        let mut attribute = attribute;
+        if word(Some(&name)).contains(|c: char| !c.is_alphanumeric() && c != '_') {
+            attribute.display.get_or_insert(word(Some(&name)).to_string());
+        }
         let Some(open) = (func..tokens.len()).find(|i| tokens[*i].tok == Tok::LParen) else {
             return Err(Diagnostic::error(name.span, "expected '(' after the function's name"));
         };

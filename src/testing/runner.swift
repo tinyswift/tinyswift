@@ -142,8 +142,8 @@ func __tsRequire<T>(
     if let value {
         return value
     }
-    __tsIssue("Expectation failed: (\(text) → nil)", loc, comment())
-    throw __TsFailure(description: "Expectation failed: (\(text) → nil)")
+    __tsIssue("Expectation failed: \(text) → nil", loc, comment())
+    throw __TsFailure(description: "Expectation failed: \(text) → nil")
 }
 func __tsNeeded<E>(_ error: E?) throws -> E {
     guard let error else {
@@ -213,7 +213,7 @@ func __tsThrowsNothing<R>(_ loc: String, _ comment: __TsComment?, _ body: () thr
 }
 func __tsUnexpected(_ error: any Error, _ loc: String, _ comment: __TsComment?) {
     __tsIssue(
-        "Expectation failed: an error was not expected but \"\(error)\" of type \(type(of: error)) was thrown",
+        "Expectation failed: an error was thrown when none was expected: \"\(error)\" of type \(type(of: error))",
         loc, comment)
 }
 @discardableResult

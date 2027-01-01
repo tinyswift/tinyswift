@@ -22,7 +22,7 @@
 ✔ Test one() passed.
 ◇ Suite Hidden started.
 ✘ Test inside() recorded an issue at suites.swift:83:9: Expectation failed: (n → nil) == 1
-✘ Test inside() recorded an issue at suites.swift:84:17: Expectation failed: (n → nil)
+✘ Test inside() recorded an issue at suites.swift:84:17: Expectation failed: n → nil
 ✘ Test inside() failed with 2 issues.
 ✔ Test alone() passed.
 ✘ Suite "Numbers" failed with 3 issues.
