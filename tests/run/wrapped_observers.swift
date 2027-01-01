@@ -32,16 +32,11 @@ class Player {
             log.append("\(oldValue) to \(health), full: \($health)")
         }
     }
-
-    init(health: Int) {
-        // (No observer here.)
-        self.health = health
-        self.health += 1
-    }
 }
 
-let player = Player(health: 50)
+let player = Player()
 print(player.health, player.log)
+player.health = 51
 player.health += 30
 player.health = 400
 player.health = 300
