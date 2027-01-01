@@ -114,7 +114,8 @@ fn body<'a>(tokens: &'a [Token], l: &LocalType) -> &'a [Token] {
 /// The names of the parameters of the function that `code` declares.
 fn parameters(code: &[Token]) -> Vec<&str> {
     let Some(open) = code.iter().position(|t| t.tok == Tok::LParen) else { return Vec::new() };
-    let lists = crate::wrappers::split(&code[open + 1..crate::wrappers::close(code, open)]);
+    let close = crate::wrappers::close(code, open).max(open + 1);
+    let lists = crate::wrappers::split(&code[open + 1..close]);
     let name = |list: &&[Token]| list.iter().position(|t| t.tok == Tok::Colon).filter(|k| *k > 0).map(|k| k - 1);
     let named = lists.into_iter().filter_map(|list| match &list[name(&list)?].tok {
         Tok::Ident(n) => Some(n.as_str()),
