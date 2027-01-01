@@ -787,15 +787,30 @@ func __c{n}({own}) {effects}{result}{{
                 return self.expr(e, Some(some));
             }
         } else if let Type::Class(id) = t {
-            let subclasses = (0..self.structs.len() as u32).map(StructId).filter(|s| self.is_subclass(*s, id));
-            for s in subclasses.collect::<Vec<_>>() {
-                if self.erasable(self.nominal_type(s), any) {
-                    let message = format!(
-                        "casting to '{any}' is not supported yet when the value may be a '{t}', which only its subclass '{}' conforms to",
-                        self.nominal_type(s)
-                    );
-                    return Err(Diagnostic::error(span, message));
+            // The subclasses that conform, but for those of another one.
+            let count = self.structs.len() as u32;
+            let conforming = |s: &StructId| self.is_subclass(*s, id) && self.erasable(self.nominal_type(*s), any);
+            let all: Vec<StructId> = (0..count).map(StructId).filter(conforming).collect();
+            let first = |s: &&StructId| !all.iter().any(|o| o != *s && self.is_subclass(**s, *o));
+            let firsts: Vec<Type> = all.iter().filter(first).map(|s| self.nominal_type(*s)).collect();
+            if !firsts.is_empty() {
+                let cast = |value: Expr, kind: CastKind, ty: TypeRef| {
+                    let value = Box::new(value);
+                    Expr::new(ExprKind::Cast { value, kind, ty, target: Type::Unknown }, span)
+                };
+                let result = TypeRef { kind: TypeRefKind::Name("__R".into()), span };
+                *e = cast(Expr::new(ExprKind::Nil, span), CastKind::As, result.clone());
+                for s in firsts {
+                    let value = || checked(value.clone(), t);
+                    let is = cast(value(), CastKind::Is, self.written(s, span));
+                    let held = cast(value(), CastKind::AsForced, self.written(s, span));
+                    let held = cast(Expr::new(ExprKind::Paren(Box::new(held)), span), CastKind::As, result.clone());
+                    let rest = Box::new(e.clone());
+                    *e = Expr::new(ExprKind::Ternary(Box::new(is), Box::new(held), rest), span);
                 }
+                let r = self.expr(e, Some(some));
+                strip_checked(e);
+                return r;
             }
         }
         // What an optional holds.

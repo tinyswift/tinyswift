@@ -165,11 +165,15 @@ version `0.1` in the published package.
 
 ### Tests
 
-`tinyswift test` runs the package's tests, written as with Swift Testing:
-files under `Tests/` mark functions with `@Test` (optionally with a display
-name) and check conditions with `#expect`. A failed expectation is reported
-with its location and source text, and the run goes on; a test that
-`throws` fails with the error it threw.
+`tinyswift test` runs the package's tests, written with Swift Testing:
+files under `Tests/` mark functions with `@Test` and check conditions with
+`#expect`. A failed expectation is reported with its location, source text
+and values, and the run goes on; a test that `throws` fails with the error it
+threw. Display names, `arguments:`, `@Suite` and other types of tests, traits
+(`.disabled`, `.enabled(if:)`, `.tags`, `.bug`), `#require`,
+`#expect(throws:)`, `withKnownIssue`, `confirmation` and `async` tests work as
+in Swift (a `.timeLimit` is accepted, but does not stop a test). Classes of
+XCTest (`import XCTest`) run too.
 
 ```swift
 import Testing
@@ -185,6 +189,10 @@ import Testing
 ✔ Test greetsByName() passed.
 ✔ Test run with 1 test passed.
 ```
+
+If the name were wrong, the run would say
+`Expectation failed: greeting(for: "Ann") == "Hello, Ann!"`, and for variables
+what they hold: `(count → 3) == 4`.
 
 `tinyswift fmt` formats code in place (the whole package without
 arguments; `--check` only lists the files it would change, for CI). It
@@ -438,9 +446,11 @@ of retaining it. Classes can own noncopyable values, and closures passed
 along and local functions can borrow them. See `tests/run/noncopyable.swift`
 and `tests/run/noncopyable_in_class.swift`.
 
-Swift 6.2's fixed-size and view types are there too: `InlineArray<3, Int>`
-holds exactly three elements (an array literal must have three, and copies
-are independent values), and `xs.span` (of an array or an inline array) is a
+Swift 6.2's fixed-size and view types are there too: `InlineArray<3, Int>`,
+or `[3 of Int]`, holds exactly three elements (an array literal must have
+three, and copies are independent values; the elements are on the heap here).
+Types and functions of your own can have numbers as parameters as well:
+`struct Matrix<let rows: Int, let columns: Int>`. And `xs.span` (of an array or an inline array) is a
 read-only `Span` that may not outlive what it views: functions do not return
 spans, types do not store them and escaping closures do not capture them.
 `xs.mutableSpan` is a `MutableSpan`, which changes the elements in place. The
@@ -507,14 +517,24 @@ interpreter and the WebAssembly backend provide the C math functions
 ### Pointers
 
 `UnsafeMutablePointer<T>` and `UnsafePointer<T>` work as in Swift, for
-integer, floating-point and `Bool` pointees (and structs of them, below): `allocate(capacity:)`,
+integer, floating-point and `Bool` pointees (and structs of them, below):
+`allocate(capacity:)`,
 `deallocate()`, `initialize(repeating:count:)`, `initialize(to:)`,
 `pointee`, subscripts, `advanced(by:)`, `p + n` and `==`. They are passed
 to C functions as C pointers. As in Swift, nothing is checked: they are the
 explicit escape hatch for buffers shared with C and for low-level code.
+Pointers to other types (`UnsafeMutablePointer<String>`) have the same members;
+only C functions cannot take them.
 
-Raw pointers have `load(as:)`, `storeBytes(of:as:)` and `copyMemory`, and
-`UnsafeBufferPointer`, its mutable and its raw variants are collections.
+Where a function takes a pointer, an array, text and `&x` can be passed, as in
+Swift: `write(1, "text", 4)`, `read(0, &buffer, buffer.count)`. The pointer is
+good for the call only, and it is to a copy, which is written back after the
+call for `&x`. With `import Foundation` (or `Glibc`, `Darwin`), C's `malloc`,
+`free`, `memcpy`, `strlen`, `strcmp`, `qsort` and others like them are there.
+
+Raw pointers have `load(as:)`, `storeBytes(of:as:)`, `copyMemory`, and
+arithmetic in bytes, and `UnsafeBufferPointer`, its mutable and its raw
+variants are collections.
 `withUnsafeBufferPointer`, `withUnsafeBytes` and their mutable variants give
 one for the elements of an array or for one value. The buffer is a copy,
 which the mutable ones write back at the end, so a call takes time in
@@ -652,9 +672,10 @@ let total = await withTaskGroup(of: Int.self) { group in
 print(total)
 ```
 
-Each task runs on its own stack. `Task { ... }` starts its
-body at once and runs it until it finishes or waits. Waiting lets the
-other tasks run: for a continuation, for another task's `value`, in
+Each task runs on its own stack. As in Swift, the code that makes a
+`Task { ... }` goes on first: the task starts when that code waits or
+finishes, in the order the tasks were made, and not at all if the program ends
+before. Waiting lets the other tasks run: for a continuation, for another task's `value`, in
 `Task.sleep` or in `Task.yield()`. A task whose body throws keeps its error
 for `try await task.value`. Stacks switch with a few instructions on x86-64, AArch64 and
 RISC-V 64 (C, Cranelift and LLVM backends). WebAssembly and the interpreter

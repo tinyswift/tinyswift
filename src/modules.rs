@@ -33,6 +33,10 @@ pub const MARK: char = '\u{E000}';
 /// declaration private to a file. (No module's name starts with a digit.)
 pub const PRIVATE: &str = "0f";
 
+/// At the end of the name of a set of functions, for those of them that the
+/// type checker does not know itself.
+pub const OWN: &str = "o";
+
 /// The modules a program is made of.
 #[derive(Clone, Debug, Default, Hash)]
 pub struct Modules {
@@ -61,9 +65,21 @@ pub fn plain(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// What the library's types that stand for others are called in Swift.
+const SHOWN: [(&str, &str); 5] = [
+    ("__MutableSlots<", "UnsafeMutablePointer<"),
+    ("__Slots<", "UnsafePointer<"),
+    ("__AnySequence<", "any Sequence<"),
+    ("__AnyCollection<", "any Collection<"),
+    ("__AnyElements<", "any IteratorProtocol<"),
+];
+
 /// `plain` for messages: when they name declarations of one name in
 /// several modules, `Module.name` tells them apart.
 pub fn plain_message(text: &str) -> Cow<'_, str> {
+    if let Some((hidden, shown)) = SHOWN.iter().find(|(hidden, _)| text.contains(hidden)) {
+        return Cow::Owned(plain_message(&text.replace(hidden, shown)).into_owned());
+    }
     if let Some((before, rest)) = text.split_once("__Metatype<") {
         let mut depth = 1;
         let mut last = ' ';
@@ -297,7 +313,7 @@ pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
         (0..file.file_count()).map(|i| file.file_start(i)).map(|s| (s, file.module_at(s).to_string())).collect();
     if !file.has_dependencies()
         && !program.access.values().any(AccessMark::restricted)
-        && !program.items.iter().any(|i| declared_names(i).iter().any(|(n, _)| hides_library(n, file)))
+        && !program.items.iter().any(|i| declared_names(i).iter().any(|(n, _)| hides_library(n)))
     {
         return Ok(());
     }
@@ -358,6 +374,13 @@ pub fn resolve(program: &mut Program, file: &SourceFile) -> Result<()> {
         }
     }
     program.overloads = r.sets.into_iter().map(|(names, set)| (set, names)).collect();
+    // A function that the type checker itself knows comes after all others
+    // (see `Checker::builtin_overload`).
+    for (set, mut names) in program.overloads.clone() {
+        if names.pop_if(|(n, _)| sema::is_builtin(n)).is_some() {
+            program.overloads.insert(format!("{set}{OWN}"), names);
+        }
+    }
     Ok(())
 }
 
@@ -447,10 +470,10 @@ fn declared_names(item: &Item) -> Vec<(&str, Span)> {
 }
 
 /// Whether a declaration of `name` must be renamed because the library
-/// has one. Without dependencies, a function replaces the library's of
-/// its name, but a type must not: the library's own code uses it.
-fn hides_library(name: &str, file: &SourceFile) -> bool {
-    sema::library_names().get(name).is_some_and(|func| file.has_dependencies() || !func)
+/// has one: the library's own code uses that, and functions are overloads
+/// of the library's.
+fn hides_library(name: &str) -> bool {
+    sema::library_names().contains_key(name) || sema::is_builtin(name)
 }
 
 type Decls = HashMap<String, Decl>;
@@ -489,7 +512,7 @@ fn collect(program: &Program, file: &SourceFile) -> (HashMap<String, Decls>, Vec
     let root = file.root_module();
     let mut out: HashMap<String, HashMap<String, Decl>> = HashMap::new();
     for (module, name, func, level) in &found {
-        let clash = module != root && modules_of[name.as_str()].len() > 1 || hides_library(name, file);
+        let clash = module != root && modules_of[name.as_str()].len() > 1 || hides_library(name);
         let real = if clash { format!("{name}{MARK}{module}") } else { name.clone() };
         let decls = out.entry(module.clone()).or_default();
         let d = decls.entry(name.clone()).or_insert(Decl { func: *func, level: *level, real });
@@ -505,7 +528,7 @@ fn collect(program: &Program, file: &SourceFile) -> (HashMap<String, Decls>, Vec
         let real = match own {
             // Not overloads: the type checker reports them.
             Some(d) if !(d.func && *func) => d.real.clone(),
-            _ if elsewhere || hides_library(name, file) => format!("{name}{MARK}{PRIVATE}{at}"),
+            _ if elsewhere || hides_library(name) => format!("{name}{MARK}{PRIVATE}{at}"),
             _ => name.clone(),
         };
         let d = hidden[*at].entry(name.clone()).or_insert(Decl { func: *func, level: *level, real });
@@ -724,7 +747,7 @@ impl Resolver<'_> {
             .filter(|(_, d)| d.public())
             .collect();
         seen.sort_by_key(|(m, _)| *m);
-        let library = sema::library_names().get(name).copied();
+        let library = if sema::is_builtin(name) { Some(true) } else { sema::library_names().get(name).copied() };
         if own.is_empty() && seen.is_empty() {
             return match library.is_some() || sema::is_known_name(name) || self.in_library_type() {
                 true => Ok(None),
@@ -751,7 +774,7 @@ impl Resolver<'_> {
         // farthest.
         let mut names: Vec<(String, u8)> = own.iter().map(|d| (d.real.clone(), 0)).collect();
         names.extend(seen.iter().map(|(_, d)| (d.real.clone(), 1)));
-        if func && library == Some(true) && self.file.has_dependencies() {
+        if func && library == Some(true) {
             names.push((name.to_string(), 2));
         }
         if names.len() == 1 {

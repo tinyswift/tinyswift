@@ -110,7 +110,8 @@ pub(crate) const KEY_PATH_NAMES: [&str; 7] = [
 const MIRROR_NAMES: [&str; 3] = ["Mirror", "dump", "CustomReflectable"];
 
 /// What gives or names a buffer pointer (`buffers.swift`).
-const BUFFER_NAMES: [&str; 10] = [
+const BUFFER_NAMES: [&str; 13] = [
+    "unsafeUninitializedCapacity",
     "UnsafeBufferPointer",
     "UnsafeMutableBufferPointer",
     "UnsafeRawBufferPointer",
@@ -120,6 +121,8 @@ const BUFFER_NAMES: [&str; 10] = [
     "withUnsafeBytes",
     "withUnsafeMutableBytes",
     "withUnsafeTemporaryAllocation",
+    "withUnsafePointer",
+    "withUnsafeMutablePointer",
     "withContiguousStorageIfAvailable",
 ];
 
@@ -147,6 +150,14 @@ pub(crate) fn uses_data(tokens: &[Token]) -> bool {
     let is = |t: &Token, name: &str| matches!(&t.tok, Tok::Ident(n) if n == name);
     let imports = |w: &[Token]| is(&w[1], "Foundation") && is(&w[0], "import");
     tokens.windows(2).any(imports) && tokens.iter().any(|t| is(t, "Data"))
+}
+
+/// Whether `tokens` use the positions in a `Set`, as far as they tell.
+pub(crate) fn uses_set_indexes(tokens: &[Token]) -> bool {
+    let is = |t: &Token, name: &str| matches!(&t.tok, Tok::Ident(n) if n == name);
+    let index = |t: &Token| ["startIndex", "endIndex", "firstIndex", "indices"].iter().any(|n| is(t, n));
+    let removes = |w: &[Token]| is(&w[0], "remove") && is(&w[2], "at");
+    tokens.iter().any(|t| is(t, "Set")) && (tokens.iter().any(index) || tokens.windows(3).any(removes))
 }
 
 /// Whether `tokens` name one of the types for dates, for decimal numbers, and

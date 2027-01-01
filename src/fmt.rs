@@ -148,9 +148,11 @@ fn generics(toks: &[Token]) -> Vec<bool> {
                 | Tok::Amp
                 | Tok::Op(BinOp::BitAnd)
                 | Tok::Repeat
+                | Tok::Underscore
                 | Tok::Tilde => {}
-                // `InlineArray<3, Int>`: a count.
-                Tok::Int(_) if k == i + 1 => {}
+                // `Grid<3, -2>`, `struct Grid<let rows: Int>`.
+                Tok::Int(_) | Tok::Minus | Tok::Let if matches!(toks[k - 1].tok, Tok::Lt | Tok::Comma) => {}
+                Tok::Int(_) if toks[k - 1].tok == Tok::Minus => {}
                 _ => break,
             }
             if depth <= 0 {
@@ -411,8 +413,11 @@ impl<'a> Printer<'a> {
     /// left / right (Swift's rule for telling prefix, postfix and binary
     /// operators apart).
     fn bound(&self, line: &[usize], j: usize) -> (bool, bool) {
+        let opens =
+            |i: usize| matches!(self.items[i].kind, Kind::Tok(t) if self.generic[t] && self.toks[t].tok == Tok::Lt);
         let left = j > 0
             && !self.items[line[j]].sp
+            && !opens(line[j - 1])
             && self.tok(line[j - 1]).is_some_and(|t| {
                 !matches!(t, Tok::LParen | Tok::LBracket | Tok::LBrace | Tok::Comma | Tok::Semi | Tok::Colon)
             });
@@ -655,6 +660,14 @@ mod tests {
         check(
             "let s = xs.map{$0*2}.filter { x in x>2 }\nfunc g()throws->Box<T>{}\nfoo(a,b,{\nprint(1)\n})\nlet c = xs\n.map { $0 }\n",
             "let s = xs.map { $0 * 2 }.filter { x in x > 2 }\nfunc g() throws -> Box<T> {}\nfoo(a, b, {\n    print(1)\n})\nlet c = xs\n    .map { $0 }\n",
+        );
+    }
+
+    #[test]
+    fn numbers_as_type_arguments() {
+        check(
+            "struct G<T, let n: Int> {}\nlet g = G<Int,-5>()\nlet h = H<-1>.x\n",
+            "struct G<T, let n: Int> {}\nlet g = G<Int, -5>()\nlet h = H<-1>.x\n",
         );
     }
 

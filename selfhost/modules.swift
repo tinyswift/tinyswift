@@ -29,9 +29,18 @@ func splitMark(_ name: String) -> (String, String)? {
     return (String(chars[..<k]), String(chars[(k + 1)...]))
 }
 
+// What the library's types that stand for others are called in Swift.
+let shownTypes = [
+    ("__MutableSlots<", "UnsafeMutablePointer<"), ("__Slots<", "UnsafePointer<"), ("__AnySequence<", "any Sequence<"),
+    ("__AnyCollection<", "any Collection<"), ("__AnyElements<", "any IteratorProtocol<"),
+]
+
 // `plain` for messages: when they name declarations of one name in several
 // modules, `Module.name` tells them apart.
 func plainMessage(_ text: String) -> String {
+    for (hidden, shown) in shownTypes where text.contains(hidden) {
+        return plainMessage(text.components(separatedBy: hidden).joined(separator: shown))
+    }
     let parts = text.components(separatedBy: "__Metatype<")
     if parts.count > 1 {
         // `Int.Type`
@@ -264,7 +273,9 @@ func fileTokens(_ chars: [Character], _ sources: SourceFiles, _ conditions: Cond
 func parseProgram(
     _ names: [String], _ chars: [Character], _ sources: SourceFiles, _ library: Library, _ all: [[Token]]
 ) throws -> File {
-    let qualified = qualify(all, sources)
+    var plain = all
+    let tests = try expandTests(&plain, names, chars, sources.starts)
+    let qualified = qualify(plain, sources)
     for file in qualified {
         try TokenRules(tokens: file).check()
     }
@@ -281,6 +292,7 @@ func parseProgram(
     }
     var file = try moduleFile(names, try resolveNames(files, sources, library))
     file.sources = sources
+    file.tests = tests.all
     return try withEntry(file)
 }
 
@@ -346,13 +358,10 @@ func inaccessible(_ name: String, _ level: AccessLevel, _ place: Int, _ module: 
 }
 
 // Whether a declaration of `name` must be renamed because the library has
-// one. Without dependencies, a function replaces the library's of its name,
-// but a type must not: the library's own code uses it.
-func hidesLibrary(_ name: String, _ library: [String: Bool], _ sources: SourceFiles) -> Bool {
-    guard let isFunc = library[name] else {
-        return false
-    }
-    return sources.hasDependencies || !isFunc
+// one: the library's own code uses that, and functions are overloads of the
+// library's.
+func hidesLibrary(_ name: String, _ library: [String: Bool]) -> Bool {
+    return library[name] != nil || isBuiltinFuncName(name)
 }
 
 // The names an item declares, and where, if that is not where the item is.
@@ -394,7 +403,7 @@ func resolveNames(_ files: [File], _ sources: SourceFiles, _ library: Library) t
     var clash = false
     for f in files {
         for item in f.items {
-            for n in declaredNames(item).0 where hidesLibrary(n, known, sources) {
+            for n in declaredNames(item).0 where hidesLibrary(n, known) {
                 clash = true
             }
         }
@@ -405,6 +414,10 @@ func resolveNames(_ files: [File], _ sources: SourceFiles, _ library: Library) t
     out[0].sources = sources
     return out
 }
+
+// At the end of the name of a set of functions, for those of them that the
+// type checker does not know itself.
+let ownFunctions = "o"
 
 final class Resolver {
     let sources: SourceFiles
@@ -494,7 +507,7 @@ final class Resolver {
         }
         for f in found {
             let m = sources.modules[f.file]
-            let clash = (m != sources.root && modulesOf[f.name]!.count > 1) || hidesLibrary(f.name, library, sources)
+            let clash = (m != sources.root && modulesOf[f.name]!.count > 1) || hidesLibrary(f.name, library)
             // Overloads: visible if one is.
             var d = decls[m]?[f.name]
                 ?? TopDecl(isFunc: f.isFunc, level: f.level, real: clash ? "\(f.name)\(renameMark)\(m)" : f.name)
@@ -519,7 +532,7 @@ final class Resolver {
             if let d = decls[sources.modules[f.file]]?[f.name], !(d.isFunc && f.isFunc) {
                 // Not overloads: the type checker reports them.
                 real = d.real
-            } else if modulesOf[f.name] != nil || fileOf[f.name]! < 0 || hidesLibrary(f.name, library, sources) {
+            } else if modulesOf[f.name] != nil || fileOf[f.name]! < 0 || hidesLibrary(f.name, library) {
                 real = "\(f.name)\(renameMark)\(privateTag)\(f.file)"
             }
             var d = hidden[f.file][f.name] ?? TopDecl(isFunc: f.isFunc, level: f.level, real: real)
@@ -851,7 +864,7 @@ final class Resolver {
         for k in 0..<seen.count {
             names.append(Overload(name: seen[k].real, distance: 1, module: seenIn[k]))
         }
-        if !own.isEmpty || seen[0].isFunc, library[name] == true, sources.hasDependencies {
+        if !own.isEmpty || seen[0].isFunc, library[name] == true || isBuiltinFuncName(name) {
             names.append(Overload(name: name, distance: 2, module: ""))
         }
         if names.count == 1 {
@@ -864,6 +877,10 @@ final class Resolver {
         let set = "\(name)\(renameMark)\(sets.count)"
         sets[key] = set
         overloads[set] = names
+        if isBuiltinFuncName(name) {
+            // That one the type checker itself knows (see `ownOrBuiltin`).
+            overloads[set + ownFunctions] = names.filter { $0.name != name }
+        }
         return set
     }
 

@@ -1,0 +1,15 @@
+◇ Test run started.
+✔ Test sums() passed.
+✔ Test plain() passed.
+✘ Test each(n:) recorded an issue: Caught error: late
+↳ with -1
+✘ Test each(n:) with 2 test cases failed with 1 issue.
+✘ Test errors() recorded an issue at waiting.swift:43:11: Expectation failed: an error was expected but none was thrown and "2" was returned
+✘ Test errors() failed with 1 issue.
+✘ Test confirms() recorded an issue at waiting.swift:50:23: Confirmation was confirmed 1 time, but expected to be confirmed 2 times
+↳ twice
+✘ Test confirms() failed with 1 issue.
+◇ Suite OnMain started.
+✔ Test ready() passed.
+✔ Suite OnMain passed.
+✘ Test run with 6 tests in 1 suite failed with 3 issues.

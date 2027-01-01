@@ -848,6 +848,12 @@ final class Lower {
         if c.fittingFunction(v.ty, want) {
             return try lower(c.fittedFunction(held(v), v.ty), want)
         }
+        if c.fittingCollection(v.ty, want) {
+            return try lower(c.fittedCollection(held(v), want), want)
+        }
+        if let property = c.superBound(v.ty, want) {
+            return try coerce(try lower(.member(held(v), property), nil), want)
+        }
         if !c.implicitNames.isEmpty, let inner = optionalInner(v.ty), !c.convertible(v.ty, want) {
             // Of something declared `T!`.
             check(isSome(v), "Unexpectedly found nil while unwrapping an Optional value")
@@ -858,7 +864,7 @@ final class Lower {
             if case .null = v.ty {
                 return nilValue(inner)
             }
-            if case .existential = inner, let have = optionalInner(v.ty), c.erasable(have, inner) {
+            if let have = optionalInner(v.ty), c.erasable(have, inner) || c.fittingCollection(have, inner) {
                 // What an optional holds, as an `any P`.
                 let depth = f.env.count
                 let held = own(v)
@@ -1146,7 +1152,7 @@ final class Lower {
             f.needsMain = f.needsMain || (d.kind != "deinit" && onMainActor(o))
             if isActor(o) {
                 f.actor = o
-                onActor = parallel && !d.nonisolated && ["normal", "getter", "setter"].contains(d.kind)
+                onActor = parallel && !d.nonisolated && (["normal", "getter", "setter"].contains(d.kind) || (d.kind == "init" && d.isAsync))
             }
         }
         var names = c.delaying
@@ -1552,7 +1558,8 @@ final class Lower {
 
 // Whether a name in a closure of `stmts` (or in all of them, with
 // `inside`) may be a variable that the closure shares. `out` starts with
-// `f(` for the functions `f` that have `@autoclosure` parameters.
+// `f(` for the functions `f` that have `@autoclosure` parameters, and with
+// `f(&` for those that take pointers.
 func closureNames(_ stmts: [Stmt], _ inside: Bool, _ out: inout [String: Bool]) {
     for s in stmts {
         closureNames(s, inside, &out)
@@ -1651,6 +1658,14 @@ func closureNames(_ e: Expr, _ inside: Bool, _ out: inout [String: Bool]) {
         if out[name + "("] != nil {
             for a in args {
                 changedNames(a.value, &out)
+            }
+        }
+        // All but one of several `&x` that become pointers move into a
+        // closure.
+        if out[name + "(&"] != nil && args.filter({ isInoutExpr($0.value) }).count > 1 {
+            for a in args where isInoutExpr(a.value) {
+                changedNames(a.value, &out)
+                out["self"] = true
             }
         }
     default:

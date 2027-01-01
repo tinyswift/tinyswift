@@ -1,0 +1,24 @@
+// The limits of C's types, for the programs that name one.
+var INT8_MAX: Int32 { 127 }
+var INT8_MIN: Int32 { -128 }
+var UINT8_MAX: Int32 { 255 }
+var INT16_MAX: Int32 { 32767 }
+var INT16_MIN: Int32 { -32768 }
+var UINT16_MAX: Int32 { 65535 }
+var INT32_MAX: Int32 { 2_147_483_647 }
+var INT32_MIN: Int32 { -2_147_483_648 }
+var UINT32_MAX: UInt32 { 4_294_967_295 }
+var INT64_MAX: Int64 { 9_223_372_036_854_775_807 }
+var INT64_MIN: Int64 { -9_223_372_036_854_775_808 }
+var UINT64_MAX: UInt64 { 18_446_744_073_709_551_615 }
+var INT_MAX: Int32 { 2_147_483_647 }
+var INT_MIN: Int32 { -2_147_483_648 }
+var UINT_MAX: UInt32 { 4_294_967_295 }
+var LONG_MAX: Int { 9_223_372_036_854_775_807 }
+var LONG_MIN: Int { -9_223_372_036_854_775_808 }
+var DBL_MAX: Double { Double.greatestFiniteMagnitude }
+var DBL_MIN: Double { Double.leastNormalMagnitude }
+var DBL_EPSILON: Double { 0x1p-52 }
+var FLT_MAX: Float { Float.greatestFiniteMagnitude }
+var FLT_MIN: Float { Float.leastNormalMagnitude }
+var FLT_EPSILON: Float { 0x1p-23 }

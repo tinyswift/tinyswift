@@ -406,9 +406,15 @@ extension Checker {
     }
 
     // Notes the generic operators of the library's protocols, which its types
-    // get only when they are used.
+    // get only when they are used, and those of the program's generic types,
+    // whose first instance an operand may make.
     mutating func findLibraryOperators(_ items: [Item]) {
         for item in items {
+            if case .typeDecl(let d) = item, !d.generics.isEmpty {
+                for m in d.body.methods where m.nameAt != noPlace && isOperator(m.name) {
+                    operatorNames[m.name] = true
+                }
+            }
             guard case .extensionDecl(let d) = item else {
                 continue
             }

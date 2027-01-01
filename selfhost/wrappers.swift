@@ -71,6 +71,56 @@ struct WrappedVar {
     var args: [Token] = []
     var type: [Token] = []
     var initial: [Token]? = nil
+    // The getter and setter that its observers make, where the value is
+    // called as `wrappedMarker` says.
+    var observers: [Token] = []
+    // The wrappers after the first: `@B(1)` in `@A @B(1) var x: Int`, which
+    // is in an `A<B<Int>>`.
+    var inner: [InnerWrapper] = []
+}
+
+// One more wrapper of a variable, as written.
+struct InnerWrapper {
+    let wrapper: Wrapper
+    let typeArgs: [Token]?
+    let args: [Token]
+}
+
+// What the generic names of a wrapper stand for, and its type with them, as
+// far as they are known.
+struct WrapperType {
+    let bound: [String: [Token]]
+    let own: [Token]
+    let known: Bool
+}
+
+// Adds `t`, where `wrappedMarker` stands for the value in `name`'s wrapper,
+// `layers` deep.
+func storedValue(_ t: Token, _ name: String, _ layers: Int, _ out: inout [Token]) {
+    switch t.tok {
+    case .ident(let n) where n == wrappedMarker(name):
+        out.append(renamed(t, .ident("_" + name)))
+        for _ in 0..<layers {
+            out.append(Token(tok: .punct("."), newlineBefore: false, spaceBefore: false, at: t.at, end: t.end))
+            out.append(Token(tok: .ident("wrappedValue"), newlineBefore: false, spaceBefore: false, at: t.at, end: t.end))
+        }
+    case .str(let parts):
+        var new: [Part] = []
+        for p in parts {
+            if case .interp(let inner) = p {
+                var tokens: [Token] = []
+                for x in inner {
+                    storedValue(x, name, layers, &tokens)
+                }
+                new.append(.interp(tokens))
+            } else {
+                new.append(p)
+            }
+        }
+        out.append(renamed(t, .str(new)))
+    default:
+        out.append(t)
+    }
 }
 
 struct WrappedMember {
@@ -780,38 +830,63 @@ extension Wrapper {
         return out
     }
 
+    // This type around a value of the type `ty`.
+    func of(_ ty: [Token], _ typeArgs: [Token]?, _ at: Int, _ end: Int) -> WrapperType {
+        var bound: [String: [Token]] = [:]
+        if let args = typeArgs {
+            let all = splitTokens(args)
+            for k in 0..<min(all.count, generics.count) {
+                bound[generics[k]] = all[k]
+            }
+        } else {
+            bound = bind(ty)
+        }
+        var own = [nameToken(name, at, end, space: true)]
+        let known = generics.allSatisfy { bound[$0] != nil }
+        if known && !generics.isEmpty {
+            for k in 0..<generics.count {
+                own += quotedTokens(k == 0 ? "<" : ",", at, end)
+                own += bound[generics[k]]!
+            }
+            own += quotedTokens(">", at, end)
+        }
+        return WrapperType(bound: bound, own: own, known: known)
+    }
+
     // What stands for the variable `v`, which is a member of a type if
     // `member`, a struct's or an enum's if `inValue`.
     func make(_ v: WrappedVar, _ member: Bool, _ inValue: Bool) throws -> ([Token], WrappedMember) {
         func q(_ text: String) -> [Token] {
             return quotedTokens(text, v.at, v.end)
         }
-        var bound: [String: [Token]] = [:]
-        if let args = v.typeArgs {
-            let all = splitTokens(args)
-            for k in 0..<min(all.count, generics.count) {
-                bound[generics[k]] = all[k]
+        func around(_ own: [Token], _ value: [Token], _ args: [Token]) -> [Token] {
+            var out = own + q("(wrappedValue:") + value
+            if !args.isEmpty {
+                out += q(",") + args
             }
-        } else {
-            bound = bind(v.type.isEmpty ? plainType(v.initial ?? []) : v.type)
+            return out + q(")")
         }
+        // The type of the value, from the wrapper next to it outwards.
+        var inside = v.type.isEmpty ? plainType(v.initial ?? []) : v.type
+        var ty = v.type
+        var fromValue = q("ts__value")
+        for w in v.inner.reversed() {
+            let of = w.wrapper.of(inside, w.typeArgs, v.at, v.end)
+            if ty.isEmpty {
+                ty = w.wrapper.filled(w.wrapper.value.type, of.bound, of.own) ?? []
+            }
+            fromValue = around(of.own, fromValue, w.args)
+            inside = of.known ? of.own : []
+        }
+        let this = of(inside, v.typeArgs, v.at, v.end)
+        let (bound, own, known) = (this.bound, this.own, this.known)
         // (Other types may be the same by another name.)
-        if generics.isEmpty, v.type.allSatisfy({ !identText($0).isEmpty || isPunctToken($0, "?") }),
+        if generics.isEmpty, v.inner.isEmpty, v.type.allSatisfy({ !identText($0).isEmpty || isPunctToken($0, "?") }),
             tokenTexts(value.type) == tokenTexts(v.type) + ["?"] {
             let shown = plain(tokenTexts(v.type).joined())
             throw ParseError(
                 message: "property type '\(shown)' does not match 'wrappedValue' type '\(shown)?'", at: v.nameAt, end: v.nameEnd)
         }
-        var own = [nameToken(name, v.at, v.end, space: true)]
-        let known = generics.allSatisfy { bound[$0] != nil }
-        if known && !generics.isEmpty {
-            for k in 0..<generics.count {
-                own += q(k == 0 ? "<" : ",")
-                own += bound[generics[k]]!
-            }
-            own += q(">")
-        }
-        var ty = v.type
         if ty.isEmpty {
             guard let t = filled(value.type, bound, own) else {
                 throw ParseError(
@@ -819,11 +894,8 @@ extension Wrapper {
             }
             ty = t
         }
-        var fromValue = own + q("(wrappedValue: ts__value")
-        if !v.args.isEmpty {
-            fromValue += q(",") + v.args
-        }
-        fromValue += q(")")
+        fromValue = around(own, fromValue, v.args)
+        // (Only the outermost one may start without the value.)
         var start = WrapperStart.later
         var initial = v.initial
         if initial != nil {
@@ -890,7 +962,31 @@ extension Wrapper {
         }
         declare(v.name, v.nameAt, v.nameEnd)
         out += q(":") + ty
-        accessors("wrappedValue", value)
+        // Setting the value of an inner one sets that of the outer ones, up to
+        // one that stays the same.
+        var all = value
+        var path = "wrappedValue"
+        for w in v.inner {
+            let inner = w.wrapper.value
+            all.settable = inner.settable && (inner.nonmutating || all.settable)
+            all.nonmutating = all.nonmutating || inner.nonmutating
+            path += ".wrappedValue"
+        }
+        if v.observers.isEmpty {
+            accessors(path, all)
+        } else if all.settable {
+            var said = !(all.nonmutating && inValue)
+            for t in v.observers {
+                if !said && identText(t) == "set" {
+                    out += q("nonmutating")
+                    said = true
+                }
+                storedValue(t, v.name, 1 + v.inner.count, &out)
+            }
+        } else {
+            throw ParseError(
+                message: "a variable whose property wrapper is read-only cannot have observers", at: v.at, end: v.end)
+        }
         if projected.found {
             guard let t = filled(projected.type, bound, own), !t.isEmpty else {
                 throw ParseError(
@@ -911,6 +1007,28 @@ extension Parser {
         return n.hasPrefix("@") && operators.wrappers[String(n.dropFirst())] != nil
     }
 
+    // `<Int>` and `(0...9)` after the name of a wrapper, without brackets.
+    mutating func wrapperArgs() throws -> ([Token]?, [Token]) {
+        var typeArgs: [Token]? = nil
+        var args: [Token] = []
+        if isPunct("<") {
+            _ = bump()
+            let start = pos
+            _ = try typeRef()
+            while eat(",") {
+                _ = try typeRef()
+            }
+            typeArgs = Array(toks[start..<pos])
+            try closeAngle()
+        }
+        if isPunct("(") && !token().spaceBefore {
+            let end = closingBracket(toks, pos)
+            args = Array(toks[(pos + 1)..<end])
+            pos = min(end + 1, toks.count - 1)
+        }
+        return (typeArgs, args)
+    }
+
     // `@Wrapper(...) var x: T = value`, at the attribute: puts what it stands
     // for in its place.
     mutating func wrapped(_ member: Bool, _ inValue: Bool) throws -> WrappedMember {
@@ -920,26 +1038,15 @@ extension Parser {
         v.at = here()
         v.end = token().end
         _ = bump()
-        if isPunct("<") {
+        (v.typeArgs, v.args) = try wrapperArgs()
+        while atWrapper() {
+            let inner = operators.wrappers[String(identAt(0).dropFirst())]!
             _ = bump()
-            let start = pos
-            _ = try typeRef()
-            while eat(",") {
-                _ = try typeRef()
-            }
-            v.typeArgs = Array(toks[start..<pos])
-            try closeAngle()
-        }
-        if isPunct("(") && !token().spaceBefore {
-            let end = closingBracket(toks, pos)
-            v.args = Array(toks[(pos + 1)..<end])
-            pos = min(end + 1, toks.count - 1)
+            let (typeArgs, args) = try wrapperArgs()
+            v.inner.append(InnerWrapper(wrapper: inner, typeArgs: typeArgs, args: args))
         }
         let modifiers = pos
         while !isPunct("var") && !isPunct("let") {
-            if atWrapper() {
-                throw ParseError(message: "several property wrappers are not supported yet", at: here(), end: token().end)
-            }
             let n = identAt(0)
             if n == "lazy" || n == "weak" || n == "unowned" {
                 throw ParseError(message: "property wrapper cannot be applied to a '\(n)' property", at: v.at, end: v.end)
@@ -973,10 +1080,13 @@ extension Parser {
             }
         }
         if isPunct("{") && !token().newlineBefore {
-            let message = observed()
-                ? "a property wrapper on a variable with observers is not supported yet"
-                : "property wrapper cannot be applied to a computed property"
-            throw ParseError(message: message, at: v.at, end: v.end)
+            if !observed() {
+                throw ParseError(message: "property wrapper cannot be applied to a computed property", at: v.at, end: v.end)
+            }
+            try makeAccessors(v.name, v.nameAt, .wrapped)
+            let last = closing(pos)
+            v.observers = Array(toks[pos...last])
+            pos = last + 1
         }
         if isPunct(",") {
             throw ParseError(message: "property wrapper can only apply to a single variable", at: v.at, end: v.end)
@@ -1036,10 +1146,11 @@ extension Parser {
         var fields: [Field] = []
         var own: [String] = []
         for f in body.fields {
-            guard let w = wrapped.first(where: { "_" + $0.name == f.name }) else {
+            guard let n = wrapped.firstIndex(where: { "_" + $0.name == f.name }) else {
                 fields.append(retyped(f, f.name, f.type ?? valueType(f.defaultValue), f.defaultValue))
                 continue
             }
+            let w = wrapped[n]
             var initial: Expr? = nil
             switch w.start {
             case .own:
@@ -1047,8 +1158,11 @@ extension Parser {
                 fields.append(f)
                 continue
             case .value:
-                if let e = f.defaultValue, case .call(_, let args) = e.kind {
-                    initial = args[0].value
+                initial = f.defaultValue
+                for _ in 0..<wrapperLayers(values[n]) {
+                    if let e = initial, case .call(_, let args) = e.kind {
+                        initial = args[0].value
+                    }
                 }
             case .later:
                 break
@@ -1086,6 +1200,25 @@ extension Parser {
     }
 }
 
+// How many wrappers are around `$value` in `e`, as in
+// `A(wrappedValue: B(wrappedValue: $value))`.
+func wrapperLayers(_ e: Expr) -> Int {
+    if case .call(_, let args) = e.kind, let first = args.first {
+        return 1 + wrapperLayers(first.value)
+    }
+    return 0
+}
+
+// `e` with `v` for `$value`.
+func wrapperAround(_ e: Expr, _ v: Expr) -> Expr {
+    guard case .call(let callee, let args) = e.kind else {
+        return v
+    }
+    var all = args
+    all[0] = Arg(label: args[0].label, value: wrapperAround(args[0].value, v))
+    return Expr(kind: .call(callee, all), at: e.at, nameAt: e.nameAt, end: e.end)
+}
+
 // `stmts` with the first `self.name = v` on each way through them as
 // `self._name = value`, where `v` stands for `$value`, and the others as
 // `self._name.wrappedValue = v`. `name` alone means something else if
@@ -1114,12 +1247,13 @@ func startWith(_ stmts: [Stmt], _ name: String, _ value: Expr, _ hidden: Bool, _
             let own = Expr.selfRef.placed(target.at, end: target.end)
             let kept = Expr(kind: .member(own, "_" + name), at: target.at, nameAt: target.at, end: target.end)
             if done || op != "=" {
-                let whole = Expr(kind: .member(kept, "wrappedValue"), at: target.at, nameAt: target.at, end: target.end)
+                var whole = kept
+                for _ in 0..<wrapperLayers(value) {
+                    whole = Expr(kind: .member(whole, "wrappedValue"), at: target.at, nameAt: target.at, end: target.end)
+                }
                 kind = .assign(whole, op, v)
-            } else if case .call(let callee, let args) = value.kind {
-                var all = args
-                all[0] = Arg(label: args[0].label, value: v)
-                let new = Expr(kind: .call(callee, all), at: value.at, nameAt: value.nameAt, end: value.end)
+            } else {
+                let new = wrapperAround(value, v)
                 kind = .assign(kept, "=", new)
                 done = true
             }

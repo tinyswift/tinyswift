@@ -17,6 +17,15 @@ const REFERENCE: &str = "ReferenceWritableKeyPath";
 /// One that does not say what it leads to, and one that says nothing.
 const PARTIAL: &str = "PartialKeyPath";
 const ANY: &str = "AnyKeyPath";
+/// The method of a key path that sets what it leads to.
+pub(super) const PATH_SETTER: &str = "__write";
+
+fn read_only(path: &Expr) -> String {
+    match &path.kind {
+        ExprKind::Name(n) => format!("'{}' is a read-only key path", source_name(n)),
+        _ => "key path is read-only".into(),
+    }
+}
 
 /// Whether a key path of the type `have` is one of the type `want` too.
 pub(super) fn is_kind_of(have: &str, want: &str) -> bool {
@@ -79,6 +88,11 @@ fn literal(e: &Expr) -> Option<&Closure> {
 
 pub(super) fn is_key_path(e: &Expr) -> bool {
     literal(e).is_some()
+}
+
+/// Whether the key path `e` says what it starts from: `\Person.name`.
+pub(super) fn has_root(e: &Expr) -> bool {
+    literal(e).is_some_and(|c| matches!(&c.params[..], [(_, Some(_), _)]))
 }
 
 /// `k` in `x[keyPath: k]`.
@@ -249,19 +263,32 @@ impl Checker {
         };
         let name = self.family(t).map(|(n, _)| n).unwrap_or_default();
         let (setter, base) = match name.as_str() {
-            REFERENCE => ("__write", (**base).clone()),
-            WRITE => ("__write", Expr::new(ExprKind::InOut(base.clone()), base.span)),
+            REFERENCE => (PATH_SETTER, (**base).clone()),
+            WRITE => (PATH_SETTER, Expr::new(ExprKind::InOut(base.clone()), base.span)),
             _ => {
-                let what = match &k.kind {
-                    ExprKind::Name(n) => format!("'{}' is a read-only key path", source_name(n)),
-                    _ => "key path is read-only".into(),
-                };
+                let what = read_only(k);
                 return Err(Diagnostic::error(target.span, format!("cannot assign through subscript: {what}")));
             }
         };
         let args = vec![Arg { label: None, value: base }, Arg { label: None, value }];
         let call = Expr::new(call_of(k.clone(), setter, args, target.span), target.span);
         Ok(Some(Stmt { kind: StmtKind::Expr(call), span: target.span }))
+    }
+
+    /// Whether `sig` is what `x[keyPath: k]` calls, for a `k` that also
+    /// writes.
+    pub(super) fn reads_writable_path(&self, sig: &FuncSig) -> bool {
+        sig.name == "__read"
+            && sig
+                .owner
+                .is_some_and(|(id, _)| self.instance_args.get(&id).is_some_and(|(n, _)| n == WRITE || n == REFERENCE))
+    }
+
+    /// What is wrong with changing `e`, if it is `x[keyPath: k]` with a `k`
+    /// that only reads.
+    pub(super) fn read_only_path(&self, e: &Expr) -> Option<String> {
+        let ExprKind::Call { callee: Callee::Method(k, name, _), .. } = &e.kind else { return None };
+        (name == "__read" && self.family(k.ty).is_some_and(|(n, _)| n == READ)).then(|| read_only(k))
     }
 
     /// `KeyPath` and `[Root, Value]` if `t` is a key path. (Or

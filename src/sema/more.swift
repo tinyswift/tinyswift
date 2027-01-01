@@ -8,6 +8,9 @@ extension String: TextOutputStream {
         self += other
     }
 }
+func __String_write<S: TextOutputStream>(_ s: String, to stream: inout S) {
+    stream.write(s)
+}
 // `print(a, b, to: &stream)`, with the texts of what it prints.
 func __tsPrintTo<S: TextOutputStream>(
     _ stream: inout S, _ items: [String], separator: String = " ", terminator: String = "\n"
@@ -577,6 +580,9 @@ extension Range where Bound == Int {
     func randomElement<G: RandomNumberGenerator>(using g: inout G) -> Int? {
         return isEmpty ? nil : __tsRandomIn(self, using: &g)
     }
+    func shuffled() -> [Int] {
+        return Array(self).shuffled()
+    }
     func shuffled<G: RandomNumberGenerator>(using g: inout G) -> [Int] {
         return __Array_shuffled(Array(self), using: &g)
     }
@@ -584,6 +590,9 @@ extension Range where Bound == Int {
 extension ClosedRange where Bound == Int {
     func randomElement<G: RandomNumberGenerator>(using g: inout G) -> Int? {
         return __tsRandomIn(self, using: &g)
+    }
+    func shuffled() -> [Int] {
+        return Array(self).shuffled()
     }
     func shuffled<G: RandomNumberGenerator>(using g: inout G) -> [Int] {
         return __Array_shuffled(Array(self), using: &g)
@@ -640,6 +649,15 @@ func __tsCBytes(_ p: UnsafePointer<Int8>) -> [UInt8] {
         i += 1
     }
     return bytes
+}
+func __String_init(cString xs: [UInt8]) -> String {
+    guard let end = xs.firstIndex(of: 0) else {
+        fatalError("input of String.init(cString:) must be null-terminated")
+    }
+    return String(decoding: xs[..<end], as: UTF8.self)
+}
+func __String_init(cString xs: [Int8]) -> String {
+    return __String_init(cString: xs.map { UInt8(bitPattern: $0) })
 }
 func __String_init(cString p: UnsafePointer<Int8>) -> String {
     return String(decoding: __tsCBytes(p), as: UTF8.self)

@@ -116,7 +116,9 @@ test/Generics/rdar123013710.swift:11  # accepts: a protocol whose requirements r
 test/Generics/rdar90402519.swift:25  # accepts: cannot build rewrite system for protocol; concrete nesting limit exceeded
 test/Generics/requirement_inference.swift:301  # accepts: type 'Self.B' does not conform to protocol 'P20' in a protocol's where clause
 test/Generics/requirement_machine_diagnostics.swift:90  # accepts: duplicate inheritance from 'AnyObject'
+test/Generics/requirement_machine_diagnostics.swift:93  # accepts: a superclass constraint written twice
 test/Generics/superclass_constraint.swift:32  # accepts: two superclass constraints that no class can meet
+test/Generics/superclass_constraint.swift:89  # accepts: a protocol with two superclasses, which no type can have
 test/Generics/variadic_generic_types.swift:14  # accepts: enums cannot declare a type pack
 test/Generics/variadic_generic_types.swift:22  # accepts: cannot inherit from a class with a type pack
 test/IRGen/meta_meta_type.swift  # the type of a type is shown without the name of its module
@@ -194,6 +196,13 @@ test/Sema/immutability.swift:362  # accepts: type 'SetterMutatingConflict' does 
 test/Sema/keypaths_noncopyable.swift:63  # accepts: key path cannot refer to noncopyable type 'B' (it only borrows it)
 test/Sema/keypaths_noncopyable.swift:67  # accepts: key path cannot refer to noncopyable type 'B' (it only borrows it)
 test/Sema/lifetime_depend_nofeature.swift:16  # accepts: a function cannot have a ~Escapable 'inout' parameter 'span'
+test/Sema/placeholder_type.swift:221  # accepts: a type placeholder where its type is known but Swift wants it written
+test/Sema/placeholder_type.swift:222  # accepts: a type placeholder where its type is known but Swift wants it written
+test/Sema/placeholder_type.swift:223  # accepts: a type placeholder where its type is known but Swift wants it written
+test/Sema/placeholder_type.swift:3  # accepts: a type placeholder where its type is known but Swift wants it written
+test/Sema/placeholder_type.swift:57  # accepts: a type placeholder where its type is known but Swift wants it written
+test/Sema/placeholder_type.swift:80  # accepts: a type placeholder where its type is known but Swift wants it written
+test/Sema/struct_property_let_destructuring.swift:7  # accepts: `let (a, b)` with values in a struct
 test/Sema/unsupported_recursive_value_type.swift:188  # accepts: value type 'IB<T>' has infinite size
 test/Sema/unsupported_recursive_value_type.swift:87  # accepts: value type 'X<T>' has infinite size
 test/Sema/unsupported_recursive_value_type.swift:94  # accepts: value type 'Y<T>' has infinite size
@@ -211,6 +220,8 @@ test/attr/attr_inlinable_global_actor.swift:35  # accepts: a type on a global ac
 test/attr/attr_inlinable_global_actor.swift:37  # accepts: a type on a global actor that fewer can see
 test/attr/attr_inlinable_typealias.swift:14  # accepts: type alias 'PrivateAlias' is private and cannot be referenced from an '@inlinable' function
 test/attr/attr_marker_protocol.swift:18  # accepts: `@_marker` is ignored
+test/attr/attr_marker_protocol.swift:22  # accepts: `@_marker` is ignored
+test/attr/attr_marker_protocol.swift:23  # accepts: `@_marker` is ignored
 test/attr/attr_marker_protocol.swift:4  # accepts: `@_marker` is ignored
 test/attr/attr_marker_protocol.swift:47  # accepts: a cast to a marker protocol
 test/attr/attr_marker_protocol.swift:69  # accepts: `@_marker` is ignored
@@ -234,10 +245,13 @@ test/decl/ext/extensions.swift:361  # accepts: 'S_52866<T>.A' (aka 'Int') requir
 test/decl/ext/extensions.swift:66  # accepts: cannot extend a metatype 'S1_2.Type'
 test/decl/ext/protocol.swift:302  # accepts: 'self.init()' of 'Self' that inherits from a class must be a 'required' initializer
 test/decl/ext/protocol.swift:413  # accepts: type 'SConforms2a' does not conform to protocol 'PConforms2'
+test/decl/func/default-values.swift:171  # accepts: the values of `var (e, f) = (0, false)` are defaults of the memberwise initializer
 test/decl/func/default-values.swift:192  # accepts: a default value '#line' for a type that takes no integer
 test/decl/func/keyword-argument-defaults.swift:115  # accepts: operator cannot have keyword arguments
 test/decl/func/special_func_name.swift:37  # accepts: argument passed to call that takes no arguments
 test/decl/func/special_func_name.swift:50  # accepts: type 'S22' has no member 'init'
+test/decl/overload.swift:551  # accepts: a case and a protocol in the same enum with one name
+test/decl/overload.swift:566  # accepts: a case and a nested type with one name
 test/decl/protocol/associated_type_overrides_conformances.swift:102  # accepts: type 'S11<T>' does not conform to protocol 'P2'
 test/decl/protocol/associated_type_overrides_conformances.swift:108  # accepts: 'P2' requires the types 'T' and 'Never' be equivalent
 test/decl/protocol/associated_type_overrides_conformances.swift:34  # accepts: type 'S2<T>' does not conform to protocol 'P2'
@@ -250,6 +264,7 @@ test/decl/protocol/conforms/inherited.swift:278  # accepts: a requirement cannot
 test/decl/protocol/conforms/self.swift:68  # accepts: type 'SillyClass' does not conform to protocol 'HasDefault', whose default is for 'Self == SillyClass'
 test/decl/protocol/effectful_properties.swift:229  # accepts: of two requirements, the one that does not throw is used
 test/decl/protocol/effectful_properties.swift:238  # accepts: of two requirements, the one that does not throw is used
+test/decl/protocol/protocol_with_superclass.swift:324  # accepts: a superclass constraint written twice
 test/decl/protocol/protocol_with_superclass_where_clause.swift:226  # accepts: `T(...)` with an initializer of `T`'s superclass that is not `required`
 test/decl/protocol/protocol_with_superclass_where_clause.swift:255  # accepts: `T(...)` with an initializer of `T`'s superclass that is not `required`
 test/decl/protocol/req/recursion.swift:7  # accepts: cannot build rewrite system for generic signature; concrete nesting limit exceeded
@@ -265,6 +280,7 @@ test/decl/typealias/generic.swift:138  # accepts: type 'HT' does not conform to 
 test/decl/typealias/generic.swift:357  # accepts: an extension of a generic alias that stands for its argument
 test/decl/typealias/generic.swift:49  # accepts: type 'T' constrained to non-protocol, non-class type 'Int'
 test/decl/typealias/on_constrained_protocol.swift:11  # accepts: 'Self.Content' requires the types 'Int' and 'String' be equivalent
+test/decl/var/properties.swift:1217  # accepts: `let (a, b)` with values in a struct
 test/expr/closure/closures.swift:1819  # accepts: `self` captured weakly in an extension of an optional class, used without being written
 test/expr/unary/async_await.swift:53  # accepts: 'async' autoclosure parameter in a non-'async' function
 test/expr/unary/async_await.swift:57  # accepts: 'async' autoclosure parameter in a non-'async' function
@@ -277,6 +293,8 @@ test/stdlib/Duration.swift:microseconds_from_Double  # other values: the parts o
 test/stdlib/Duration.swift:milliseconds_from_Double  # other values: the parts of a Duration have 64 bits here
 test/stdlib/MirrorWithPacks.swift:Packs  # the names of types with parameter packs
 test/stdlib/Optional.swift:CustomReflectable  # the module's name in `dump`'s names of types
+test/stdlib/StringAPICString.swift:String.cString.with.inout.CChar.conversion  # `String(cString:)` of an array without a zero does not stop
+test/stdlib/StringAPICString.swift:String.cString.with.inout.UInt8.conversion  # `String(cString:)` of an array without a zero does not stop
 test/stdlib/StringDescribing.swift:String(reflecting:)_should_include_extra_stuff_if_the_class_is_private  # a private type is shown without the file it belongs to
 test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
@@ -284,6 +302,7 @@ test/type/opaque.swift:242  # accepts: the opaque results of two functions with 
 test/type/pack_expansion.swift:104  # accepts: a type pack that only its members' types name
 test/type/pack_expansion.swift:68  # accepts: a type pack that only its members' types name
 test/type/self.swift:380  # accepts: cannot specialize non-generic type 'Self'
+test/type/subclass_composition.swift:586  # accepts: two functions whose parameters are the same composition written differently
 validation-test/Sema/type_checker_crashers_fixed/rdar28048391.swift:7  # accepts: cannot convert return expression of type 'Self.Type' to return type 'Self'
 validation-test/Sema/type_checker_crashers_fixed/rdar83418797.swift:12  # accepts: a closure that gives `nil` before it gives a value
 validation-test/compiler_crashers_2_fixed/0199-rdar52679284.swift:5  # accepts: internal initializer 'init(wrappedValue:)' cannot have more restrictive access than its enclosing property wrapper type

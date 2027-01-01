@@ -92,7 +92,7 @@ extension Checker {
             }
             return isGenericName(base) || isImplicitMember(base)
         case .call(.name(keyPathName), _):
-            return true
+            return !hasRoot(e)
         case .call(.name(let n), let args):
             return differInResults(n, args)
         default:
@@ -105,7 +105,7 @@ extension Checker {
         guard let e = expected, case .named(let n) = optionalInner(e) ?? e else {
             return nil
         }
-        let start = name.hasPrefix("__InlineArray") ? "InlineArray<\(String(name.dropFirst(13)))," : name + "<"
+        let start = name + "<"
         return n.hasPrefix(start) ? n : nil
     }
 
@@ -163,7 +163,13 @@ extension Checker {
                 failed = failed ?? error
             }
         }
-        for m in d.body.methods where m.kind == "static" && m.name == member {
+        // Those that say more about what they take come first.
+        let named = d.body.methods.filter { $0.kind == "static" && $0.name == member }
+        var ordered: [FuncDecl] = []
+        for k in 0...(named.map { $0.params.count }.max() ?? 0) {
+            ordered += named.filter { m in m.params.filter { !hasParts($0.type) }.count == k }
+        }
+        for m in ordered {
             var sig = Sig(name: member, labels: methodLabels(m), params: [], ret: .void)
             sig.defaults = paramDefaults(m)
             sig.passing = paramPassing(m)
@@ -192,6 +198,16 @@ extension Checker {
         throw failed
             ?? CheckError(message: "generic parameter '\(d.generics[0].name)' could not be inferred", at: calleePlace)
             .noted("write the type arguments, as in '\(name)<Int>.\(member)'")
+    }
+}
+
+// Whether `t` is made of other types, as `[T]` is.
+func hasParts(_ t: TypeRef) -> Bool {
+    switch t.kind {
+    case .array, .dict, .generic, .tuple, .function:
+        return true
+    default:
+        return false
     }
 }
 

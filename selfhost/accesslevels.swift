@@ -148,7 +148,8 @@ final class AccessRules {
             types[name] = place
         }
         var open: [OpenBody] = []
-        for b in file.bodies {
+        // (A protocol in a type has moved, see nestedprotocols.swift.)
+        for b in file.bodies.sorted(by: { $0.start < $1.start }) {
             while let last = open.last, last.end <= b.start {
                 open.removeLast()
                 turn(last.end, open.last?.name ?? "")

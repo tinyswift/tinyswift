@@ -7,7 +7,7 @@ Swift. These checks run in CI on every pull request.
 | --- | --- |
 | Swift's own tests | The Swift 6.2 compiler's test suite, cut into 18,910 pieces |
 | Swift's own benchmarks | The 182 files of Swift's `benchmark/single-source`, which check their own results |
-| Swift compatibility | Every program of `tests/run` and `examples`, and hundreds of invalid ones, compiled by Swift 6.2 |
+| Swift compatibility | Every program of `tests/run` and `examples`, and hundreds of invalid ones, compiled by Swift 6.2; the tests in `tests/testing`, run by its `swift test` |
 | Differential testing | Random programs, on every back end and with Swift 6.2 |
 | Self-hosting | The compiler's front end written in tinyswift against the one written in Rust |
 | Sanitizers, fuzzing | The C output under ASan and UBSan; mutated programs against the front end |
@@ -20,9 +20,9 @@ small programs, and runs each with tinyswift. No test file is copied here.
 
 | Kind | As in Swift | Not supported | Wrong |
 | --- | ---: | ---: | ---: |
-| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 14,198 | 3,277 | 272 |
-| Unit tests of the standard library | 294 | 625 | 11 |
-| Programs whose output is checked | 98 | 126 | 9 |
+| Checks of the type checker: a declaration that must be accepted, or rejected on a given line | 14,366 | 3,091 | 290 |
+| Unit tests of the standard library | 325 | 591 | 14 |
+| Programs whose output is checked | 112 | 111 | 10 |
 
 * *Not supported* means that tinyswift reports an error for valid Swift. It
   never means a program that misbehaves.
@@ -63,15 +63,10 @@ pull it down. Much slower than Swift:
 
 The features that Swift's tests use most and tinyswift lacks:
 
-* **Types:** `C.Type` values for a class with subclasses (`type(of:)` works
-  for what is in an `Any` or `any P`), generic functions that use the
-  variables of the function around them.
-* **Protocols:** arrays as an `any Collection`.
-* **Declarations:** macros; several property wrappers on one variable, and
-  wrappers of parameters; result builders whose `buildEither` has a type
+* **Declarations:** macros; result builders whose `buildEither` has a type
   parameter that only the other branch says.
-* **Unsafe memory:** pointers to anything but integers, floating point,
-  `Bool`, pointers and structs of those.
+* **Unsafe memory:** raw pointers to what C has no layout for, such as the
+  bytes of a `String` value.
 
 Each gives an error at compile time.
 

@@ -9,14 +9,14 @@ use std::collections::HashMap;
 /// The names of the dropped declarations, with the messages given for them.
 pub type Names = HashMap<String, Option<String>>;
 
-fn word(t: Option<&Token>) -> &str {
+pub(crate) fn word(t: Option<&Token>) -> &str {
     match t.map(|t| &t.tok) {
         Some(Tok::Ident(n)) => n,
         _ => "",
     }
 }
 
-fn is(tokens: &[Token], i: usize, tok: &Tok) -> bool {
+pub(crate) fn is(tokens: &[Token], i: usize, tok: &Tok) -> bool {
     tokens.get(i).is_some_and(|t| t.tok == *tok)
 }
 

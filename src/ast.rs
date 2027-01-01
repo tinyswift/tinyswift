@@ -1551,8 +1551,9 @@ impl Default for AccessMark {
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub items: Vec<Item>,
-    /// Top-level functions marked `@Test`, in source order.
+    /// The tests, in source order, and what they need to run.
     pub tests: Vec<TestDecl>,
+    pub test_uses: crate::testing::Uses,
     /// The library modules imported (`Foundation`).
     pub imports: Vec<String>,
     /// The package's dependencies imported, and where.
@@ -1568,6 +1569,8 @@ pub struct Program {
     pub file_modules: Vec<(usize, String)>,
     /// Where the variables are that hold the wrappers of others.
     pub wrapped: HashSet<usize>,
+    /// Whether it has an `as Any`: what an `Any` holds may be an optional.
+    pub says_as_any: bool,
     /// Where `@main` is written.
     pub mains: Vec<Span>,
     /// For `#line` and the like.
@@ -1589,8 +1592,6 @@ pub struct Program {
     pub unsafe_spans: Vec<Span>,
     /// The names of the functions and initializers declared `@unsafe`.
     pub unsafe_decls: Vec<Span>,
-    /// The counts of the `InlineArray<N, T>` types written, sorted.
-    pub inline_arrays: Vec<u64>,
     /// Whether it names `Codable`, `Encodable` or `Decodable`.
     pub codable: bool,
     /// Whether it names `Collection` or a protocol that refines it.
@@ -1684,12 +1685,13 @@ pub struct Expose {
     pub span: Span,
 }
 
-/// `@Test func name()` or `@Test("Display name") func name()`.
+/// The function `func()` that runs a test (see `testing`), whose name is at
+/// `span`.
 #[derive(Clone, Debug)]
 pub struct TestDecl {
     pub func: String,
-    pub display: Option<String>,
-    pub throws: bool,
+    /// It is `async`.
+    pub waits: bool,
     pub span: Span,
 }
 

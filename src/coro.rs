@@ -3,13 +3,11 @@
 //! time to pass) and let the others run. The C backend includes it in the
 //! program; the native backends compile it with the program's C shims.
 //!
-//! `ts_co_spawn(fn, arg, 0, 0)` starts `fn(arg)` on a new stack and returns
-//! when it finishes or first suspends. If the last argument isn't 0, the
-//! caller is in the middle of changing a variable that the task may use, and
-//! the task starts only when the caller suspends or finishes. A suspended
-//! task is either ready (in the ready queue), or parked: waiting for an
-//! object to be woken, for a file descriptor or for a time. Whoever is outside any task (the program's top
-//! level) runs the ready tasks while it waits itself.
+//! `ts_co_spawn(fn, arg, 0, _)` makes a task of `fn(arg)`, on a new stack,
+//! which starts when the caller suspends or finishes. A suspended task is
+//! either ready (in the ready queue), or parked: waiting for an object to be
+//! woken, for a file descriptor or for a time. Whoever is outside any task
+//! (the program's top level) runs the ready tasks while it waits itself.
 //!
 //! - `ts_co_park(key)` parks the caller until `ts_co_wake(key)`, `key` being
 //!   the address of the object that will change. It returns 0 when nothing
@@ -264,10 +262,64 @@ static void ts_co_jump(ts_co *from, ts_co *to) {
     ts_co_switch(&from->sp, to->sp);
 }
 
+static void ts_co_start(void) {
+    ts_co *co = ts_worker_get()->current;
+    co->fn(co->arg);
+    co->done = 1;
+    ts_co_jump(co, co->resumer);
+}
+
+/* Gives `co`, which is about to run for the first time, a stack: one that a
+   finished task has left, or a new one. Returns 0 if there is none. */
+static int ts_co_give_stack(ts_worker *w, ts_co *co) {
+    ts_co *old = w->spare;
+    if (old) {
+        w->spare = old->next;
+        w->nspare--;
+        co->stack = old->stack;
+        co->size = old->size;
+        free(old);
+    } else {
+        size_t page = (size_t)sysconf(_SC_PAGESIZE);
+        size_t size = 256 * 1024 + page;
+        char *stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (stack == MAP_FAILED) return 0;
+        mprotect(stack, page, PROT_NONE); /* a guard page below the stack */
+        co->stack = stack;
+        co->size = size;
+    }
+    uintptr_t top = ((uintptr_t)co->stack + co->size) & ~(uintptr_t)15;
+    void **sp;
+#if defined(__x86_64__)
+    sp = (void **)top;
+    *--sp = 0;                       /* keeps the entry's stack aligned */
+    *--sp = (void *)ts_co_start;     /* where `ret` goes */
+    for (int i = 0; i < 6; i++) *--sp = 0;
+#else
+    sp = (void **)(top - TS_CO_FRAME);
+    for (int i = 0; i < TS_CO_FRAME / 8; i++) sp[i] = 0;
+#if defined(__aarch64__)
+    sp[11] = (void *)ts_co_start;    /* x30 */
+#else
+    sp[0] = (void *)ts_co_start;     /* ra */
+#endif
+#endif
+    co->sp = sp;
+#ifdef TS_CO_TSAN
+    co->fiber = __tsan_create_fiber(0);
+#endif
+    return 1;
+}
+
 /* Switches from the running coroutine to `to`, which will return here. */
 static void ts_co_enter(ts_co *to) {
     ts_worker *w = ts_worker_get();
     ts_co *from = w->current;
+    if (!to->sp && !ts_co_give_stack(w, to)) { /* without one it can't wait */
+        to->fn(to->arg);
+        free(to);
+        return;
+    }
     to->resumer = from;
     w->current = to;
     ts_co_jump(from, to);
@@ -292,13 +344,6 @@ static void ts_co_enter(ts_co *to) {
     }
 }
 
-static void ts_co_start(void) {
-    ts_co *co = ts_worker_get()->current;
-    co->fn(co->arg);
-    co->done = 1;
-    ts_co_jump(co, co->resumer);
-}
-
 /* Makes `co`, one of this thread's, ready to run. The thread's own stack is
    not queued: it runs the scheduler and looks at its flag. */
 static void ts_co_push(ts_worker *w, ts_co *co) {
@@ -317,58 +362,18 @@ void ts_par_mutex_lock(int64_t *lock) { (void)lock; ts_par_held++; }
 void ts_par_mutex_unlock(int64_t *lock) { (void)lock; ts_par_held--; }
 #endif
 
-/* Starts `fn(arg)` as a task on this thread; returns when it finishes or
-   first suspends, or at once if it is to start `later` or this is inside
-   `Mutex.withLock`. */
-static void ts_co_begin(ts_co_fn fn, int64_t arg, int later) {
+/* Starts `fn(arg)` as a task on this thread. As in Swift, its caller goes on
+   first: it runs when that one waits or finishes, or, if it is to start
+   `now`, at once until it finishes or first waits. */
+static void ts_co_begin(ts_co_fn fn, int64_t arg, int now) {
     ts_worker *w = ts_worker_get();
-    ts_co *co = w->spare;
-    if (co) {
-        w->spare = co->next;
-        w->nspare--;
-        co->next = 0;
-        co->done = 0;
-    } else {
-        size_t page = (size_t)sysconf(_SC_PAGESIZE);
-        size_t size = 256 * 1024 + page;
-        char *stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (stack == MAP_FAILED) {
-            fn(arg);
-            return;
-        }
-        mprotect(stack, page, PROT_NONE); /* a guard page below the stack */
-        co = calloc(1, sizeof(ts_co));
-        co->stack = stack;
-        co->size = size;
-        co->owner = w;
-    }
+    ts_co *co = calloc(1, sizeof(ts_co));
+    if (!co) abort();
+    co->owner = w;
     co->fn = fn;
     co->arg = arg;
-    uintptr_t top = ((uintptr_t)co->stack + co->size) & ~(uintptr_t)15;
-    void **sp;
-#if defined(__x86_64__)
-    sp = (void **)top;
-    *--sp = 0;                       /* keeps the entry's stack aligned */
-    *--sp = (void *)ts_co_start;     /* where `ret` goes */
-    for (int i = 0; i < 6; i++) *--sp = 0;
-#else
-    sp = (void **)(top - TS_CO_FRAME);
-    for (int i = 0; i < TS_CO_FRAME / 8; i++) sp[i] = 0;
-#if defined(__aarch64__)
-    sp[11] = (void *)ts_co_start;    /* x30 */
-#else
-    sp[0] = (void *)ts_co_start;     /* ra */
-#endif
-#endif
-    co->sp = sp;
-#ifdef TS_CO_TSAN
-    co->fiber = __tsan_create_fiber(0);
-#endif
-    if (later || ts_par_held) { /* the task may want the same lock */
-        ts_co_push(w, co);
-        return;
-    }
-    ts_co_enter(co);
+    /* (Inside `Mutex.withLock`, it may want the same lock.) */
+    if (now && !ts_par_held) ts_co_enter(co); else ts_co_push(w, co);
 }
 
 static void *ts_co_grow(void *p, int64_t n, int64_t *cap, size_t size) {
@@ -697,7 +702,7 @@ static void *ts_par_thread(void *arg) {
         if (j) {
             ts_job job = *j;
             free(j);
-            ts_co_begin(job.fn, job.arg, 0);
+            ts_co_begin(job.fn, job.arg, 1);
         } else if (co) {
             w->head = co->next;
             if (!w->head) w->tail = 0;
@@ -765,7 +770,8 @@ static void ts_par_init(void) {
 
 void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel, int64_t busy) {
     if (!parallel) {
-        ts_co_begin((ts_co_fn)(intptr_t)fn, arg, busy != 0);
+        (void)busy;
+        ts_co_begin((ts_co_fn)(intptr_t)fn, arg, 0);
         return;
     }
     static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -774,7 +780,7 @@ void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel, int64_t busy) {
     /* With plenty for the others to steal, starting it here and now saves
        the queueing. */
     if (w == me && __atomic_load_n(&w->njobs, __ATOMIC_RELAXED) >= ts_par_nworkers) {
-        ts_co_begin((ts_co_fn)(intptr_t)fn, arg, 0);
+        ts_co_begin((ts_co_fn)(intptr_t)fn, arg, 1);
         return;
     }
     ts_job *j = malloc(sizeof *j);
@@ -794,8 +800,8 @@ void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel, int64_t busy) {
 #else
 #define ts_co_ready(co) ts_co_push(&ts_main_worker, co)
 void ts_co_spawn(int64_t fn, int64_t arg, int64_t parallel, int64_t busy) {
-    (void)parallel;
-    ts_co_begin((ts_co_fn)(intptr_t)fn, arg, busy != 0);
+    (void)parallel; (void)busy;
+    ts_co_begin((ts_co_fn)(intptr_t)fn, arg, 0);
 }
 #endif
 
@@ -925,7 +931,13 @@ static int ts_co_suspend(ts_worker *w) {
 
 int64_t ts_co_yield(void) {
     ts_worker *w = ts_worker_get();
-    if (w->current == &w->top) return ts_co_run_next(w, 0);
+    if (w->current == &w->top) { /* after all that are ready by now */
+        int64_t n = 0;
+        for (ts_co *co = w->head; co; co = co->next) n++;
+        int64_t r = ts_co_run_next(w, 0);
+        while (--n > 0) ts_co_run_next(w, 0);
+        return r;
+    }
     ts_co_push(w, w->current);
 #ifdef TS_PARALLEL
     w->yielded = 1;

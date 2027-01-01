@@ -4,23 +4,25 @@
 //! returns (Swift's copy-in, copy-out model of `inout`), so backends see
 //! an ordinary captured variable.
 
+use super::pointer_arguments::PointerFunctions;
 use super::*;
 
 /// Whether a closure or local function in `b` refers to a variable called
 /// `name`.
-pub(super) fn captured_in_closure(b: &Block, name: &str) -> bool {
-    in_block(b, &|x| matches!(&x.kind, ExprKind::Name(n) if n == name), false)
+pub(super) fn captured_in_closure(b: &Block, name: &str, pointers: &PointerFunctions) -> bool {
+    let uses = |x: &Expr| matches!(&x.kind, ExprKind::Name(n) if n == name);
+    in_block(b, &uses, false) || in_block(b, &|x| pointers.moves(x, &uses), true)
 }
 
 /// Whether a closure or local function in `b` uses `self`, explicitly or
 /// through one of `members` (the names of its properties and methods).
-pub(super) fn self_in_closure(b: &Block, members: &HashSet<String>) -> bool {
+pub(super) fn self_in_closure(b: &Block, members: &HashSet<String>, pointers: &PointerFunctions) -> bool {
     let uses = |x: &Expr| match &x.kind {
         ExprKind::SelfRef => true,
         ExprKind::Name(n) | ExprKind::Call { callee: Callee::Name(n, _), .. } => members.contains(n),
         _ => false,
     };
-    in_block(b, &uses, false)
+    in_block(b, &uses, false) || in_block(b, &|x| pointers.moves(x, &uses), true)
 }
 
 /// Whether local function `f` refers to itself.
@@ -132,7 +134,7 @@ impl Checker {
 /// The error for a closure that keeps `self` in a mutating method.
 pub(super) const CAPTURES_SELF: &str = "escaping closure captures mutating 'self' parameter";
 
-/// Whether `s` has a closure.
-pub(super) fn has_closure(s: &Stmt) -> bool {
-    in_stmt(s, &|_| true, false)
+/// Whether `s` has a closure, or gets one.
+pub(super) fn has_closure(s: &Stmt, pointers: &PointerFunctions) -> bool {
+    in_stmt(s, &|_| true, false) || in_stmt(s, &|x| pointers.moves(x, &|_| true), true)
 }

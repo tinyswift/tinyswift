@@ -56,6 +56,13 @@ const INTEGER_PROPERTIES: &[&str] = &["leadingZeroBitCount", "trailingZeroBitCou
 
 const DOUBLE_PROPERTIES: &[&str] = &["isNaN", "isInfinite", "isFinite", "isZero", "magnitude", "sign", "bitPattern"];
 
+/// The methods of pointers that are not in the library.
+const POINTER_METHODS: &[&str] = &["initialize", "deallocate", "advanced"];
+
+fn is_pointer(name: &str) -> bool {
+    matches!(name, "UnsafePointer" | "UnsafeMutablePointer")
+}
+
 /// The built-in type called `name`, if it can be extended.
 pub(super) fn extendable(name: &str) -> Option<Type> {
     match name {
@@ -77,6 +84,7 @@ fn parameters(name: &str) -> &'static [&'static str] {
         "Array" => &["Element"],
         "Optional" => &["Wrapped"],
         "Dictionary" => &["Key", "Value"],
+        "UnsafePointer" | "UnsafeMutablePointer" => &["Pointee"],
         OTHER => &["Value"],
         _ => &[],
     }
@@ -103,6 +111,8 @@ pub(super) fn generic_parts(t: Type) -> Option<(&'static str, Vec<Type>)> {
         Some(("Array", vec![e]))
     } else if let Some(w) = t.optional_inner() {
         Some(("Optional", vec![w]))
+    } else if let Some((to, mutable)) = t.pointer_info().filter(|(to, _)| *to != Type::Void) {
+        Some((if mutable { "UnsafeMutablePointer" } else { "UnsafePointer" }, vec![to]))
     } else if matches!(t, Type::Tuple(_) | Type::Func(_)) {
         Some((OTHER, vec![t]))
     } else {
@@ -115,6 +125,7 @@ pub(super) fn with_arguments(name: &str, types: &[Type]) -> Type {
     match name {
         "Array" => Type::array(types[0]),
         "Optional" => Type::optional(types[0]),
+        "UnsafePointer" | "UnsafeMutablePointer" => Type::pointer(types[0], name == "UnsafeMutablePointer"),
         OTHER => types[0],
         _ => Type::dict(types[0], types[1]),
     }
@@ -131,6 +142,7 @@ pub(super) fn has_property(t: Type, name: &str, foundation: bool) -> bool {
         Type::Array(_) => matches!(name, "count" | "isEmpty" | "first" | "last" | "span" | "description"),
         Type::Dict(_) => matches!(name, "count" | "isEmpty" | "keys" | "values" | "description"),
         Type::Optional(_) => false,
+        _ if t.pointer_info().is_some() => name == "pointee",
         _ if name == "description" => true,
         Type::String => STRING_PROPERTIES.contains(&name) || (name == "capitalized" && foundation),
         Type::Character => CHARACTER_PROPERTIES.contains(&name),
@@ -173,6 +185,7 @@ pub(super) fn has_method(t: Type, name: &str, foundation: bool) -> bool {
                 | "allSatisfy"
         ),
         Type::Optional(_) => matches!(name, "map" | "flatMap" | "take"),
+        _ if t.pointer_info().is_some() => POINTER_METHODS.contains(&name),
         Type::Character => matches!(name, "uppercased" | "lowercased"),
         Type::Bool => name == "toggle",
         Type::Double | Type::Float => matches!(name, "rounded" | "squareRoot" | "truncatingRemainder"),
@@ -184,6 +197,7 @@ pub(super) fn has_method(t: Type, name: &str, foundation: bool) -> bool {
 pub(super) fn conforms_already(name: &str, p: &str) -> bool {
     match p {
         _ if name == OTHER => false,
+        "CustomStringConvertible" if is_pointer(name) => false,
         "Equatable" | "Hashable" | "Sendable" => true,
         "CustomStringConvertible" => name != "Optional",
         "Comparable" => name != "Bool" && parameters(name).is_empty(),
@@ -204,7 +218,7 @@ pub(super) fn conforms_already(name: &str, p: &str) -> bool {
 pub(super) fn own_condition(name: &str, p: &str, span: Span) -> Vec<Requirement> {
     let about = match (name, p) {
         (_, "Sequence" | "CustomStringConvertible") => None,
-        _ if protocols::COLLECTIONS.contains(&p) => None,
+        _ if protocols::COLLECTIONS.contains(&p) || is_pointer(name) => None,
         ("Dictionary", _) => Some("Value"),
         _ => parameters(name).first().copied(),
     };
@@ -637,7 +651,7 @@ impl Checker {
         // `Array(xs)` is a built-in initializer.
         if let ("Array", [a]) = (name, args)
             && a.label.is_none()
-            && (self.is_sequence(&a.value, None, false)
+            && (self.is_sequence(&a.value, None)
                 || self.expr(&mut a.value.clone(), None).is_ok_and(|t| t == Type::String || t.array_elem().is_some()))
         {
             return Ok(None);

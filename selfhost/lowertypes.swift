@@ -529,6 +529,18 @@ extension Lower {
             }
             ends.append(edge(buffer))
             return join(ends, 0, "Int")
+        case .pointer(let of, _):
+            let at = same(of, .void) ? v.id : toC(v.id)
+            var s = append(buffer, text("0x"))
+            for k in 0..<16 {
+                let high = binary("Int", "mshr", at, int(60 - 4 * k))
+                let digit = binary("Int", "bitand", high, int(15))
+                // 39 more from `a` on.
+                let letter = binary("Int", "mshr", binary("Int", "wadd", digit, int(6)), int(4))
+                let all = binary("Int", "wadd", binary("Int", "wadd", digit, int(48)), binary("Int", "wmul", letter, int(39)))
+                s = callRaw("rt:_tsStrAppendByte", [s, op("UInt8", "truncate %\(all)")], ["Int"])[0]
+            }
+            return s
         default:
             throw missing("printing '\(display(v.ty))' values")
         }

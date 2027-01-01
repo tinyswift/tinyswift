@@ -1,7 +1,7 @@
-// expect-error: 6:9: pointers to 'Named' are not supported yet (only to integers, floating point, Bool, pointers and structs of those)
+// expect-error: 7:6: cannot convert value of type 'UnsafeMutablePointer<Named>' to specified type 'UnsafeMutablePointer<String>'
 struct Named {
     var id: Int
     var name: String
 }
-let p = UnsafeMutablePointer<Named>.allocate(capacity: 1)
-print(p)
+func read(_ p: UnsafeMutablePointer<String>) {}
+read(UnsafeMutablePointer<Named>.allocate(capacity: 1))

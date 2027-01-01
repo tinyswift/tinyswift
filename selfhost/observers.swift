@@ -13,6 +13,13 @@ enum ObserverOwner {
     case type
     // An inherited property.
     case inherited
+    // A variable with a property wrapper: the stored value is called as
+    // `wrappedMarker` says, until `Wrapper` puts the wrapper's there.
+    case wrapped
+}
+
+func wrappedMarker(_ name: String) -> String {
+    return "$wrapped_" + name
 }
 
 func renamed(_ t: Token, _ tok: Tok) -> Token {
@@ -36,6 +43,8 @@ func quoted(_ text: String, _ name: String, _ at: Int) -> [Token] {
             tok = .ident("$old")
         case .ident("ts_stored"):
             tok = .ident("$" + name)
+        case .ident("ts_wrapped"):
+            tok = .ident(wrappedMarker(name))
         case .ident("ts_name"):
             tok = .ident(name)
         default:
@@ -96,11 +105,20 @@ func storedNames(_ body: [Token], _ name: String, _ of: ObserverOwner, _ out: in
             }
             let label = (before == "(" || before == ",") && i + 1 < body.count && isPunctToken(body[i + 1], ":")
             var member = before == "."
-            if case .type = of, i > 1, isPunctToken(body[i - 2], "self") {
-                member = false
+            var stored = "$" + name
+            switch of {
+            case .type, .wrapped:
+                if i > 1 && isPunctToken(body[i - 2], "self") {
+                    member = false
+                }
+                if case .wrapped = of {
+                    stored = wrappedMarker(name)
+                }
+            default:
+                break
             }
             if !label && !member {
-                out.append(renamed(t, .ident("$" + name)))
+                out.append(renamed(t, .ident(stored)))
                 continue
             }
         default:
@@ -134,6 +152,8 @@ extension Parser {
         var stored = "ts_stored"
         if case .inherited = of {
             stored = "super.ts_name"
+        } else if case .wrapped = of {
+            stored = "ts_wrapped"
         }
         _ = bump()
         let first = identAt(0)

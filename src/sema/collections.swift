@@ -527,6 +527,13 @@ extension Set: Collection {
     func index(after i: __SetIndex<Element>) -> __SetIndex<Element> {
         return __SetIndex(__items: i.__items, __at: i.__at + 1)
     }
+    @discardableResult
+    mutating func remove(at position: __SetIndex<Element>) -> Element {
+        guard let old = remove(self[position]) else {
+            fatalError("Attempting to access Set elements using an invalid index")
+        }
+        return old
+    }
 }
 // The same for a dictionary.
 struct __DictionaryIndex<Key: Hashable, Value>: Comparable {

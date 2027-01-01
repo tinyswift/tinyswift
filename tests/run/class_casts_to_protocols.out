@@ -1,0 +1,9 @@
+false false
+label 1 true false
+BIG 2 big! BIG 2 big! true true
+image image image! image image! image! true true
+box 5 true false
+box x true false
+["label 1", "BIG 2", "image image!", "box 5", "box x"]
+image!
+BIG 2

@@ -218,6 +218,10 @@ struct StandInMaker {
         while let p = stack.popLast() {
             if !out.contains(p) {
                 stack += protocols[p]?.parents ?? []
+                // The class that conforming types inherit from.
+                if let d = protocols[p], let (_, name) = boundClass(d) {
+                    stack.append(name)
+                }
                 out.append(p)
             }
         }
@@ -249,7 +253,7 @@ struct StandInMaker {
     // associated type of, with their protocols.
     mutating func make(_ s: Subject, _ map: Chosen, _ outer: [([String], TypeRef)]) -> TypeRef? {
         // `T: SomeClass`: a class that inherits from it.
-        var parent = s.protocols.first { classes[$0] != nil }
+        var parent = closure(s.protocols).first { classes[$0] != nil }
         var parentArgs: [TypeRef] = []
         for r in s.requirements {
             if case .inherits("", _, let t) = r, case .generic(let name, let args) = t.kind {

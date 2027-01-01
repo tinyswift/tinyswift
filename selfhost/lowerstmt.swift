@@ -292,6 +292,8 @@ extension Lower {
         var isClass = false
         if case .named(let n) = x.ty {
             isClass = info(n).isClass
+        } else if case .pointer = x.ty {
+            isClass = true
         }
         if case .name = rest.kind {
             // `a? = b` changes `a` itself.

@@ -1,6 +1,5 @@
 // Tasks that wait: each runs on its own stack, so waiting lets the others
-// run. (The order of output is tinyswift's: tasks start at once and run
-// until they wait.)
+// run.
 final class Mailbox {
     var waiting: CheckedContinuation<Int, Never>? = nil
 }
@@ -22,6 +21,7 @@ let consumer = Task { () -> Int in
     print("consumer got", v)
     return v * 2
 }
+await Task.yield()
 print("main resumes it")
 box.waiting!.resume(returning: 21)
 print("result", await consumer.value)

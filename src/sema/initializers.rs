@@ -821,6 +821,10 @@ impl Checker {
                     s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
                     continue;
                 }
+                // `try!` traps for both.
+                if matches!(e.kind, ExprKind::Try(TryKind::Forced, _)) {
+                    continue;
+                }
                 let (owner, how) = match () {
                     () if is_self_init_call(e) => (Some(id), "delegate"),
                     () if is_init_call(e, "super") => (self.struct_info(id).superclass, "chain"),

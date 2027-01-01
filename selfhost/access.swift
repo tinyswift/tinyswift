@@ -467,7 +467,7 @@ extension Lower {
             return localStorage(uid)
         case .global(let n):
             return globalStorage(n)
-        case .memory, .shared:
+        case .memory, .shared, .path:
             return nil
         case .value(let v):
             if let first = p.steps.first {

@@ -807,6 +807,7 @@ impl Checker {
     }
 
     fn check_requirements(&mut self, id: StructId, proto: &str, span: Span) -> Result<()> {
+        self.check_superclass(id, proto, span)?;
         let decl = self.protocols[proto].clone();
         let t = self.nominal_type(id);
         let tname = self.struct_info(id).name.clone();

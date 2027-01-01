@@ -266,3 +266,57 @@ pub fn sendable_names(tokens: &[Token]) -> Vec<String> {
     }
     names
 }
+
+/// `filter { ... }` in `extension Sequence { ... }` gives an array, whatever
+/// `filter` the type has that the extension is used with: it becomes
+/// `__tsFiltered(self) { ... }`.
+pub fn plain_filters(tokens: &mut Vec<Token>) {
+    const PROTOCOLS: [&str; 5] =
+        ["Sequence", "Collection", "BidirectionalCollection", "RandomAccessCollection", "MutableCollection"];
+    let own = |w: &[Token]| w[0].tok == Tok::Func && word(w.get(1)) == "filter";
+    let in_any = |t: &Token| word(Some(t)) == "filter";
+    if !tokens.iter().any(in_any) || tokens.windows(2).any(own) {
+        return;
+    }
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        if word(tokens.get(i)) != "extension" || !PROTOCOLS.contains(&word(tokens.get(i + 1))) {
+            i += 1;
+            continue;
+        }
+        let Some(open) = (i + 2..tokens.len()).find(|k| tokens[*k].tok == Tok::LBrace) else { return };
+        let end = crate::wrappers::close(tokens, open).min(tokens.len() - 1);
+        let mut out: Vec<Token> = Vec::new();
+        let mut k = open;
+        while k < end {
+            let t = &tokens[k];
+            k += 1;
+            let next = tokens.get(k).filter(|n| !n.newline_before);
+            let given = is(next, &Tok::LParen) || is(next, &Tok::LBrace);
+            let member = is(out.last(), &Tok::Dot);
+            let of_self = member
+                && out.len() > 1
+                && out[out.len() - 2].tok == Tok::SelfKw
+                && !(out.len() > 2 && out[out.len() - 3].tok == Tok::Dot);
+            if !in_any(t) || !given || member && !of_self {
+                out.push(t.clone());
+                continue;
+            }
+            let mut first = t.clone();
+            if of_self {
+                out.pop();
+                first = out.pop().unwrap();
+            }
+            // (Its own `(` is the one of the call.)
+            let closes = is(next, &Tok::LBrace);
+            k += usize::from(!closes);
+            let text = if closes { "__tsFiltered(self)" } else { "__tsFiltered(self," };
+            let mut new = crate::wrappers::quote(text, t.span);
+            new[0].newline_before = first.newline_before;
+            new[0].space_before = first.space_before;
+            out.extend(new);
+        }
+        i = open + out.len();
+        tokens.splice(open..end, out);
+    }
+}

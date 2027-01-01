@@ -3413,6 +3413,27 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Prints the address `v` to the string being built.
+    fn print_address(&mut self, v: Value) {
+        self.text("0x");
+        for k in (0..16).rev() {
+            let number = |b: &mut Self, n: i64| b.constant(Type::Int, Const::Int(n.into()));
+            let (by, low) = (number(self, 4 * k), number(self, 15));
+            let high = self.emit(Type::Int, Op::Binary(BinOp::MShr, v, by));
+            let digit = self.emit(Type::Int, Op::Binary(BinOp::BitAnd, high, low));
+            // 39 more from `a` on.
+            let (six, four) = (number(self, 6), number(self, 4));
+            let over = self.emit(Type::Int, Op::Binary(BinOp::WAdd, digit, six));
+            let letter = self.emit(Type::Int, Op::Binary(BinOp::MShr, over, four));
+            let (gap, zero) = (number(self, 39), number(self, 48));
+            let more = self.emit(Type::Int, Op::Binary(BinOp::WMul, letter, gap));
+            let from = self.emit(Type::Int, Op::Binary(BinOp::WAdd, digit, zero));
+            let all = self.emit(Type::Int, Op::Binary(BinOp::WAdd, from, more));
+            let byte = self.emit(Type::UInt8, Op::Truncate(all));
+            self.append("rt:_tsStrAppendByte", vec![byte]);
+        }
+    }
+
     /// Builds a string by printing to it: `body` prints the parts.
     fn build_string(&mut self, body: impl FnOnce(&mut Self) -> Result<()>) -> Result<Value> {
         let var = format!("$str{}", self.hidden);
@@ -3586,6 +3607,20 @@ impl<'a> FnBuilder<'a> {
             }
             Type::Void => self.text("()"),
             Type::Func(_) => self.text("(Function)"),
+            Type::Pointer(_) => {
+                let typed = t.pointer_info().is_some_and(|(of, _)| of != Type::Void);
+                let at = if typed { self.typed_to_c(v[0])[0] } else { v[0] };
+                if self.sink.is_some() {
+                    self.print_address(at);
+                    return Ok(());
+                }
+                let digits = self.build_string(|b| {
+                    b.print_address(at);
+                    Ok(())
+                })?;
+                self.print_string(digits, false);
+                self.release(&[digits]);
+            }
             Type::Array(_) => self.print_array(t, v[0], span)?,
             Type::Dict(_) => self.print_dict(t, v[0], span)?,
             _ => return Err(unsupported(span, &format!("printing values of type '{t}'"))),

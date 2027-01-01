@@ -26,7 +26,9 @@ extension Checker {
     }
 
     // `x.name`, also in `x.name(...)`, as the subscript that it means.
-    func withDynamicMember(_ e: Expr) -> Expr {
+    // (And members of the class of an `any P`, see superbounds.swift.)
+    func withDynamicMember(_ written: Expr) -> Expr {
+        let e = withSuperMember(written)
         if !placedGetters.isEmpty, case .subscriptExpr = placedGetter(e).kind {
             return placedGetter(e)
         }

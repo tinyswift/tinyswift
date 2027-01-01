@@ -796,10 +796,7 @@ fn file_sexpr(p: &tinyswift::ast::Program) -> Option<String> {
     }
     s += ") (tests";
     for t in &p.tests {
-        let display = t.display.as_ref().map_or("_".to_string(), |d| {
-            d.replace('\n', "\\n").replace('\t', "\\t").replace('\r', "\\r").replace('\0', "\\0")
-        });
-        write!(s, " ({} {display}{})", t.func, if t.throws { " throws" } else { "" }).unwrap();
+        write!(s, " ({}{})", t.func, if t.waits { " async" } else { "" }).unwrap();
     }
     s.push(')');
     for item in &p.items {
@@ -826,9 +823,12 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 77] = [
+const CHECKER: [&str; 86] = [
     "lexer.swift",
     "localtypes.swift",
+    "valuegenerics.swift",
+    "nestedprotocols.swift",
+    "classbounds.swift",
     "captured.swift",
     "forwarding.swift",
     "modulenames.swift",
@@ -838,12 +838,17 @@ const CHECKER: [&str; 77] = [
     "observers.swift",
     "yields.swift",
     "wrappers.swift",
+    "testing.swift",
     "rawvalues.swift",
     "regex.swift",
     "extras.swift",
     "regextypes.swift",
     "protocolstatics.swift",
     "functionvalues.swift",
+    "collectionvalues.swift",
+    "anycollections.swift",
+    "slots.swift",
+    "pointerarguments.swift",
     "genericdefaults.swift",
     "anypatterns.swift",
     "places.swift",
@@ -859,6 +864,7 @@ const CHECKER: [&str; 77] = [
     "substring.swift",
     "accumulators.swift",
     "superclasses.swift",
+    "superbounds.swift",
     "unbound.swift",
     "staticchoice.swift",
     "dynamicself.swift",
@@ -2019,6 +2025,11 @@ fn uses_the_driver(exe: &Path, dir: &Path) {
     assert_eq!(same(&["test"]), 1);
     assert_eq!(same(&["test", "--backend=c"]), 1);
 
+    for name in ["checks", "suites", "waiting", "classes"] {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/testing/{name}.swift"));
+        assert_eq!(same(&["test", file.to_str().unwrap()]), 1);
+    }
+
     // The C of a program is one file that any C compiler for the machine takes.
     assert_eq!(run(&app, &["emit-c", "-o", "app.c"]), (0, String::new(), String::new()));
     let c = std::fs::read_to_string(app.join("app.c")).unwrap();
@@ -2154,6 +2165,9 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
             "conditional.swift",
             "tokenrules.swift",
             "localtypes.swift",
+            "valuegenerics.swift",
+            "nestedprotocols.swift",
+            "classbounds.swift",
             "captured.swift",
             "modulenames.swift",
             "nserrors.swift",
@@ -2162,6 +2176,7 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
             "observers.swift",
             "yields.swift",
             "wrappers.swift",
+            "testing.swift",
             "rawvalues.swift",
             "regex.swift",
             "extras.swift",

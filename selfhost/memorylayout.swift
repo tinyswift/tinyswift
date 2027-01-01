@@ -129,7 +129,7 @@ extension Checker {
             return nil
         }
         let what = String(Array(name)[(raw ? 7 : 10)...])
-        guard ["Size", "Stride", "Alignment"].contains(what) else {
+        guard ["Size", "Stride", "StrideOrZero", "Alignment"].contains(what) else {
             return nil
         }
         var standsIn = false
@@ -143,11 +143,14 @@ extension Checker {
             known = MemoryShape(size: l.size, alignment: l.alignment, spare: 0)
         }
         guard let l = known else {
+            if what == "StrideOrZero" {
+                return 0
+            }
             try checkContainment()
             throw CheckError(
                 message: "\(raw ? "raw memory" : "the memory layout") of '\(display(t))' values is not supported yet",
                 at: e.at, end: e.end)
         }
-        return what == "Size" ? l.size : what == "Stride" ? l.stride : l.alignment
+        return what == "Size" ? l.size : what.hasPrefix("Stride") ? l.stride : l.alignment
     }
 }

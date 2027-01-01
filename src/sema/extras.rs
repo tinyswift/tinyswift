@@ -24,7 +24,11 @@ const PROCESSES: &str = "processes";
 const JSON_OBJECTS: &str = "jsonObjects";
 const DATE_FORMATS: &str = "dateFormats";
 const NS_STRINGS: &str = "nsStrings";
+const NS_STRING_NAMES: &[&str] = &["NSString", "NSRange", "NSNotFound", "NSMakeRange", "NSMaxRange"];
 const NS_REGEX: &str = "nsRegex";
+const CONTIGUOUS_BUFFERS: &str = "contiguousBuffers";
+const C_VAR_ARGS: &str = "cVarArgs";
+const NS_STRING_ARGS: &str = "nsStringArgs";
 const MODULES: &str = "moduleFunctions";
 const DURATIONS: &str = "durations";
 const DURATION_LOCALES: &str = "durationLocales";
@@ -110,7 +114,7 @@ const SCALAR_NAMES: [&str; 3] = ["unicodeScalars", "Unicode", "UnicodeScalar"];
 const DURATION_NAMES: [&str; 6] =
     ["Duration", "ContinuousClock", "SuspendingClock", "measure", "minuteSecond", "hourMinuteSecond"];
 
-pub(super) const ALL: [Extra; 29] = [
+pub(super) const ALL: [Extra; 40] = [
     Extra {
         section: "units",
         source: include_str!("units.swift"),
@@ -186,12 +190,7 @@ pub(super) const ALL: [Extra; 29] = [
         foundation: true,
         names: &crate::module_names::FOUNDATION,
     },
-    Extra {
-        section: NS_STRINGS,
-        source: include_str!("ns_strings.swift"),
-        foundation: true,
-        names: &["NSString", "NSRange", "NSNotFound", "NSMakeRange", "NSMaxRange"],
-    },
+    Extra { section: NS_STRINGS, source: include_str!("ns_strings.swift"), foundation: true, names: NS_STRING_NAMES },
     Extra {
         section: NS_REGEX,
         source: include_str!("ns_regex.swift"),
@@ -212,6 +211,8 @@ pub(super) const ALL: [Extra; 29] = [
     },
     Extra { section: WASM_MATH, source: include_str!("wasm_math.swift"), foundation: true, names: &[] },
     Extra { section: MORE_MATH, source: include_str!("more_math.swift"), foundation: true, names: &[] },
+    Extra { section: C_VAR_ARGS, source: include_str!("c_var_args.swift"), foundation: true, names: &["CVarArg"] },
+    Extra { section: NS_STRING_ARGS, source: include_str!("ns_string_args.swift"), foundation: true, names: &[] },
     Extra { section: FLOAT_MATH, source: include_str!("float_math.swift"), foundation: true, names: &[] },
     Extra { section: MORE_FLOAT_MATH, source: include_str!("more_float_math.swift"), foundation: true, names: &[] },
     Extra { section: NORMAL_FORMS, source: include_str!("normal_forms.swift"), foundation: true, names: &[] },
@@ -224,6 +225,18 @@ pub(super) const ALL: [Extra; 29] = [
         names: &["SIMD", "SIMD2", "SIMD3", "SIMD4", "SIMD8", "SIMD16", "SIMD32", "SIMD64", "SIMDMask", "SIMDScalar"],
     },
     Extra { section: "scanner", source: include_str!("scanner.swift"), foundation: true, names: &["Scanner"] },
+    Extra {
+        section: "valueCounts",
+        source: include_str!("value_counts.swift"),
+        foundation: false,
+        names: &["__tsCount", "InlineArray"],
+    },
+    Extra {
+        section: "inlineArrays",
+        source: include_str!("inline_arrays.swift"),
+        foundation: false,
+        names: &["InlineArray"],
+    },
     Extra { section: NO_PATTERNS, source: include_str!("no_patterns.swift"), foundation: true, names: &[] },
     Extra {
         section: "dateIntervals",
@@ -255,6 +268,88 @@ pub(super) const ALL: [Extra; 29] = [
             "NSURLErrorDomain",
         ],
     },
+    Extra {
+        section: "anySequences",
+        source: include_str!("any_sequences.swift"),
+        foundation: false,
+        names: &["Sequence", "IteratorProtocol", "Collection", "BidirectionalCollection", "RandomAccessCollection"],
+    },
+    Extra {
+        section: "anyCollections",
+        source: include_str!("any_collections.swift"),
+        foundation: false,
+        names: &["Collection", "BidirectionalCollection", "RandomAccessCollection"],
+    },
+    Extra {
+        section: "slots",
+        source: include_str!("slots.swift"),
+        foundation: false,
+        names: &[
+            "UnsafePointer",
+            "UnsafeMutablePointer",
+            "UnsafeBufferPointer",
+            "UnsafeMutableBufferPointer",
+            "withUnsafeBufferPointer",
+            "withUnsafeMutableBufferPointer",
+            "withUnsafePointer",
+            "withUnsafeMutablePointer",
+            "withUnsafeTemporaryAllocation",
+            "withContiguousStorageIfAvailable",
+            "unsafeUninitializedCapacity",
+        ],
+    },
+    Extra {
+        section: "cLibrary",
+        source: include_str!("c_library.swift"),
+        foundation: true,
+        names: &[
+            "malloc", "free", "realloc", "calloc", "memcpy", "memmove", "memset", "memcmp", "strlen", "strncmp",
+            "strcmp", "strdup", "strncpy", "strcpy", "strcat", "atof", "atol", "atoi", "isupper", "islower", "isalpha",
+            "isdigit", "isalnum", "isspace", "ispunct", "isxdigit", "toupper", "tolower", "qsort",
+        ],
+    },
+    Extra {
+        section: "cTimes",
+        source: include_str!("c_times.swift"),
+        foundation: true,
+        names: &["time", "difftime", "CLOCKS_PER_SEC"],
+    },
+    Extra {
+        section: "cNumbers",
+        source: include_str!("c_numbers.swift"),
+        foundation: true,
+        names: &[
+            "INT8_MAX",
+            "INT8_MIN",
+            "UINT8_MAX",
+            "INT16_MAX",
+            "INT16_MIN",
+            "UINT16_MAX",
+            "INT32_MAX",
+            "INT32_MIN",
+            "UINT32_MAX",
+            "INT64_MAX",
+            "INT64_MIN",
+            "UINT64_MAX",
+            "INT_MAX",
+            "INT_MIN",
+            "UINT_MAX",
+            "LONG_MAX",
+            "LONG_MIN",
+            "DBL_MAX",
+            "DBL_MIN",
+            "DBL_EPSILON",
+            "FLT_MAX",
+            "FLT_MIN",
+            "FLT_EPSILON",
+        ],
+    },
+    Extra {
+        section: CONTIGUOUS_BUFFERS,
+        source: include_str!("contiguous_buffers.swift"),
+        foundation: false,
+        names: &["withUnsafeBufferPointer", "withUnsafeMutableBufferPointer"],
+    },
 ];
 
 const FILE_NAMES: [&str; 5] = ["FileManager", "FileHandle", "FileAttributeKey", "FileAttributeType", "ObjCBool"];
@@ -263,10 +358,17 @@ const FILE_NAMES: [&str; 5] = ["FileManager", "FileHandle", "FileAttributeKey", 
 pub(crate) fn uses(tokens: &[Token]) -> Vec<&'static str> {
     // (Many programs have a `Process` of their own.)
     let processes = names(tokens, &["executableURL", "Pipe"], false);
+    // (`String(format: f, arguments: xs)`)
+    let named = |n: &str| names(tokens, &[n], false);
+    let arguments = named("CVarArg") || named("format") && named("arguments");
+    let strings = names(tokens, NS_STRING_NAMES, false) || names(tokens, &["NSRegularExpression", PATTERNS], false);
     let needed = |x: &&Extra| match x.section {
+        CONTIGUOUS_BUFFERS => names(tokens, x.names, true) && named("ContiguousArray"),
+        C_VAR_ARGS => arguments,
+        NS_STRING_ARGS => arguments && strings,
         SEARCHING => names(tokens, x.names, true) || searches(tokens),
         PROCESSES => processes,
-        NS_STRINGS => names(tokens, x.names, false) || names(tokens, &["NSRegularExpression", PATTERNS], false),
+        NS_STRINGS => strings,
         NS_REGEX => names(tokens, x.names, false) || names(tokens, &[PATTERNS], false),
         PATTERN_SEARCHES => names(tokens, &[PATTERNS], false),
         NO_PATTERNS => !names(tokens, &[PATTERNS], false),

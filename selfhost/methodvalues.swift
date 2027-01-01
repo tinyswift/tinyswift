@@ -230,7 +230,7 @@ extension Checker {
             throw CheckError(message: "ambiguous use of '\(name)'", at: access.nameAt)
         }
         guard let sig = found.first else {
-            return nil
+            return try genericMethodMeant(t, kind, name, labels, want)
         }
         if kind == "normal" && sig.isMutating {
             throw CheckError(message: "cannot reference 'mutating' method as function value", at: access.nameAt)
@@ -241,6 +241,42 @@ extension Checker {
                 at: access.nameAt)
         }
         return meant(sig)
+    }
+
+    // The generic method `name` of `t` that is meant for the parameters that
+    // are wanted.
+    func genericMethodMeant(_ t: Ty, _ kind: String, _ name: String, _ labels: [String]?, _ want: ([Ty], Ty)?) throws -> Meant? {
+        guard let (ps, _) = want, kind != "init" else {
+            return nil
+        }
+        var parts: [Ty] = []
+        if ps.count == 1, case .tuple(_, let elems) = ps[0] {
+            parts = elems
+        }
+        var owner = memberOwner(t)
+        while let o = owner, let info = structs[o] {
+            for types in [ps, parts] {
+                var own: [FuncDecl] = []
+                for m in genericMethods[o] ?? [] where m.decl.name == name && m.decl.kind == kind && !types.isEmpty {
+                    let f = m.decl
+                    if f.params.count == types.count && (labels == nil || labels! == f.params.map { $0.label ?? "" }) {
+                        own.append(f)
+                    }
+                }
+                guard let f = own.first else {
+                    continue
+                }
+                if own.count > 1 {
+                    throw CheckError(message: "ambiguous use of '\(name)'", at: access.nameAt)
+                }
+                if f.isMutating && !info.isClass {
+                    throw CheckError(message: "cannot reference 'mutating' method as function value", at: access.nameAt)
+                }
+                return Meant(labels: f.params.map { $0.label ?? "" }, params: types, throwing: f.throwing, isAsync: f.isAsync)
+            }
+            owner = info.superclass
+        }
+        return nil
     }
 
     // The initializer of `t` that `T.init` means, if its parameters are
@@ -362,5 +398,53 @@ extension Checker {
             closure.endAt = e.end
         }
         return Expr.closure(closure).placed(like: e)
+    }
+}
+
+extension Checker {
+    // A program's own `max` next to Swift's: where its functions take the
+    // arguments they are meant, and otherwise the one that the checker
+    // itself knows (see `Resolver`, which finds the uses).
+    mutating func ownOrBuiltin(_ e: Expr, _ expected: Ty?) throws -> Ty? {
+        let name: String
+        var args: [Arg]? = nil
+        switch e.kind {
+        case .name(let n):
+            name = n
+        case .call(.name(let n), let given):
+            name = n
+            args = given
+        default:
+            return nil
+        }
+        guard let last = access.overloads[name]?.last, isBuiltinFuncName(last.name) else {
+            return nil
+        }
+        func named(_ n: String) -> Expr {
+            let kind: ExprKind = args.map { .call(.name(n), $0) } ?? .name(n)
+            return Expr(kind: kind, at: e.at, nameAt: e.nameAt, end: e.end)
+        }
+        var failed: CheckError? = nil
+        do {
+            guard args == nil, let want = withoutOptionals(expected), case .function(let wanted, _, _) = want else {
+                return try replaced(named(name + ownFunctions), expected)
+            }
+            // (On the side, so that no instance stays of what is not meant.)
+            var trial = self
+            if case .function(let have, _, _) = try trial.exprType(named(name + ownFunctions), expected), sameTypes(wanted, have) {
+                return try replaced(named(name + ownFunctions), expected)
+            }
+            // (A function of other parameters is not the one meant.)
+        } catch let error as CheckError {
+            failed = error
+        }
+        do {
+            return try replaced(named(last.name), expected)
+        } catch let error as CheckError {
+            if let first = failed {
+                throw first
+            }
+            return try replaced(named(name + ownFunctions), expected)
+        }
     }
 }

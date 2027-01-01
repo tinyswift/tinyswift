@@ -1,0 +1,11 @@
+menu 1 view 1 a 1 yes menu: view 1 yes
+5 ["new"] true [menu]
+true 5
+8 6
+menu 2 false
+8 ["view 8", "view 4"]
+12
+3 menu 3 focus 2 
+yes no
+3 false 1
+8

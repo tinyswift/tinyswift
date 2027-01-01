@@ -123,13 +123,9 @@ func outputPath(_ o: Options) -> String {
 
 // Adds the main file of a run of the tests in `sources`.
 func addTestRunner(_ sources: Sources, _ o: Options, _ library: Library) throws {
-    var tests: [TestDecl] = []
-    let tokens = try fileTokens(sources.chars, sourceFiles(sources, o), conditions(o))
-    for k in 0..<tokens.count {
-        let source = SourceText(sources.names[k], sources.chars, sources.starts[k])
-        tests += try parseTokens(tokens[k], o.dependencies, source).tests
-    }
-    sources.add("<test runner>/main.swift", testRunner(library.testRunner, tests))
+    var tokens = try fileTokens(sources.chars, sourceFiles(sources, o), conditions(o))
+    let tests = try expandTests(&tokens, sources.names, sources.chars, sources.starts)
+    sources.add("<test runner>/main.swift", testMain(library, tests))
 }
 
 // Checks the program in `sources` for the language server, with the types
@@ -147,40 +143,36 @@ func checkSources(_ sources: Sources, _ o: Options, _ library: Library, _ record
     }
 }
 
-// The main file of a test run, as in src/lib.rs: it calls every test and
-// reports as Swift Testing does. `prelude` is its first part.
-func testRunner(_ prelude: String, _ tests: [TestDecl]) -> String {
-    var s = prelude
-    for t in tests {
-        var name = "\(t.name)()"
-        if let d = t.display {
-            name = "\\\"" + d.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"") + "\\\""
+// The main file of a test run.
+func testMain(_ library: Library, _ tests: ModuleTests) -> String {
+    // (Lines of what waits are only there if something does.)
+    func part(_ name: String) -> String {
+        var out = ""
+        for line in (library.parts[name] ?? "").split(separator: "\n") {
+            if !line.hasPrefix("//async ") {
+                out += line + "\n"
+            } else if tests.waits {
+                out += line.dropFirst(8) + "\n"
+            }
         }
-        s += "__tsStart(\"\(name)\")\n"
-        if t.throwing {
-            s += [
-                "do {",
-                "    try \(t.name)()",
-                "} catch {",
-                "    __tsIssues += 1",
-                "    __tsTestIssues += 1",
-                "    print(\"✘ Test \\(__tsCurrent) recorded an issue: Caught error: \\(error)\")",
-                "}",
-                "",
-            ].joined(separator: "\n")
-        } else {
-            s += "\(t.name)()\n"
-        }
-        s += "__tsFinish()\n"
+        return out
     }
-    let with = tests.count == 1 ? "1 test" : "\(tests.count) tests"
-    s += [
-        "if __tsFailed == 0 {",
-        "    print(\"✔ Test run with \(with) passed.\")",
-        "} else {",
-        "    print(\"✘ Test run with \(with) failed with \\(__tsIssueCount(__tsIssues)).\")",
-        "}",
-        "",
-    ].joined(separator: "\n")
-    return s
+    var s = tests.expectations ? "import Foundation\n" : ""
+    s += part("testRunner")
+    if tests.waits {
+        s += part("testAsync")
+    }
+    if tests.xctest {
+        s += part("testXCTest")
+    }
+    if tests.expectations {
+        s += part("testExpectations")
+    }
+    for t in tests.all {
+        s += (t.waits ? "await " : "") + t.name + "()\n"
+    }
+    if tests.xctest {
+        s += "__tsLeaveClasses()\n"
+    }
+    return s + "__tsEnd()\n"
 }

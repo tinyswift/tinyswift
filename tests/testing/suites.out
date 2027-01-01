@@ -1,0 +1,32 @@
+◇ Test run started.
+◇ Suite "Numbers" started.
+✔ Test adds() passed.
+✔ Test "changes itself" passed.
+✔ Test squares(n:) with 3 test cases passed.
+✘ Test small(_:) recorded an issue at suites.swift:31:9: Expectation failed: (n → 4) < 4
+↳ with 4
+✘ Test small(_:) recorded an issue at suites.swift:31:9: Expectation failed: (n → 5) < 4
+↳ with 5
+✘ Test small(_:) with 3 test cases failed with 2 issues.
+✔ Test lengths(text:count:) with 2 test cases passed.
+✘ Test pairs(text:count:) recorded an issue at suites.swift:39:9: Expectation failed: (text.count → 2) == (count → 3)
+↳ bb has 2
+↳ with "bb", 3
+✘ Test pairs(text:count:) with 2 test cases failed with 1 issue.
+✔ Test product(text:n:) with 4 test cases passed.
+➜ Test off() skipped: "not now"
+➜ Test alsoOff() skipped.
+◇ Suite Inner started.
+✔ Test deep() passed.
+◇ Suite Counted started.
+✔ Test one() passed.
+◇ Suite Hidden started.
+✘ Test inside() recorded an issue at suites.swift:83:9: Expectation failed: (n → nil) == 1
+✘ Test inside() recorded an issue at suites.swift:84:17: Expectation failed: (n → nil)
+✘ Test inside() failed with 2 issues.
+✔ Test alone() passed.
+✘ Suite "Numbers" failed with 3 issues.
+✔ Suite Inner passed.
+✔ Suite Counted passed.
+✘ Suite Hidden failed with 2 issues.
+✘ Test run with 13 tests in 4 suites failed with 5 issues.

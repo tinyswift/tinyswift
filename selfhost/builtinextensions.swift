@@ -36,6 +36,36 @@ let dictionaryMethods = [
 // as the argument.
 let otherValue = "__Value"
 
+func isPointerName(_ n: String) -> Bool {
+    return n == "UnsafePointer" || n == "UnsafeMutablePointer"
+}
+
+// `p < q` and `p == q` for pointers that differ in `Mutable`, as a
+// comparison of their addresses, and `p - q`.
+func pointerOrder(_ op: String, _ l: Expr, _ r: Expr, _ lt: Ty, _ rt: Ty) -> Expr? {
+    guard case .pointer(let to, _) = lt else {
+        return nil
+    }
+    if same(rt, .int) && same(to, .void) && (op == "+" || op == "-") {
+        // `raw + n` and `raw - n`
+        let by = op == "+" ? r : Expr.binary("-", .int(0), r)
+        return Expr.call(.method(l, "advanced"), [Arg(label: "by", value: by)])
+    }
+    guard case .pointer(let other, _) = rt, same(to, other) else {
+        return nil
+    }
+    if op == "-" {
+        let gap = same(to, .void) ? "__tsRawGap" : "__tsPointerGap"
+        return Expr.call(.name(gap), [unlabeled(l), unlabeled(r)])
+    }
+    if !["<", "<=", ">", ">="].contains(op) && ((op != "==" && op != "!=") || same(lt, rt)) {
+        return nil
+    }
+    let a = Expr.call(.name("UInt"), [Arg(label: "bitPattern", value: l)])
+    let b = Expr.call(.name("UInt"), [Arg(label: "bitPattern", value: r)])
+    return .binary(op, a, b)
+}
+
 // Whether the built-in type called `n` conforms to `p` by itself.
 func conformsAlready(_ n: String, _ p: String) -> Bool {
     if n == otherValue {
@@ -45,7 +75,7 @@ func conformsAlready(_ n: String, _ p: String) -> Bool {
     case "Equatable", "Hashable", "Sendable":
         return true
     case "CustomStringConvertible":
-        return n != "Optional"
+        return n != "Optional" && !isPointerName(n)
     case "Comparable":
         return n != "Bool" && genericParameters(n).isEmpty
     case "Sequence":
@@ -108,7 +138,7 @@ extension Checker {
 
 // When the built-in type called `n`, which can conform to `p`, does.
 func ownCondition(_ n: String, _ p: String) -> [TypeRequirement] {
-    if p == "Sequence" || p == "CustomStringConvertible" || collectionProtocols.contains(p) {
+    if p == "Sequence" || p == "CustomStringConvertible" || collectionProtocols.contains(p) || isPointerName(n) {
         return []
     }
     guard let about = n == "Dictionary" ? "Value" : genericParameters(n).first else {
@@ -127,6 +157,8 @@ func genericParameters(_ n: String) -> [String] {
         return ["Wrapped"]
     case "Dictionary":
         return ["Key", "Value"]
+    case "UnsafePointer", "UnsafeMutablePointer":
+        return ["Pointee"]
     case otherValue:
         return ["Value"]
     default:
@@ -143,6 +175,10 @@ func genericParts(_ t: Ty) -> (String, [Ty])? {
         return ("Optional", [w])
     case .dict(let k, let v):
         return ("Dictionary", [k, v])
+    case .pointer(.void, _):
+        return nil
+    case .pointer(let to, let mutable):
+        return (mutable ? "UnsafeMutablePointer" : "UnsafePointer", [to])
     case .tuple, .function, .void:
         return (otherValue, [t])
     default:
@@ -416,6 +452,8 @@ extension Checker {
             }
         case .optional:
             return nil
+        case .pointer(let to, _):
+            return name == "pointee" ? to : nil
         default:
             if name == "description" {
                 return .string
@@ -483,12 +521,12 @@ extension Checker {
     }
 
     // Whether the sequence `n` gets the method `name` from an array.
-    func isSequenceMethod(_ n: String, _ name: String) -> Bool {
+    func isSequenceMethod(_ n: String, _ name: String, _ args: [Arg]) -> Bool {
         if pipeMethods.contains(name) && sequenceThrows(n) != nil {
             return !namesMethod(n, name, false)
         }
         return (sequenceMethods.contains(name) || arraySequenceMethods.contains(name)) && sequenceIterator(n) != nil
-            && !namesMethod(n, name, false)
+            && !hasMethod(n, name, args)
     }
 
     // Whether `n` has a method `name` of its own, which may take a closure.
@@ -499,6 +537,60 @@ extension Checker {
             || (genericMethods[n] ?? []).contains(where: {
             $0.decl.name == name && !(hides && $0.decl.params.first?.label != "where")
         })
+    }
+
+    // Whether `n` has a method `name` of its own that the labels (and
+    // closures) in `args` fit.
+    func hasMethod(_ n: String, _ name: String, _ args: [Arg]) -> Bool {
+        if !namesMethod(n, name, !args.isEmpty && isClosureArg(args[0].value)) {
+            return false
+        }
+        for m in structs[n]!.methods where m.name == name {
+            var optional: [Bool] = []
+            var takes: [Bool] = []
+            for k in 0..<m.labels.count {
+                optional.append(k < m.defaults.count && m.defaults[k] != nil)
+                let t = m.params[k]
+                takes.append(!isNumeric(t) && !same(t, .string) && !same(t, .bool) && !display(t).contains("KeyPath<"))
+            }
+            if argumentsFit(args, m.labels, optional, takes) {
+                return true
+            }
+        }
+        for m in genericMethods[n] ?? [] where m.decl.name == name {
+            let ps = m.decl.params
+            if argumentsFit(args, ps.map { $0.label ?? "" }, ps.map { $0.defaultValue != nil }, ps.map { !namesKeyPath($0.type) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func namesKeyPath(_ t: TypeRef) -> Bool {
+        if case .generic(let n, _) = t.kind {
+            return n.hasSuffix("KeyPath")
+        }
+        return false
+    }
+
+    // Whether `args` fit parameters with these labels, which may have a
+    // default value or take a closure.
+    func argumentsFit(_ args: [Arg], _ labels: [String], _ optional: [Bool], _ takes: [Bool]) -> Bool {
+        var next = 0
+        for k in 0..<labels.count {
+            if next < args.count {
+                let label = args[next].label
+                let fits = isClosureArg(args[next].value) ? takes[k] && (label.isEmpty || label == labels[k]) : label == labels[k]
+                if fits {
+                    next += 1
+                    continue
+                }
+            }
+            if !optional[k] {
+                return false
+            }
+        }
+        return next == args.count
     }
 
     // The library's version of a sequence's method that stops as soon as it
@@ -582,6 +674,8 @@ extension Checker {
             return name == "uppercased" || name == "lowercased"
         case "Bool":
             return name == "toggle"
+        case "UnsafePointer", "UnsafeMutablePointer":
+            return name == "initialize" || name == "deallocate" || name == "advanced"
         case "Double", "Float":
             return ["rounded", "squareRoot", "truncatingRemainder"].contains(name)
         default:

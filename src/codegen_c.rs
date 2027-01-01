@@ -1259,6 +1259,34 @@ impl<'a> Gen<'a> {
     fn closure(&mut self, c: &Closure) -> String {
         let name = mangle("c_", &c.symbol);
         let env = mangle("TE_", &c.symbol);
+        // (`a[\.x] += 1` has its index twice.)
+        if self.done_helpers.insert(name.clone()) {
+            self.closure_code(c, &name, &env);
+        }
+        // The value: the code pointer plus a new environment.
+        if c.captures.is_empty() {
+            return format!("((ts_fn){{ (void *){name}, NULL }})");
+        }
+        let e = self.fresh();
+        self.line(&format!("{env} *{e} = ts_alloc(sizeof({env}), ts_envdestroy_{env});"));
+        for (i, cap) in c.captures.iter().enumerate() {
+            let v = if cap.name == "self" {
+                let s = if self.in_mutating { "(*v_self)" } else { "v_self" };
+                self.retain_e(cap.ty, s)
+            } else if self.is_borrowed(cap) {
+                mangle("bx_", &cap.name)
+            } else if cap.boxed {
+                format!("ts_retain({})", mangle("bx_", &cap.name))
+            } else {
+                self.retain_e(cap.ty, &var(&cap.name))
+            };
+            self.line(&format!("{e}->c{i} = {v};"));
+        }
+        self.owned(Type::func(c.param_types.clone(), c.ret_type), &format!("((ts_fn){{ (void *){name}, {e} }})"))
+    }
+
+    /// Emits a closure's function and the type of its environment.
+    fn closure_code(&mut self, c: &Closure, name: &str, env: &str) {
         let field_ty = |cap: &Capture| if cap.boxed { "ts_obj *".to_string() } else { c_type(cap.ty) + " " };
         // The environment: one field per captured variable.
         if !c.captures.is_empty() {
@@ -1350,27 +1378,6 @@ impl<'a> Gen<'a> {
             self.throws_ret,
             self.accesses,
         ) = saved;
-
-        // The value: the code pointer plus a new environment.
-        if c.captures.is_empty() {
-            return format!("((ts_fn){{ (void *){name}, NULL }})");
-        }
-        let e = self.fresh();
-        self.line(&format!("{env} *{e} = ts_alloc(sizeof({env}), ts_envdestroy_{env});"));
-        for (i, cap) in c.captures.iter().enumerate() {
-            let v = if cap.name == "self" {
-                let s = if self.in_mutating { "(*v_self)" } else { "v_self" };
-                self.retain_e(cap.ty, s)
-            } else if self.is_borrowed(cap) {
-                mangle("bx_", &cap.name)
-            } else if cap.boxed {
-                format!("ts_retain({})", mangle("bx_", &cap.name))
-            } else {
-                self.retain_e(cap.ty, &var(&cap.name))
-            };
-            self.line(&format!("{e}->c{i} = {v};"));
-        }
-        self.owned(Type::func(c.param_types.clone(), c.ret_type), &format!("((ts_fn){{ (void *){name}, {e} }})"))
     }
 
     /// Whether `cap` is an `inout` parameter: closures that do not outlive
@@ -5261,7 +5268,12 @@ static void *ts_ptr_alloc(int64_t n, size_t size) {
     if (!p) ts_fatal("out of memory");
     return p;
 }
-static void ts_print_ptr(const void *p) { printf("0x%016llx", (unsigned long long)(uintptr_t)p); }
+static inline void ts_print_cstr(const char *s);
+static void ts_print_ptr(const void *p) {
+    char digits[24];
+    snprintf(digits, sizeof digits, "0x%016llx", (unsigned long long)(uintptr_t)p);
+    ts_print_cstr(digits);
+}
 typedef struct ts_wt_head {
     int64_t tid;
     bool is_class;

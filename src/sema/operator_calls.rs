@@ -25,9 +25,17 @@ impl Checker {
     }
 
     /// Notes the generic operators of the library's protocols, which its types
-    /// get only when they are used.
+    /// get only when they are used, and those of the program's generic types,
+    /// whose first instance an operand may make.
     pub(super) fn find_library_operators(&mut self, program: &Program) {
         for item in &program.items {
+            let of_generic = match item {
+                Item::Struct(s) if !s.generics.is_empty() => Some(&s.methods),
+                Item::Enum(e) if !e.generics.is_empty() => Some(&e.methods),
+                _ => None,
+            };
+            let own = of_generic.into_iter().flatten().filter(|m| !stdlib::is_library(m.name_span));
+            self.operator_names.extend(own.filter(|m| operators::is_operator(&m.name)).map(|m| m.name.clone()));
             let Item::Extension(x) = item else { continue };
             // (Vectors take numbers as they are written, too.)
             let all = x.target == "SIMD";

@@ -209,9 +209,13 @@ impl<'a> Maker<'a> {
         let mut stack: Vec<String> = protos.iter().rev().cloned().collect();
         while let Some(p) = stack.pop() {
             if !out.contains(&p) {
-                stack.extend(
-                    self.protocols.get(p.as_str()).into_iter().flat_map(|d| d.parents.iter().map(|q| q.0.clone())),
-                );
+                let decl = self.protocols.get(p.as_str());
+                stack.extend(decl.into_iter().flat_map(|d| d.parents.iter().map(|q| q.0.clone())));
+                // The class that conforming types inherit from.
+                stack.extend(decl.into_iter().flat_map(|d| &d.props).filter_map(|p| match &p.ty.kind {
+                    TypeRefKind::Name(n) if p.name.starts_with(crate::class_bounds::SUPER) => Some(n.clone()),
+                    _ => None,
+                }));
                 out.push(p);
             }
         }

@@ -34,6 +34,8 @@ let libraryExtras = [
     Extra(section: "scalarProperties", foundation: false, names: ["properties"]),
     Extra(section: "wasmMath", foundation: true, names: []),
     Extra(section: "moreMath", foundation: true, names: []),
+    Extra(section: "cVarArgs", foundation: true, names: ["CVarArg"]),
+    Extra(section: "nsStringArgs", foundation: true, names: []),
     Extra(section: "floatMath", foundation: true, names: []),
     Extra(section: "moreFloatMath", foundation: true, names: []),
     Extra(section: "normalForms", foundation: true, names: []),
@@ -42,6 +44,8 @@ let libraryExtras = [
     Extra(
         section: "simd", foundation: false, names: ["SIMD", "SIMD2", "SIMD3", "SIMD4", "SIMD8", "SIMD16", "SIMD32", "SIMD64", "SIMDMask", "SIMDScalar"]),
     Extra(section: "scanner", foundation: true, names: ["Scanner"]),
+    Extra(section: "valueCounts", foundation: false, names: ["__tsCount", "InlineArray"]),
+    Extra(section: "inlineArrays", foundation: false, names: ["InlineArray"]),
     Extra(section: "noPatterns", foundation: true, names: []),
     Extra(section: "dateIntervals", foundation: true, names: ["DateInterval"]),
     Extra(section: "durations", foundation: true, names: ["formatted"]),
@@ -49,6 +53,14 @@ let libraryExtras = [
     Extra(
         section: "foundationErrors", foundation: true,
         names: ["NSError", "CustomNSError", "CocoaError", "NSLocalizedDescriptionKey", "NSLocalizedFailureReasonErrorKey", "NSLocalizedRecoverySuggestionErrorKey", "NSUnderlyingErrorKey", "NSCocoaErrorDomain", "NSPOSIXErrorDomain", "NSURLErrorDomain"]),
+    Extra(section: "anySequences", foundation: false, names: ["Sequence", "IteratorProtocol", "Collection", "BidirectionalCollection", "RandomAccessCollection"]),
+    Extra(section: "anyCollections", foundation: false, names: ["Collection", "BidirectionalCollection", "RandomAccessCollection"]),
+    Extra(section: "slots", foundation: false, names: ["UnsafePointer", "UnsafeMutablePointer", "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "withUnsafeBufferPointer", "withUnsafeMutableBufferPointer", "withUnsafePointer", "withUnsafeMutablePointer", "withUnsafeTemporaryAllocation", "withContiguousStorageIfAvailable", "unsafeUninitializedCapacity"]),
+    Extra(section: "cLibrary", foundation: true, names: ["malloc", "free", "realloc", "calloc", "memcpy", "memmove", "memset", "memcmp", "strlen", "strncmp", "strcmp", "strdup", "strncpy", "strcpy", "strcat", "atof", "atol", "atoi", "isupper", "islower", "isalpha", "isdigit", "isalnum", "isspace", "ispunct", "isxdigit", "toupper", "tolower", "qsort"]),
+    Extra(section: "cTimes", foundation: true, names: ["time", "difftime", "CLOCKS_PER_SEC"]),
+    Extra(section: "cNumbers", foundation: true, names: ["INT8_MAX", "INT8_MIN", "UINT8_MAX", "INT16_MAX", "INT16_MIN", "UINT16_MAX", "INT32_MAX", "INT32_MIN", "UINT32_MAX", "INT64_MAX", "INT64_MIN", "UINT64_MAX", "INT_MAX", "INT_MIN", "UINT_MAX", "LONG_MAX", "LONG_MIN", "DBL_MAX", "DBL_MIN", "DBL_EPSILON", "FLT_MAX", "FLT_MIN", "FLT_EPSILON"]),
+    Extra(
+        section: "contiguousBuffers", foundation: false, names: ["withUnsafeBufferPointer", "withUnsafeMutableBufferPointer"]),
 ]
 
 // What programs that need normal forms and text without accents name.
@@ -93,6 +105,20 @@ func extraSections(_ tokens: [Token]) -> [String] {
             let scalars = x.section == "scalarProperties"
             let types = scalars ? scalarNames : x.section == "durations" ? durationNames : ["Date"]
             if members.contains(scalars ? "properties" : "formatted") && types.contains(where: { words.contains($0) }) {
+                out.append(x.section)
+            }
+            continue
+        }
+        if x.section == "contiguousBuffers" {
+            if words.contains("ContiguousArray") && x.names.contains(where: { members.contains($0) }) {
+                out.append(x.section)
+            }
+            continue
+        }
+        if x.section == "cVarArgs" || x.section == "nsStringArgs" {
+            // (`String(format: f, arguments: xs)`)
+            let arguments = words.contains("CVarArg") || (words.contains("format") && words.contains("arguments"))
+            if arguments && (x.section == "cVarArgs" || out.contains("nsStrings")) {
                 out.append(x.section)
             }
             continue

@@ -35,6 +35,9 @@ enum Root {
     // A computed static property or global variable: its getter and setter.
     // (or those of a static subscript, with its arguments).
     case shared(Sig, Sig, [Val])
+    // What a key path leads to: the call that reads it, the variable it is
+    // read into, and the call that writes it back.
+    indirect case path(Expr, String, Expr)
 }
 
 enum Step {
@@ -76,6 +79,8 @@ enum Writeback {
     case key(Slot, Val, Ty, Ty, Int)
     case setter(Slot, Sig, [Val], String, Int)
     case sharedSetter(Sig, [Val], Int)
+    // (And the global variables that are not needed then.)
+    case path(Expr, [String])
 }
 
 struct Opened {
@@ -356,7 +361,43 @@ extension Lower {
         return p
     }
 
+    // The place `base[keyPath: k]`: a variable that is written back.
+    func keyPathPlace(_ base0: Expr, _ k: Expr) throws -> Place {
+        let of = c.pathFamily(try typeOf(k, nil))?.0 ?? ""
+        let number = "\(globals.count)_\(locals.count)"
+        // What is worked out once.
+        var parts: [Expr] = []
+        let base = changingParts(base0) { x in
+            if !hasCall(x) {
+                return x
+            }
+            parts.append(x)
+            return Expr.name("$part\(number)_\(parts.count)").placed(like: x)
+        }
+        for i in 0..<parts.count {
+            try declare("$part\(number)_\(i + 1)", own(try lower(parts[i], nil)), false)
+        }
+        var path = k
+        if case .name = k.kind {
+        } else {
+            path = Expr.name("$path\(number)").placed(like: k)
+            try declare("$path\(number)", own(try lower(k, nil)), false)
+        }
+        let held = "$held\(number)"
+        let read = Expr.call(.method(path, "__read"), [unlabeled(base)])
+        let root = of == writablePath ? Expr.inOut(base) : base
+        let write = Expr.call(.method(path, "__write"), [unlabeled(root), unlabeled(.name(held))])
+        return Place(root: .path(read, held, write), ty: try typeOf(read, nil))
+    }
+
     func subscriptPlace(_ e: Expr, _ base: Expr, _ index: Expr) throws -> Place {
+        if let k = pathIndex(index) {
+            let plain = c.withPlainPath(e)
+            if case .subscriptExpr(_, let i) = plain.kind, pathIndex(i) != nil {
+                return try keyPathPlace(base, k)
+            }
+            return try place(plain)
+        }
         c.lastSubscript = nil
         let t = try typeOf(e, nil)
         let user = c.lastSubscript
@@ -423,6 +464,16 @@ extension Lower {
             temps.append(callRaw(need(get.symbol), args.map { $0.id }, [irType(get.ret)])[0])
             o = Opened(slot: .temp(temps.count - 1))
             o.back.append(.sharedSetter(set, args, temps.count - 1))
+        case .path(let read, let held, let write):
+            try declare(held, own(try lower(read, nil)), true)
+            if let uid = localNamed(held) {
+                o = Opened(slot: .local(uid))
+                o.back.append(.path(write, []))
+            } else {
+                // At the top level it is a global variable.
+                o = Opened(slot: .global(held))
+                o.back.append(.path(write, [held]))
+            }
         case .value(let v):
             object = v.id
             temps.append(v.id)
@@ -508,6 +559,14 @@ extension Lower {
             case .sharedSetter(let set, let args, let temp):
                 _ = callRaw(need(set.symbol), args.map { $0.id } + [temps[temp]], [])
                 drop(Val(id: temps[temp], ty: set.params.last!, owned: true))
+            case .path(let write, let names):
+                drop(try lower(write, nil))
+                for n in names {
+                    let t = c.scopes[0][n]!.ty
+                    if isCounted(t) {
+                        release(readSlot(.global(n), t).id)
+                    }
+                }
             }
         }
     }

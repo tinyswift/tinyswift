@@ -249,6 +249,10 @@ struct SymbolFinder {
                 s.children = members(d.body)
                 out.append(s)
             case .enumDecl(let d):
+                if d.name.hasPrefix("-") || d.name.first?.isNumber == true {
+                    // A number as a type argument.
+                    continue
+                }
                 var s = named(d.name, .enumType, d.nameAt)
                 // (What the compiler adds for a raw type is at the name.)
                 s.children = members(d.body).filter { $0.nameAt != d.nameAt }

@@ -2009,7 +2009,8 @@ impl Checker {
         let resumed = resumed_with(c).cloned();
         let t = annotated.or(expected.filter(|t| !has_unknown(*t)));
         // `{ c in c.resume(returning: 3) }` says it, too.
-        let t = t.or_else(|| self.expr(&mut resumed?, None).ok()).unwrap_or(Type::Void);
+        let t = t.or_else(|| self.expr(&mut resumed?, None).ok());
+        let t = t.or_else(|| self.resumed_inside(c)).filter(|t| *t != Type::unit()).unwrap_or(Type::Void);
         let nspan = *nspan;
         let f = match (throwing, t == Type::Void) {
             (false, true) => "__tsWithVoidContinuation",
@@ -2029,6 +2030,43 @@ impl Checker {
         e.kind =
             ExprKind::Call { callee: Callee::Name(f.into(), nspan), args: new_args, target: CallTarget::Unresolved };
         Ok(())
+    }
+
+    /// The type of `x` in `{ c in read { c.resume(returning: x) } }`, where
+    /// `read` says what its closure takes.
+    fn resumed_inside(&mut self, c: &Closure) -> Option<Type> {
+        let [Stmt { kind: StmtKind::Expr(e) | StmtKind::Return(Some(e)), .. }] = c.body.stmts.as_slice() else {
+            return None;
+        };
+        let name = c.params.first().map_or("$0", |p| &p.0).to_string();
+        let outer = self.resumed.replace((name, None));
+        _ = self.expr(&mut e.clone(), None);
+        std::mem::replace(&mut self.resumed, outer)?.1
+    }
+
+    /// Notes the type of `x` in `c.resume(returning: x)`, or of the value in
+    /// the result `x` in `c.resume(with: x)`, for the continuation `c` whose
+    /// type is being looked for.
+    pub(super) fn note_resumed(&mut self, e: &Expr) -> Option<Type> {
+        let (name, _) = self.resumed.as_ref()?;
+        let ExprKind::Call { callee: Callee::Method(recv, resume, _), args, .. } = &e.kind else { return None };
+        if resume != "resume" || !matches!(&recv.kind, ExprKind::Name(n) if n == name) {
+            return None;
+        }
+        let [a] = args.as_slice() else { return None };
+        // (Without `c`, in case the value has another one.)
+        let name = self.resumed.take()?.0;
+        let t = self.expr(&mut a.value.clone(), None).ok();
+        let found = match a.label.as_deref() {
+            Some("returning") => t,
+            Some("with") => t.and_then(|t| match t {
+                Type::Enum(id) => self.struct_info(id).type_args.as_ref()?.1.first().copied(),
+                _ => None,
+            }),
+            _ => None,
+        };
+        self.resumed = Some((name, found.filter(|t| !has_unknown(*t))));
+        Some(Type::Void)
     }
 
     /// Turns `async let x = f()` into
@@ -2268,6 +2306,21 @@ impl Checker {
     /// Whether `e` is a `SuspendingClock`.
     fn is_suspending(&mut self, e: &Expr) -> bool {
         matches!(self.expr(&mut e.clone(), None), Ok(Type::Struct(id)) if self.struct_info(id).name == "SuspendingClock")
+    }
+
+    /// `Task { 1 }` where a `Task<Int, any Error>` is expected is one.
+    pub(super) fn expect_throwing_task(&self, e: &mut Expr, expected: Option<Type>) {
+        let Some(Type::Struct(id)) = expected.map(Type::without_optionals) else { return };
+        let info = self.struct_info(id);
+        let of = info.type_args.as_ref().map_or(info.name.as_str(), |(n, _)| n);
+        if !self.user_task
+            && matches!(of, "__ThrowingTask" | "__ThrowingVoidTask")
+            && let ExprKind::Call { callee: Callee::Name(n, _), args, .. } = &mut e.kind
+            && n == "Task"
+            && let Some(ExprKind::Closure(c)) = args.last_mut().map(|a| &mut a.value.kind)
+        {
+            c.throws = true;
+        }
     }
 
     pub(super) fn rewrite_task(&mut self, e: &mut Expr) -> Result<()> {

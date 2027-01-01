@@ -2,10 +2,24 @@
 //! its type arguments, which come from the value.
 
 use super::*;
+use crate::parser::PLACEHOLDER;
 
 /// What the missing type argument `k` is called.
 fn unknown(k: usize) -> String {
     format!("$T{k}")
+}
+
+fn is_open(t: &TypeRef) -> bool {
+    matches!(&t.kind, TypeRefKind::Name(n) if n == PLACEHOLDER)
+}
+
+/// Whether `t`, which a call makes, has `_` for some of its type arguments.
+pub(super) fn is_partly_given(t: &TypeRef) -> bool {
+    match &t.kind {
+        TypeRefKind::Generic(_, args) => args.iter().any(is_open),
+        TypeRefKind::Dict(k, v) => is_open(k) || is_open(v),
+        _ => false,
+    }
 }
 
 /// A type with every missing type argument as an unknown of its own.
@@ -41,6 +55,12 @@ impl Checker {
 
     fn open(&self, t: &TypeRef, out: &mut Opened) -> TypeRef {
         let kind = match &t.kind {
+            TypeRefKind::Name(n) if n == PLACEHOLDER => {
+                let name = unknown(out.names.len());
+                out.names.push(name.clone());
+                out.parameters.push("_".into());
+                return TypeRef { kind: TypeRefKind::Name(name), span: t.span };
+            }
             TypeRefKind::Name(n) => {
                 let Some(parameters) = self.unbound_parameters(n) else { return t.clone() };
                 let args = parameters.into_iter().map(|p| {
@@ -65,6 +85,32 @@ impl Checker {
         TypeRef { kind, span: t.span }
     }
 
+    /// `Pair<Int8, _>(a: 1, b: "x")` as `Pair(a: 1, b: "x")`, which finds the
+    /// type arguments that are given in `told_arguments`. What is not of the
+    /// program, `Dictionary<String, _>(...)`, is cast to the type.
+    pub(super) fn partly_given(&mut self, e: &mut Expr) -> Result<()> {
+        let ExprKind::Call { callee, .. } = &mut e.kind else { return Ok(()) };
+        let Callee::Type(t) = &*callee else { return Ok(()) };
+        let t = t.clone();
+        let (name, args) = match &t.kind {
+            TypeRefKind::Generic(n, args) => (n.clone(), args.clone()),
+            TypeRefKind::Dict(k, v) => ("Dictionary".to_string(), vec![(**k).clone(), (**v).clone()]),
+            _ => return Ok(()),
+        };
+        *callee = Callee::Name(name.clone(), t.span);
+        if !self.generic_types.contains_key(&name) {
+            let value = std::mem::replace(e, Expr::new(ExprKind::Nil, t.span));
+            *e = value.converted(t);
+            return Ok(());
+        }
+        let mut known = Vec::new();
+        for a in &args {
+            known.push(if is_open(a) { None } else { Some(self.resolve_value_type(a)?) });
+        }
+        self.told_arguments = Some((name, known));
+        Ok(())
+    }
+
     /// Whether `t` lacks type arguments.
     pub(super) fn is_unbound(&self, t: &TypeRef) -> bool {
         let mut found = Opened::default();
@@ -84,7 +130,9 @@ impl Checker {
         while let TypeRefKind::Optional(x, _) = &inner.kind {
             inner = x;
         }
-        if let TypeRefKind::Name(n) = &inner.kind {
+        if let TypeRefKind::Name(n) | TypeRefKind::Generic(n, _) = &inner.kind
+            && !matches!(&inner.kind, TypeRefKind::Generic(_, args) if !args.iter().all(is_open))
+        {
             // `.a(1)` is `G.a(1)`, and `[1, 2]` for a set `Set([1, 2])`.
             let base = || Box::new(Expr::new(ExprKind::Name(n.clone()), inner.span));
             match &mut e.kind {
@@ -126,6 +174,15 @@ impl Checker {
                 }
                 _ => {}
             }
+        }
+        // `let x: Pair<Int8, _> = Pair(a: 1, b: "x")`
+        if let (TypeRefKind::Generic(n, args), ExprKind::Call { callee, .. }) = (&inner.kind, &mut e.kind)
+            && matches!(&*callee, Callee::Name(c, _) if c == n)
+            && self.generic_types.contains_key(n)
+            && args.iter().any(is_open)
+            && !args.iter().all(is_open)
+        {
+            *callee = Callee::Type(inner.clone());
         }
         let boxed = self.boxed.clone();
         let mut found = self.value(&mut e.clone(), None)?;

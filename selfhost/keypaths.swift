@@ -63,6 +63,14 @@ func isKeyPath(_ e: Expr) -> Bool {
     return false
 }
 
+// Whether the key path `e` says what it starts from: `\Person.name`.
+func hasRoot(_ e: Expr) -> Bool {
+    guard let c = pathLiteral(e), let p = c.params.first else {
+        return false
+    }
+    return p.type != nil
+}
+
 // `k` in `x[keyPath: k]`.
 func pathIndex(_ index: Expr) -> Expr? {
     if case .tuple(let labels, let all) = index.kind, labels.count == 1, labels[0] == "keyPath" {
@@ -208,6 +216,29 @@ extension Checker {
         return target
     }
 
+    func readOnlyPath(_ k: Expr) -> String {
+        if case .name(let n) = k.kind {
+            return "'\(n)' is a read-only key path"
+        }
+        return "key path is read-only"
+    }
+
+    // Whether `e`, which is `base[keyPath: k]`, can be changed.
+    mutating func checkPath(_ e: Expr, _ base: Expr, _ k: Expr, _ verb: String, _ whole: Bool) throws {
+        let plain = withPlainPath(e)
+        if case .subscriptExpr(_, let index) = plain.kind, pathIndex(index) != nil {
+            let path = try expr(k, nil)
+            let family = pathFamily(path)?.0 ?? ""
+            if family == writablePath {
+                try checkAssignable(base, verb, whole: false)
+            } else if family != referencePath {
+                throw CheckError(message: "cannot \(verb) value: \(readOnlyPath(k))")
+            }
+            return
+        }
+        try checkAssignable(plain, verb, whole: whole)
+    }
+
     // `x[keyPath: k] op value` as a call.
     mutating func setKeyPath(_ target: Expr, _ op: String, _ value: Expr) throws -> Expr? {
         guard case .subscriptExpr(let base, let index) = target.kind, let k = pathIndex(index) else {
@@ -223,11 +254,7 @@ extension Checker {
         if family == writablePath {
             place = Expr.inOut(base).placed(like: base)
         } else if family != referencePath {
-            var what = "key path is read-only"
-            if case .name(let n) = k.kind {
-                what = "'\(n)' is a read-only key path"
-            }
-            throw CheckError(message: "cannot assign through subscript: \(what)", at: target.at, end: target.end)
+            throw CheckError(message: "cannot assign through subscript: \(readOnlyPath(k))", at: target.at, end: target.end)
         }
         return Expr.call(.method(k, "__write"), [unlabeled(place), unlabeled(new)]).placed(target.at, end: target.end)
     }

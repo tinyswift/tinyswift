@@ -233,3 +233,63 @@ struct TokenRules {
         }
     }
 }
+
+// `filter { ... }` in `extension Sequence { ... }` gives an array, whatever
+// `filter` the type has that the extension is used with: it becomes
+// `__tsFiltered(self) { ... }`.
+func plainFilters(_ files: inout [[Token]]) {
+    if !hasWord(files, "filter", []) || hasWord(files, "filter", ["func"]) {
+        return
+    }
+    for f in files.indices {
+        plainFiltersIn(&files[f])
+    }
+}
+
+func plainFiltersIn(_ tokens: inout [Token]) {
+    let sequences = ["Sequence", "Collection", "BidirectionalCollection", "RandomAccessCollection", "MutableCollection"]
+    var i = 0
+    while i + 2 < tokens.count {
+        if wordText(tokens, i) != "extension" || !sequences.contains(wordText(tokens, i + 1)) {
+            i += 1
+            continue
+        }
+        var open = i + 2
+        while open < tokens.count && !isPunctToken(tokens[open], "{") {
+            open += 1
+        }
+        if open == tokens.count {
+            return
+        }
+        let end = closingBracket(tokens, open)
+        var out: [Token] = []
+        var k = open
+        while k < end {
+            let t = tokens[k]
+            k += 1
+            let closes = isPunctToken(tokens[k], "{")
+            let given = (closes || isPunctToken(tokens[k], "(")) && !tokens[k].newlineBefore
+            let n = out.count
+            let isMember = n > 0 && isPunctToken(out[n - 1], ".")
+            let ofSelf = isMember && n > 1 && isPunctToken(out[n - 2], "self") && !(n > 2 && isPunctToken(out[n - 3], "."))
+            if identText(t) != "filter" || !given || (isMember && !ofSelf) {
+                out.append(t)
+                continue
+            }
+            var first = t
+            if ofSelf {
+                first = out[n - 2]
+                out.removeLast(2)
+            }
+            // (Its own `(` is the one of the call.)
+            if !closes {
+                k += 1
+            }
+            var new = quotedTokens(closes ? "__tsFiltered(self)" : "__tsFiltered(self,", t.at, t.end)
+            new[0].newlineBefore = first.newlineBefore
+            out += new
+        }
+        i = open + out.count
+        tokens.replaceSubrange(open..<end, with: out)
+    }
+}

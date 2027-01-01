@@ -1,2 +1,3 @@
-// expect-error: 2:8: pointers to 'String' are not supported yet (only to integers, floating point, Bool, pointers and structs of those)
+// expect-error: 3:28: cannot convert value of type 'UnsafeMutablePointer<String>' to 'UnsafeRawPointer'
 let p: UnsafeMutablePointer<String> = .allocate(capacity: 1)
+let raw = UnsafeRawPointer(p)

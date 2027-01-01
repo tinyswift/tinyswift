@@ -41,7 +41,7 @@ struct UnsafeBufferPointer<Element>: RandomAccessCollection, CustomDebugStringCo
         }
     }
     var debugDescription: String {
-        "UnsafeBufferPointer(start: \(__tsAddress(baseAddress.map { UnsafeRawPointer($0) })), count: \(count))"
+        "UnsafeBufferPointer(start: \(__tsStart(baseAddress)), count: \(count))"
     }
 }
 struct UnsafeMutableBufferPointer<Element>: RandomAccessCollection, MutableCollection, CustomDebugStringConvertible {
@@ -123,13 +123,13 @@ struct UnsafeMutableBufferPointer<Element>: RandomAccessCollection, MutableColle
         self[i] = value
     }
     func deinitialize() -> UnsafeMutableRawBufferPointer {
-        return UnsafeMutableRawBufferPointer(self)
+        return __tsRawBytes(self)
     }
     func deallocate() {
         baseAddress?.deallocate()
     }
     var debugDescription: String {
-        "UnsafeMutableBufferPointer(start: \(__tsAddress(baseAddress.map { UnsafeRawPointer($0) })), count: \(count))"
+        "UnsafeMutableBufferPointer(start: \(__tsStart(baseAddress.map { UnsafePointer($0) })), count: \(count))"
     }
 }
 struct UnsafeRawBufferPointer: RandomAccessCollection, CustomDebugStringConvertible {
@@ -309,6 +309,7 @@ func __tsCheckLoad(_ what: String, _ offset: Int, _ size: Int, _ count: Int) {
 // The layout of the `T` where they are called (`memory_layout.rs`).
 func __tsRawSize() -> Int { 0 }
 func __tsRawStride() -> Int { 1 }
+func __tsRawStrideOrZero() -> Int { 0 }
 func __tsRawAlignment() -> Int { 1 }
 func __tsAddress(_ p: UnsafeRawPointer?) -> String {
     guard let p else {
@@ -316,6 +317,18 @@ func __tsAddress(_ p: UnsafeRawPointer?) -> String {
     }
     let digits = String(__tsBits(p), radix: 16)
     return "0x" + String(repeating: "0", count: 16 - digits.count) + digits
+}
+func __tsRawBytes<T>(_ b: UnsafeMutableBufferPointer<T>) -> UnsafeMutableRawBufferPointer {
+    let stride = __tsRawStrideOrZero()
+    if stride == 0 {
+        // (Its elements are in `__SlotMemory`.)
+        return UnsafeMutableRawBufferPointer(start: nil, count: 0)
+    }
+    return UnsafeMutableRawBufferPointer(
+        start: b.baseAddress.map { UnsafeMutableRawPointer($0) }, count: b.count * stride)
+}
+func __tsStart<T>(_ p: UnsafePointer<T>?) -> String {
+    return __tsAddress(p.map { UnsafeRawPointer($0) })
 }
 func __tsBits(_ p: UnsafeRawPointer) -> Int {
     return Int(bitPattern: p)
@@ -387,6 +400,27 @@ func withUnsafeBytes<T, R>(of value: inout T, _ body: (UnsafeRawBufferPointer) t
     let copy = value
     return try withUnsafeBytes(of: copy, body)
 }
+func withUnsafePointer<T, R>(to value: T, _ body: (UnsafePointer<T>) throws -> R) rethrows -> R {
+    let p = UnsafeMutablePointer<T>.allocate(capacity: 1)
+    defer { p.deallocate() }
+    p[0] = value
+    return try body(UnsafePointer(p))
+}
+func withUnsafePointer<T, R>(to value: inout T, _ body: (UnsafePointer<T>) throws -> R) rethrows -> R {
+    let copy = value
+    return try withUnsafePointer(to: copy, body)
+}
+func withUnsafeMutablePointer<T, R>(
+    to value: inout T, _ body: (UnsafeMutablePointer<T>) throws -> R
+) rethrows -> R {
+    let p = UnsafeMutablePointer<T>.allocate(capacity: 1)
+    p[0] = value
+    defer {
+        value = p[0]
+        p.deallocate()
+    }
+    return try body(p)
+}
 func withUnsafeMutableBytes<T, R>(
     of value: inout T, _ body: (UnsafeMutableRawBufferPointer) throws -> R
 ) rethrows -> R {
@@ -411,4 +445,39 @@ func withUnsafeTemporaryAllocation<R>(
     let b = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: alignment)
     defer { b.deallocate() }
     return try body(b)
+}
+func __String_init(
+    unsafeUninitializedCapacity capacity: Int,
+    initializingUTF8With initializer: (UnsafeMutableBufferPointer<UInt8>) throws -> Int
+) rethrows -> String {
+    let b = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: capacity)
+    defer { b.deallocate() }
+    let count = try initializer(b)
+    return String(decoding: (0..<count).map { b[$0] }, as: UTF8.self)
+}
+extension ArraySlice {
+    func withUnsafeBufferPointer<R>(_ body: (UnsafeBufferPointer<Element>) throws -> R) rethrows -> R {
+        return try __Array_withUnsafeBufferPointer(Array(self), body)
+    }
+    mutating func withUnsafeMutableBufferPointer<R>(
+        _ body: (inout UnsafeMutableBufferPointer<Element>) throws -> R
+    ) rethrows -> R {
+        var all = Array(self)
+        defer {
+            for (k, x) in all.enumerated() {
+                self[startIndex + k] = x
+            }
+        }
+        return try __Array_withUnsafeMutableBufferPointer(&all, body)
+    }
+}
+func __Array_init<T>(
+    unsafeUninitializedCapacity capacity: Int,
+    initializingWith initializer: (inout UnsafeMutableBufferPointer<T>, inout Int) throws -> Void
+) rethrows -> [T] {
+    var b = UnsafeMutableBufferPointer<T>.allocate(capacity: capacity)
+    defer { b.deallocate() }
+    var count = 0
+    try initializer(&b, &count)
+    return (0..<count).map { b[$0] }
 }

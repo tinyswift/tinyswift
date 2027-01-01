@@ -628,6 +628,43 @@ where S.Element == T {
     }
     return xs.count < ys.count
 }
+func __Array_elementsEqual<T, S: Sequence>(
+    _ xs: [T], _ other: S, by same: (T, S.Element) throws -> Bool
+) rethrows -> Bool {
+    let ys = __tsCollect(other)
+    if xs.count != ys.count {
+        return false
+    }
+    return try __Array_starts(xs, with: ys, by: same)
+}
+func __Array_starts<T, S: Sequence>(
+    _ xs: [T], with other: S, by same: (T, S.Element) throws -> Bool
+) rethrows -> Bool {
+    let start = __tsCollect(other)
+    if start.count > xs.count {
+        return false
+    }
+    for i in 0..<start.count {
+        if try !same(xs[i], start[i]) {
+            return false
+        }
+    }
+    return true
+}
+func __Array_lexicographicallyPrecedes<T, S: Sequence>(
+    _ xs: [T], _ other: S, by before: (T, T) throws -> Bool
+) rethrows -> Bool where S.Element == T {
+    let ys = __tsCollect(other)
+    for i in 0..<__tsAtMost(xs.count, ys.count) {
+        if try before(xs[i], ys[i]) {
+            return true
+        }
+        if try before(ys[i], xs[i]) {
+            return false
+        }
+    }
+    return xs.count < ys.count
+}
 func __tsSplit<T>(
     _ xs: [T], _ most: Int, _ omit: Bool, _ isSeparator: (T) throws -> Bool
 ) rethrows -> [ArraySlice<T>] {
@@ -659,6 +696,16 @@ func __Array_split<T>(
     whereSeparator isSeparator: (T) throws -> Bool
 ) rethrows -> [ArraySlice<T>] {
     return try __tsSplit(xs, maxSplits, omittingEmptySubsequences, isSeparator)
+}
+// `filter` in an extension of a protocol of sequences (see token_rules.rs).
+func __tsFiltered<S: Sequence>(_ all: S, _ test: (S.Element) throws -> Bool) rethrows -> [S.Element] {
+    var out: [S.Element] = []
+    for x in all {
+        if try test(x) {
+            out.append(x)
+        }
+    }
+    return out
 }
 func __Array_partition<T>(_ xs: inout [T], by second: (T) throws -> Bool) rethrows -> Int {
     var lo = 0
@@ -930,6 +977,9 @@ func __Dictionary_init<K: Hashable, S: Sequence>(
 func __Dictionary_init<K: Hashable, V>(minimumCapacity: Int) -> [K: V] {
     return [:]
 }
+func __Dictionary_shuffled<K, V>(_ d: [K: V]) -> [(key: K, value: V)] {
+    return Array(d).shuffled()
+}
 func __Dictionary_randomElement<K, V>(_ d: [K: V]) -> (key: K, value: V)? {
     return Array(d).randomElement()
 }
@@ -1027,6 +1077,15 @@ func __String_removeLast(_ s: inout String, _ n: Int) {
 func __String_popLast(_ s: inout String) -> Character? {
     return s.isEmpty ? nil : __String_removeLast(&s)
 }
+func __Array_get_underestimatedCount<T>(_ xs: [T]) -> Int {
+    return xs.count
+}
+func __String_get_underestimatedCount(_ xs: String) -> Int {
+    return xs.count
+}
+func __Dictionary_get_underestimatedCount<K, V>(_ xs: [K: V]) -> Int {
+    return xs.count
+}
 func __String_get_indices(_ s: String) -> [__StringIndex] {
     var out: [__StringIndex] = []
     var i = __tsStrStartIndex(s)
@@ -1056,6 +1115,27 @@ func __String_prefix(_ s: String, while test: (Character) throws -> Bool) rethro
 func __String_drop(_ s: String, while test: (Character) throws -> Bool) rethrows -> Substring {
     return try Substring(s).drop(while: test)
 }
+func __String_elementsEqual<S: Sequence>(
+    _ s: String, _ other: S, by same: (Character, S.Element) throws -> Bool
+) rethrows -> Bool {
+    return try __Array_elementsEqual(Array(s), other, by: same)
+}
+func __String_starts<S: Sequence>(
+    _ s: String, with other: S, by same: (Character, S.Element) throws -> Bool
+) rethrows -> Bool {
+    return try __Array_starts(Array(s), with: other, by: same)
+}
+func __String_starts<S: Sequence>(_ s: String, with other: S) -> Bool where S.Element == Character {
+    return __Array_starts(Array(s), with: other)
+}
+func __String_lexicographicallyPrecedes<S: Sequence>(_ s: String, _ other: S) -> Bool where S.Element == Character {
+    return __Array_lexicographicallyPrecedes(Array(s), other)
+}
+func __String_lexicographicallyPrecedes(
+    _ s: String, _ other: String, by before: (Character, Character) throws -> Bool
+) rethrows -> Bool {
+    return try __Array_lexicographicallyPrecedes(Array(s), Array(other), by: before)
+}
 func __String_elementsEqual(_ s: String, _ other: String) -> Bool {
     return s == other
 }
@@ -1084,6 +1164,36 @@ func __UnsafePointer_predecessor<T>(_ p: UnsafePointer<T>) -> UnsafePointer<T> {
 }
 func __UnsafePointer_distance<T>(_ p: UnsafePointer<T>, to end: UnsafePointer<T>) -> Int {
     return UnsafeRawPointer(p).distance(to: UnsafeRawPointer(end)) / __tsStride(p)
+}
+func __tsForward<T>(_ p: inout UnsafeMutablePointer<T>, _ n: Int) {
+    p = p + n
+}
+func __tsForwardConst<T>(_ p: inout UnsafePointer<T>, _ n: Int) {
+    p = p + n
+}
+func __tsBack<T>(_ p: inout UnsafeMutablePointer<T>, _ n: Int) {
+    p = p - n
+}
+func __tsBackConst<T>(_ p: inout UnsafePointer<T>, _ n: Int) {
+    p = p - n
+}
+func __tsForwardRaw(_ p: inout UnsafeMutableRawPointer, _ n: Int) {
+    p = p.advanced(by: n)
+}
+func __tsForwardConstRaw(_ p: inout UnsafeRawPointer, _ n: Int) {
+    p = p.advanced(by: n)
+}
+func __tsBackRaw(_ p: inout UnsafeMutableRawPointer, _ n: Int) {
+    p = p.advanced(by: 0 - n)
+}
+func __tsBackConstRaw(_ p: inout UnsafeRawPointer, _ n: Int) {
+    p = p.advanced(by: 0 - n)
+}
+func __tsRawGap(_ end: UnsafeRawPointer, _ p: UnsafeRawPointer) -> Int {
+    return p.distance(to: end)
+}
+func __tsPointerGap<T>(_ end: UnsafePointer<T>, _ p: UnsafePointer<T>) -> Int {
+    return __UnsafePointer_distance(p, to: end)
 }
 func __UnsafeMutablePointer_successor<T>(_ p: UnsafeMutablePointer<T>) -> UnsafeMutablePointer<T> {
     return p + 1

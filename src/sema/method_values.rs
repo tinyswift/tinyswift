@@ -192,7 +192,7 @@ impl Checker {
         if found.len() > 1 {
             return Err(Diagnostic::error(at, format!("ambiguous use of '{name}'")));
         }
-        let Some(sig) = found.pop() else { return Ok(None) };
+        let Some(sig) = found.pop() else { return self.generic_method_meant(t, kind, name, labels, want, at) };
         if kind == FuncKind::Normal
             && sig.owner.is_some_and(|o| o.1)
             && !self.struct_info(sig.owner.unwrap().0).is_class
@@ -205,6 +205,47 @@ impl Checker {
             return Err(Diagnostic::error(at, message));
         }
         Ok(Some(sig.into()))
+    }
+
+    /// The generic method `name` of `t` that is meant for the parameters that
+    /// are wanted.
+    fn generic_method_meant(
+        &self,
+        t: Type,
+        kind: FuncKind,
+        name: &str,
+        labels: &Option<Vec<Option<String>>>,
+        want: &Option<(Vec<Type>, Type)>,
+        at: Span,
+    ) -> Result<Option<Meant>> {
+        let Some((ps, _)) = want else { return Ok(None) };
+        let parts = if let [t] = ps.as_slice() { t.tuple_elems() } else { None };
+        let parts: Vec<Type> = parts.into_iter().flatten().map(|e| e.1).collect();
+        let mut owner = self.member_owner(t);
+        while let Some(id) = owner {
+            let info = self.struct_info(id);
+            for types in [ps, &parts] {
+                let key = member_key(kind, name);
+                let own = self.all_generic_methods().filter(|(k, _)| k.0 == id && k.1 == key).map(|(_, m)| &m.0);
+                let mut own = own.filter(|f| {
+                    f.kind == kind
+                        && f.params.len() == types.len()
+                        && !f.params.is_empty()
+                        && labels.as_ref().is_none_or(|l| param_labels(f) == *l)
+                });
+                let Some(f) = own.next() else { continue };
+                if own.next().is_some() {
+                    return Err(Diagnostic::error(at, format!("ambiguous use of '{name}'")));
+                }
+                if f.mutating && !info.is_class {
+                    return Err(Diagnostic::error(at, "cannot reference 'mutating' method as function value"));
+                }
+                let (throws, is_async) = (f.throws.is_some(), f.is_async);
+                return Ok(Some(Meant { labels: param_labels(f), params: types.clone(), throws, is_async }));
+            }
+            owner = info.superclass;
+        }
+        Ok(None)
     }
 
     /// The initializer of `t` that `T.init` means, if its parameters are
