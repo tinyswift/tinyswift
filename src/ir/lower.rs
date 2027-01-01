@@ -2773,8 +2773,9 @@ impl<'a> FnBuilder<'a> {
             }
             StmtKind::Assign { target, op, value } => {
                 // (What the value calls may move the array that the target
-                // is in.)
-                let ready = match in_array(target) && crate::places::acts(value) {
+                // is in. In `x.list[0] = x` the array has another user.)
+                let first = crate::places::acts(value) || !scalar(target.ty);
+                let ready = match in_array(target) && first {
                     true => Some(self.expr(value)?),
                     false => None,
                 };

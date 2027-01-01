@@ -1783,14 +1783,19 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            StmtKind::While { conds, body } if matches!(conds.as_slice(), [Cond::Expr(c)] if !contains_call(c)) => {
-                let [Cond::Expr(cond)] = conds.as_slice() else { unreachable!() };
-                let c = self.expr(cond);
-                self.line(&format!("while ({c}) {{"));
-                self.loop_iteration(None, body);
-                self.line("}");
-            }
             StmtKind::While { conds, body } => {
+                // (What a condition stores in temporaries, such as `s.last`,
+                // is stored anew each time.)
+                if let [Cond::Expr(cond)] = conds.as_slice()
+                    && !contains_call(cond)
+                    && let (pre, c) = self.capture(|g| g.expr(cond))
+                    && pre.is_empty()
+                {
+                    self.line(&format!("while ({c}) {{"));
+                    self.loop_iteration(None, body);
+                    self.line("}");
+                    return;
+                }
                 // Conditions may need hoisted temporaries or bindings, so
                 // evaluate them at the top of every iteration.
                 self.line("for (;;) {");
@@ -4659,9 +4664,11 @@ pub(crate) fn contains_call(e: &Expr) -> bool {
         ExprKind::Closure(c) => !c.captures.is_empty(),
         ExprKind::Upcast(i) => e.ty.optional_inner().is_some() || e.ty.tuple_elems().is_some() || contains_call(i),
         ExprKind::Erase(_) | ExprKind::Consume(_) | ExprKind::Access(..) => true,
-        ExprKind::Paren(i) | ExprKind::Checked(i) | ExprKind::Unary(_, i) | ExprKind::Member(i, _, _) => {
-            contains_call(i)
+        // `s.last` stores a temporary first.
+        ExprKind::Member(i, _, _) => {
+            e.ty.optional_inner().is_some() && !matches!(i.ty, Type::Struct(_) | Type::Class(_)) || contains_call(i)
         }
+        ExprKind::Paren(i) | ExprKind::Checked(i) | ExprKind::Unary(_, i) => contains_call(i),
         ExprKind::Binary(op, l, r) => {
             (*op == BinOp::Add && (l.ty == Type::String || l.ty.array_elem().is_some()))
                 || contains_call(l)

@@ -559,9 +559,10 @@ impl<'a> FnBuilder<'a> {
                         b.write_var(&res, vec![a]);
                     } else {
                         let (some, next) = (b.new_block(), b.new_block());
-                        b.branch(y[0], some, next);
+                        let (has, held) = b.opt_parts(fr, &y);
+                        b.branch(has, some, next);
                         b.enter(some);
-                        let a = b.push(rt, cur, &y[1..]);
+                        let a = b.push(rt, cur, &held);
                         b.write_var(&res, vec![a]);
                         b.jump(next);
                         b.enter(next);
