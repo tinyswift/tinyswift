@@ -412,6 +412,7 @@ func NSDecimalRound(_ result: inout Decimal, _ number: inout Decimal, _ scale: I
     result = number.__rounded(scale, mode)
 }
 
+func __tsFormatArg(_ value: NSNumber) -> __FormatArg { return .string(value.description) }
 struct NSNumber: ExpressibleByFloatLiteral, ExpressibleByIntegerLiteral, ExpressibleByBooleanLiteral, CustomStringConvertible,
     Equatable
 {
@@ -556,6 +557,11 @@ class NumberFormatter {
     var locale: Locale! = Locale(identifier: "en_US")
     var roundingMode = NumberFormatter.RoundingMode.halfEven
     init() {}
+    static func localizedString(from number: NSNumber, number style: NumberFormatter.Style) -> String {
+        let f = NumberFormatter()
+        f.numberStyle = style
+        return f.string(from: number) ?? ""
+    }
     func string(from number: NSDecimalNumber) -> String? {
         return string(from: NSNumber(decimal: number.decimalValue))
     }

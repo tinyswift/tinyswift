@@ -133,7 +133,10 @@ impl Access {
             a.types.insert(name.clone(), span);
         }
         let mut open: Vec<(usize, Option<String>)> = Vec::new();
-        for (name, body) in std::mem::take(&mut program.bodies) {
+        // (A protocol in a type has moved, see `nested_protocols`.)
+        let mut bodies = std::mem::take(&mut program.bodies);
+        bodies.sort_by_key(|(_, body)| body.start);
+        for (name, body) in bodies {
             while let Some((end, _)) = open.pop_if(|(end, _)| *end <= body.start) {
                 a.around.push((end, open.last().and_then(|(_, n)| n.clone())));
             }

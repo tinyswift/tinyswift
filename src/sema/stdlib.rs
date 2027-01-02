@@ -33,6 +33,7 @@ const BUFFERS: &str = include_str!("buffers.swift");
 
 const PRELUDE: &str = r#"struct __NoValue: Error {}
 enum CommandLine {
+    static var argc: Int32 { Int32(__tsArgCount()) }
     static var arguments: [String] {
         var args: [String] = []
         for i in 0..<__tsArgCount() {
@@ -624,6 +625,90 @@ func __tsFlatMap<T, S: Sequence>(_ xs: [T], _ transform: (T) throws -> S) rethro
         }
     }
     return out
+}
+// `String(decoding: units, as: UTF16.self)`
+func __tsStringOfUTF16<S: Sequence>(_ units: S) -> String where S.Element == UInt16 {
+    var out: [UInt8] = []
+    var high: UInt32 = 0
+    for unit in units {
+        let u = UInt32(unit)
+        if high != 0 && u >= 0xdc00 && u < 0xe000 {
+            out += __tsScalarUTF8(0x10000 + ((high - 0xd800) << 10) + (u - 0xdc00))
+            high = 0
+            continue
+        }
+        if high != 0 {
+            out += __tsScalarUTF8(0xfffd)
+            high = 0
+        }
+        if u >= 0xd800 && u < 0xdc00 {
+            high = u
+        } else {
+            out += __tsScalarUTF8(u >= 0xdc00 && u < 0xe000 ? 0xfffd : u)
+        }
+    }
+    if high != 0 {
+        out += __tsScalarUTF8(0xfffd)
+    }
+    return String(decoding: out, as: UTF8.self)
+}
+func __tsStringOfUTF32<S: Sequence>(_ units: S) -> String where S.Element == UInt32 {
+    var out: [UInt8] = []
+    for u in units {
+        out += __tsScalarUTF8(u > 0x10ffff || (u >= 0xd800 && u < 0xe000) ? 0xfffd : u)
+    }
+    return String(decoding: out, as: UTF8.self)
+}
+// Arguments that are passed as C's pointers: `f(&x)`, `f([1, 2])` and
+// `f("text")` (see `pointer_arguments.rs`).
+func __tsWithInout<T, V, R>(
+    _ x: inout T, _ values: V, _ body: (UnsafeMutablePointer<T>, V) throws -> R
+) rethrows -> R {
+    let p = UnsafeMutablePointer<T>.allocate(capacity: 1)
+    p[0] = x
+    defer {
+        x = p[0]
+        p.deallocate()
+    }
+    return try body(p, values)
+}
+func __tsWithInoutArray<T, V, R>(
+    _ xs: inout [T], _ values: V, _ body: (UnsafeMutablePointer<T>, V) throws -> R
+) rethrows -> R {
+    let p = __tsCopied(xs)
+    defer {
+        for i in 0..<xs.count {
+            xs[i] = p[i]
+        }
+        p.deallocate()
+    }
+    return try body(p, values)
+}
+func __tsWithArray<T, R>(_ xs: [T], _ body: (UnsafeMutablePointer<T>) throws -> R) rethrows -> R {
+    let p = __tsCopied(xs)
+    defer { p.deallocate() }
+    return try body(p)
+}
+func __tsWithText<R>(_ s: String, _ body: (UnsafeMutablePointer<Int8>) throws -> R) rethrows -> R {
+    return try __tsWithArray(s.utf8.map { Int8(bitPattern: $0) } + [0], body)
+}
+func __tsWithBytes<R>(_ s: String, _ body: (UnsafeMutablePointer<UInt8>) throws -> R) rethrows -> R {
+    return try __tsWithArray(Array(s.utf8) + [0], body)
+}
+func __tsCopied<T>(_ xs: [T]) -> UnsafeMutablePointer<T> {
+    let p = UnsafeMutablePointer<T>.allocate(capacity: xs.count)
+    for i in 0..<xs.count {
+        p[i] = xs[i]
+    }
+    return p
+}
+// Collections where the program uses one of other types (see
+// collection_values.rs).
+func __tsElementsAs<T, U>(_ xs: [T], _ element: (T) -> U) -> [U] {
+    return xs.map(element)
+}
+func __tsValuesAs<K: Hashable, T, U>(_ xs: [K: T], _ element: (T) -> U) -> [K: U] {
+    return xs.mapValues(element)
 }
 // `x as? [Any]` of an `x` that holds an array or dictionary of another type.
 func __tsCastAll<T, U>(_ xs: [T], _ cast: (T) -> U?) -> [U]? {
@@ -2047,6 +2132,18 @@ struct Duration: Comparable, Hashable, CustomStringConvertible {
     static func seconds(_ seconds: Int) -> Duration {
         return Duration(_nanoseconds: seconds * 1_000_000_000)
     }
+    static func seconds<T: BinaryInteger>(_ seconds: T) -> Duration {
+        return Duration(_nanoseconds: Int(seconds) * 1_000_000_000)
+    }
+    static func milliseconds<T: BinaryInteger>(_ milliseconds: T) -> Duration {
+        return Duration(_nanoseconds: Int(milliseconds) * 1_000_000)
+    }
+    static func microseconds<T: BinaryInteger>(_ microseconds: T) -> Duration {
+        return Duration(_nanoseconds: Int(microseconds) * 1_000)
+    }
+    static func nanoseconds<T: BinaryInteger>(_ nanoseconds: T) -> Duration {
+        return Duration(_nanoseconds: Int(nanoseconds))
+    }
     static func seconds(_ seconds: Double) -> Duration {
         return Duration(_nanoseconds: Int((seconds * 1_000_000_000).rounded()))
     }
@@ -2346,6 +2443,15 @@ func __tsFormatArg(_ value: UInt64) -> __FormatArg {
     return .int(Int(truncatingIfNeeded: value))
 }
 func __tsFormatArg(_ value: UInt8) -> __FormatArg {
+    return .int(Int(value))
+}
+func __tsFormatArg(_ value: Int8) -> __FormatArg {
+    return .int(Int(value))
+}
+func __tsFormatArg(_ value: Int16) -> __FormatArg {
+    return .int(Int(value))
+}
+func __tsFormatArg(_ value: UInt16) -> __FormatArg {
     return .int(Int(value))
 }
 func __tsFormatArg(_ value: String) -> __FormatArg {
@@ -3833,66 +3939,8 @@ pub(super) fn add_library(program: &mut Program, own: &std::collections::HashSet
     }));
 }
 
-/// The library's `InlineArray<N, Element>`, for one count `N`: a value
-/// of exactly `N` elements (stored in an array that is never resized).
-pub(super) fn inline_array(n: impl std::fmt::Display) -> String {
-    let name = format!("__InlineArray{n}");
-    format!(
-        r#"struct {name}<Element> {{
-    var __items: [Element]
-    init(repeating value: Element) {{
-        __items = [Element](repeating: value, count: {n})
-    }}
-    init(_ body: (Int) -> Element) {{
-        var items: [Element] = []
-        for i in 0..<{n} {{
-            items.append(body(i))
-        }}
-        __items = items
-    }}
-    init(__items: [Element]) {{
-        self.__items = __items
-    }}
-    static func __fromArrayLiteral(_ elements: [Element]) -> {name}<Element> {{
-        return {name}<Element>(__items: elements)
-    }}
-    var count: Int {{
-        return {n}
-    }}
-    var isEmpty: Bool {{
-        return {n} == 0
-    }}
-    var startIndex: Int {{
-        return 0
-    }}
-    var endIndex: Int {{
-        return {n}
-    }}
-    var indices: Range<Int> {{
-        return 0..<{n}
-    }}
-    var span: Span<Element> {{
-        return Span<Element>(__items: __items)
-    }}
-    subscript(position: Int) -> Element {{
-        get {{
-            return __items[position]
-        }}
-        set {{
-            __items[position] = newValue
-        }}
-    }}
-    mutating func swapAt(_ i: Int, _ j: Int) {{
-        __items.swapAt(i, j)
-    }}
-}}
-"#
-    )
-}
-
 /// The library's sources, each under a line `// === <name> ===`, for the
-/// self-hosted compiler (`tinyswift library-source`). In `inlineArray`,
-/// `$N` stands for the count; `lowering` and `runtime` (tinyIR) are the
+/// self-hosted compiler (`tinyswift library-source`). `lowering` and `runtime` (tinyIR) are the
 /// runtime of the code that compiler makes, `testRunner` starts the main
 /// file of a test run, and `names` lists `library_names`.
 pub(super) fn sources() -> String {
@@ -3935,12 +3983,14 @@ pub(super) fn sources() -> String {
         ("concurrency", super::concurrency::PRELUDE),
         ("taskLocals", super::concurrency::TASK_LOCALS),
         ("asyncSequences", super::concurrency::PIPES),
-        ("inlineArray", &inline_array("$N")),
         ("lowering", include_str!("../../selfhost/support.swift")),
         ("runtime", include_str!("../../selfhost/support.tir")),
         ("runtimeOne", include_str!("../../selfhost/one.tir")),
         ("runtimeParallel", include_str!("../../selfhost/parallel.tir")),
-        ("testRunner", crate::TEST_RUNNER),
+        crate::testing::PARTS[0],
+        crate::testing::PARTS[1],
+        crate::testing::PARTS[2],
+        crate::testing::PARTS[3],
         ("names", &names.join("\n")),
     ];
     let extras = super::extras::ALL.iter().map(|x| (x.section, x.source));
@@ -4015,6 +4065,31 @@ pub(super) fn foundation_call(e: &mut Expr) -> Result<()> {
             *target = CallTarget::Unresolved;
             return Ok(());
         }
+    }
+    // `String(format: f, locale: l, a, b)`: there are only
+    // English texts.
+    if matches!(callee, Callee::Name(n, _) if n == "String")
+        && matches!(labels.as_slice(), [Some("format"), Some("locale"), ..])
+    {
+        args.remove(1);
+        return foundation_call(e);
+    }
+    // `String(format: f, arguments: all)`
+    if let Callee::Name(n, span) = callee
+        && n == "String"
+        && labels == [Some("format"), Some("arguments")]
+    {
+        let (span, at) = (*span, args[1].value.span);
+        let list = Callee::Name("__tsFormatArgs".into(), at);
+        let value = std::mem::replace(&mut args[1].value, Expr::new(ExprKind::Nil, at));
+        let args_of = vec![Arg { label: None, value }];
+        args[1].value = Expr::new(ExprKind::Call { callee: list, args: args_of, target: CallTarget::Unresolved }, at);
+        for a in args.iter_mut() {
+            a.label = None;
+        }
+        *callee = Callee::Name("__tsFormat".into(), span);
+        *target = CallTarget::Unresolved;
+        return Ok(());
     }
     // `String(format: f, a, b)`: `__tsFormat(f, [__tsFormatArg(a), ...])`.
     if let Callee::Name(n, span) = callee

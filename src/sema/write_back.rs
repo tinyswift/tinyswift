@@ -76,7 +76,7 @@ impl Checker {
                 })
             }
             FuncKind::Normal | FuncKind::Static if is_named(&sig.name, "subscript") => self.settable_subscript(sig),
-            _ => false,
+            _ => self.reads_writable_path(sig),
         }
     }
 

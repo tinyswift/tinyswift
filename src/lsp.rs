@@ -912,6 +912,8 @@ fn symbols(text: &str, modules: &[String]) -> Vec<Symbol> {
     for item in &program.items {
         match item {
             Item::Func(f) => out.push(func(f, false)),
+            // (A number as a type argument.)
+            Item::Enum(e) if e.name.starts_with(|c: char| c == '-' || c.is_ascii_digit()) => {}
             Item::Struct(s) => out.push(sym(
                 &s.name,
                 if s.is_class { CLASS } else { STRUCT },

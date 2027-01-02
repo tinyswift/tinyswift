@@ -17,6 +17,7 @@ BitCount
 BufferFind
 COWArrayGuaranteedParameterOverhead
 COWTree
+CString
 Calculator
 CaptureProp
 ChainedFilterMap

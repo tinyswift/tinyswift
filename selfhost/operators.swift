@@ -807,11 +807,13 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
     let buildsRegexes = all.contains { importsRegexBuilder($0) }
     for tokens in all {
         let expanded = try expandRegexes(buildsRegexes ? builderCalls(tokens) : tokens)
-        kept.append(unmarkBranches(table.unavailable.drop(expanded)))
+        kept.append(table.unavailable.drop(expanded))
     }
+    kept = try expandValueGenerics(kept).map { unmarkBranches($0) }
     kept = globalActors(kept)
     kept = try expandPacks(kept)
-    let (files, localTypes) = try renameLocalTypes(kept)
+    let (named, localTypes) = try renameLocalTypes(kept)
+    let files = boundClasses(try moveNestedProtocols(named).map { splitTupleProperties($0) })
     table.localTypes = localTypes
     for tokens in files where table.any == noPlace {
         table.any = firstAny(tokens)
@@ -848,6 +850,7 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
     }
     expandLibraryAliases(&out)
     expandFoundationErrors(&out)
+    plainFilters(&out)
     table.builders = try findBuilders(&out)
     return (out, table)
 }

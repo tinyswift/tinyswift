@@ -404,6 +404,37 @@ pub fn format_float(v: f64, is_float: bool) -> String {
 }
 
 impl Interp<'_> {
+    /// C's `malloc`, `realloc` and `free`, with memory of the runtime's: its
+    /// size is in the 16 bytes before it.
+    fn c_memory(&mut self, name: &str, args: &[Val]) -> Result<Option<Val>, Trap> {
+        const HEAD: usize = 16;
+        let (old, size) = match (name, args) {
+            ("malloc", [Val::Int(size)]) => (0, *size),
+            ("realloc", [Val::Int(p), Val::Int(size)]) => (*p as usize, *size),
+            ("free", [Val::Int(p)]) => (*p as usize, 0),
+            _ => return Ok(None),
+        };
+        if !self.funcs.contains_key("rt:_tsAlloc") || !self.funcs.contains_key("rt:_tsFree") {
+            return Ok(None);
+        }
+        let mut new = 0;
+        if name != "free" {
+            let Val::Int(p) = self.call("rt:_tsAlloc", vec![Val::Int(size + HEAD as i128)])?[0] else {
+                unreachable!("an address is a number")
+            };
+            new = p as usize + HEAD;
+            self.memory[new - HEAD..new - HEAD + 8].copy_from_slice(&(size as u64).to_le_bytes());
+        }
+        if old != 0 {
+            let had = u64::from_le_bytes(self.memory[old - HEAD..old - HEAD + 8].try_into().unwrap()) as usize;
+            if new != 0 {
+                self.memory.copy_within(old..old + had.min(size as usize), new);
+            }
+            self.call("rt:_tsFree", vec![Val::Int((old - HEAD) as i128), Val::Int((had + HEAD) as i128)])?;
+        }
+        Ok(Some(Val::Int(new as i128)))
+    }
+
     /// How many heap blocks are allocated.
     fn live(&self) -> u64 {
         let at = super::rt::LIVE_BLOCKS as usize;
@@ -429,6 +460,19 @@ impl Interp<'_> {
         types
     }
 
+    /// Stops a program that counts a reference to an object that is freed.
+    /// The first word of a free block links to the next one, so it is zero or
+    /// an address, which hardly any object has references. (What is below
+    /// 4096 is no object: `$retain` leaves it, too.)
+    fn check_alive(&self, at: usize) -> Result<(), Trap> {
+        let Some(count) = self.memory.get(at..at + 8).filter(|_| at >= 4096) else { return Ok(()) };
+        let count = u64::from_le_bytes(count.try_into().unwrap());
+        if count == 0 || (count >= 65536 && count < self.memory.len() as u64 && count % 8 == 0) {
+            return Err(Trap(format!("Fatal error: internal error: the object at {at} is used after it was freed")));
+        }
+        Ok(())
+    }
+
     fn call(&mut self, name: &str, args: Vec<Val>) -> Result<Vec<Val>, Trap> {
         if let Some(c) = name.strip_prefix("c:") {
             if let Some((module, f)) = crate::ast::wasm_import(c) {
@@ -440,9 +484,15 @@ impl Interp<'_> {
             if let ("exit", Some(Val::Int(status))) = (c, args.first()) {
                 return Err(Trap(format!("{EXIT}{status} {}", self.live())));
             }
+            if let Some(r) = self.c_memory(c, &args)? {
+                return Ok(vec![r]);
+            }
             return c_call(c, &args)
                 .map(|v| vec![v])
                 .ok_or_else(|| Trap(format!("Fatal error: the tinyIR interpreter cannot call the C function '{c}'")));
+        }
+        if let ("$retain" | "$release", Some(Val::Int(at))) = (name, args.first()) {
+            self.check_alive(*at as usize)?;
         }
         let f = *self.funcs.get(name).unwrap_or_else(|| panic!("unknown function @{name}"));
         self.depth += 1;

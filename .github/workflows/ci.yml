@@ -119,6 +119,7 @@ jobs:
       - run: scripts/swift-rejected.sh
       - run: scripts/swift-compat.sh
       - run: scripts/swift-access.sh
+      - run: scripts/swift-testing.sh
 
   swift-suite:
     name: Swift's own tests

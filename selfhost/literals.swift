@@ -69,6 +69,12 @@ extension Checker {
         case .null:
             value = Expr.tuple([], [])
         case .array(let elems):
+            let count = inlineCount(n)
+            if !count.isEmpty && count != String(elems.count) {
+                throw CheckError(
+                    message: "expected '\(count)' elements in inline array literal, but got '\(elems.count)'", at: e.at,
+                    end: e.end)
+            }
             value = Expr.tuple([elementsLabel], [Expr.array(elems).placed(e.at, end: e.end)])
         case .dict(let keys, let values):
             var pairs: [Expr] = []

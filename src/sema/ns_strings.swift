@@ -137,4 +137,5 @@ struct NSString: Hashable, CustomStringConvertible, ExpressibleByStringLiteral, 
 }
 // `s as NSString` and `s as String`.
 func __tsNSString(_ s: String) -> NSString { return NSString(string: s) }
+func __tsFormatArg(_ value: NSString) -> __FormatArg { return .string(value.__text) }
 func __tsStringOf(_ s: NSString) -> String { return s.__text }

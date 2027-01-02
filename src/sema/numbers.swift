@@ -40,6 +40,44 @@ func __Integer_multipliedFullWidth<T: FixedWidthInteger>(_ x: T, by y: T) -> (hi
     }
     return (T(truncatingIfNeeded: high), T.Magnitude(truncatingIfNeeded: a &* b))
 }
+// By the digits of the quotient in binary, highest first.
+func __tsDivideWide(_ high: UInt64, _ low: UInt64, _ by: UInt64) -> (quotient: UInt64, remainder: UInt64) {
+    var (rest, out) = (high, low)
+    for _ in 0..<64 {
+        let carry = rest >> 63
+        rest = rest << 1 | out >> 63
+        out <<= 1
+        if carry == 1 || rest >= by {
+            rest = rest &- by
+            out |= 1
+        }
+    }
+    return (out, rest)
+}
+func __Integer_dividingFullWidth<T: FixedWidthInteger>(
+    _ x: T, _ dividend: (high: T, low: T.Magnitude)
+) -> (quotient: T, remainder: T) {
+    precondition(x != 0, "Division by zero")
+    let size = T.bitWidth
+    let negative = dividend.high < 0
+    var low = UInt64(truncatingIfNeeded: dividend.low)
+    var high = UInt64(truncatingIfNeeded: dividend.high)
+    if size < 64 {
+        low |= high << UInt64(size)
+        high = negative ? UInt64.max : 0
+    }
+    if negative {
+        low = 0 &- low
+        high = ~high &+ (low == 0 ? 1 : 0)
+    }
+    let by = UInt64(truncatingIfNeeded: x.magnitude)
+    precondition(high < by, "Quotient is not representable")
+    let (q, r) = __tsDivideWide(high, low, by)
+    let quotient = T(truncatingIfNeeded: negative != (x < 0) ? 0 &- q : q)
+    precondition((quotient < 0) == (q != 0 && negative != (x < 0)), "Quotient is not representable")
+    precondition(UInt64(truncatingIfNeeded: quotient.magnitude) == q, "Quotient is not representable")
+    return (quotient, T(truncatingIfNeeded: negative ? 0 &- r : r))
+}
 func __Integer_dividedReportingOverflow<T: FixedWidthInteger>(_ x: T, by y: T) -> (partialValue: T, overflow: Bool) {
     if y == 0 || (T.min < 0 && y == 0 &- 1 && x == T.min) {
         return (x, true)

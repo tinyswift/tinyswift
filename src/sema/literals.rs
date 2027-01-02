@@ -27,16 +27,24 @@ pub(super) fn given_elements(e: &Expr) -> Option<&Expr> {
 impl Checker {
     /// `let w: Weight = 5`: turns the literal `e` into
     /// `Weight(integerLiteral: 5)` if `expected` takes such literals.
-    pub(super) fn own_literal(&self, e: &mut Expr, expected: Option<Type>) {
-        let Some(t) = expected else { return };
+    pub(super) fn own_literal(&self, e: &mut Expr, expected: Option<Type>) -> Result<()> {
+        let Some(t) = expected else { return Ok(()) };
         let nil = matches!(e.kind, ExprKind::Nil);
         let t = if nil { t } else { t.optional_inner().unwrap_or(t) };
-        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { return };
-        let Some(label) = self.literal_label(e, t) else { return };
+        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { return Ok(()) };
+        let Some(label) = self.literal_label(e, t) else { return Ok(()) };
         let span = e.span;
         let value = match std::mem::replace(&mut e.kind, ExprKind::Nil) {
             ExprKind::Nil => ExprKind::Tuple(vec![]),
-            ExprKind::ArrayLit(elems) => elements(elems, span),
+            ExprKind::ArrayLit(elems) => {
+                let count = crate::value_generics::inline_count(&self.struct_info(id).name);
+                if let Some(count) = count.filter(|n| *n != elems.len().to_string()) {
+                    let got = elems.len();
+                    let message = format!("expected '{count}' elements in inline array literal, but got '{got}'");
+                    return Err(Diagnostic::error(span, message));
+                }
+                elements(elems, span)
+            }
             ExprKind::DictLit(entries) => {
                 let pair = |(k, v): (Expr, Expr)| {
                     let span = k.span.to(v.span);
@@ -52,6 +60,7 @@ impl Checker {
             args,
             target: CallTarget::Unresolved,
         };
+        Ok(())
     }
 
     /// The label of the initializer that makes a `t` from the literal `e`.

@@ -1181,6 +1181,29 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+/// `tinyswift test` runs Swift Testing's tests and the classes of XCTest as
+/// Swift does (`scripts/swift-testing.sh` compares them with its own).
+#[test]
+fn tests_of_all_forms() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing");
+    for name in ["checks", "suites", "waiting", "classes"] {
+        let want = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
+        for backend in ["c", "cranelift"] {
+            if cfg!(not(feature = "cranelift")) && backend == "cranelift" {
+                continue;
+            }
+            let out = Command::new(bin())
+                .args(["test", &format!("--backend={backend}"), &format!("{name}.swift")])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}, {backend}: {err}");
+            assert_eq!(out.status.code(), Some(1), "{name}, {backend}: {err}");
+        }
+    }
+}
+
 /// A package of several files builds and runs from its directory, with
 /// every backend.
 #[test]

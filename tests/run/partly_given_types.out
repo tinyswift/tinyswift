@@ -1,0 +1,8 @@
+Pair<Int8, String>(a: 1, b: "x") Int8
+Pair<Int, Float>(a: 1, b: 2.0)
+31 2
+Oslo true Ann
+5
+true false
+[1, 2, 3] 4 2
+["a", "bb", "ccc"] ["ccc", "bb", "a"]

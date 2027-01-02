@@ -41,7 +41,7 @@ enum FormatRules {
     static let endsOperand: [String] = ["true", "false", "nil", "self", "init", ")", "]", "}", ">", "?", "!"]
     // What may stand between the `<` and `>` of generic arguments, besides
     // names.
-    static let inGenerics: [String] = ["repeat", ",", ":", ".", "?", "!", "[", "]", "(", ")", "->", "&", "~"]
+    static let inGenerics: [String] = ["repeat", "_", ",", ":", ".", "?", "!", "[", "]", "(", ")", "->", "&", "~"]
 }
 
 func tokenShape(_ t: Token) -> TokenShape {
@@ -168,9 +168,14 @@ func genericBrackets(_ tokens: [Token], _ shapes: [TokenShape]) -> [Bool] {
                 depth -= 1
             } else if t.spelling == ">>" {
                 depth -= 2
-            } else if !(t.isName || (t.isInteger && k == i + 1) || FormatRules.inGenerics.contains(t.spelling)) {
-                // `InlineArray<3, Int>` starts with a count.
-                break
+            } else if !(t.isName || FormatRules.inGenerics.contains(t.spelling)) {
+                // `Grid<3, -2>`, `struct Grid<let rows: Int>`.
+                let before = shapes[k - 1].spelling
+                let first = before == "<" || before == ","
+                let counts = t.isInteger ? first || before == "-" : first && (t.spelling == "-" || t.spelling == "let")
+                if !counts {
+                    break
+                }
             }
             if depth <= 0 {
                 out[i] = true
@@ -378,7 +383,7 @@ final class SourcePrinter {
         var left = false
         if i > line.lowerBound && !items[i].space && !isComment(i - 1) {
             let before = shape(i - 1)
-            left = !before.opens && !separates(before)
+            left = !before.opens && !separates(before) && !(before.spelling == "<" && generic[items[i - 1].token])
         }
         var right = false
         if i + 1 < line.upperBound && !items[i + 1].space && !isComment(i + 1) {

@@ -1,0 +1,17 @@
+100 []
+100 true
+will 51
+100 to 51, full: false
+will 81
+51 to 81, full: false
+will 400
+81 to 100, full: true
+will 300
+name: none, then some
+digit: 4, then 2
+4 1 some 2
+digit: 2, then 9
+9
+name: other, then other!
+1 0 other!
+2 12

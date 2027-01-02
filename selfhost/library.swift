@@ -20,17 +20,13 @@ final class ParsedSections {
 }
 
 struct Library {
-    // The sources of the declarations of each section, and of
-    // `InlineArray`, where `$N` stands for the count.
+    // The sources of the declarations of each section.
     var parts: [String: String] = [:]
-    var inlineArray = ""
     // The part of the runtime that is written in tinyIR.
     var runtime = ""
     // The rest of it, for programs with tasks on one thread or on several.
     var runtimeOne = ""
     var runtimeParallel = ""
-    // The first part of the main file of a test run.
-    var testRunner = ""
     // The top-level declarations, whichever modules a program imports:
     // whether each is a function.
     var names: [String: Bool] = [:]
@@ -79,9 +75,7 @@ func parseLibrary(_ text: String) throws -> Library {
             continue
         }
         let source = lines.joined(separator: "\n")
-        if name == "inlineArray" {
-            library.inlineArray = source
-        } else if name == "runtime" {
+        if name == "runtime" {
             library.runtime = source
         } else if name == "runtimeOne" {
             library.runtimeOne = source
@@ -92,8 +86,6 @@ func parseLibrary(_ text: String) throws -> Library {
                 let parts = line.split(separator: " ")
                 library.names[String(parts[0])] = parts[1] == "true"
             }
-        } else if name == "testRunner" {
-            library.testRunner = source + "\n"
         } else if !name.isEmpty {
             library.parts[name] = source
         }
@@ -281,6 +273,14 @@ func isVoidRef(_ t: TypeRef) -> Bool {
     }
 }
 
+// Whether `e` is `&x`.
+func isInoutExpr(_ e: Expr) -> Bool {
+    if case .inOut = e.kind {
+        return true
+    }
+    return false
+}
+
 func isClosure(_ e: Expr) -> Bool {
     if case .closure = e.kind {
         return true
@@ -457,6 +457,47 @@ extension Checker {
         return args[0].value
     }
 
+    // The type of `x` in `{ c in read { c.resume(returning: x) } }`, where
+    // `read` says what its closure takes.
+    func resumedInside(_ c: Closure) -> Ty? {
+        guard c.body.count == 1 else {
+            return nil
+        }
+        switch c.body[0].kind {
+        case .expr(let e), .returnStmt(.some(let e)):
+            var trial = self
+            trial.resumedName = c.params.first?.name ?? "$0"
+            _ = try? trial.expr(e, nil)
+            return trial.resumedType
+        default:
+            return nil
+        }
+    }
+
+    // Notes the type of `x` in `c.resume(returning: x)`, or of the value in
+    // the result `x` in `c.resume(with: x)`, for the continuation `c` whose
+    // type is being looked for. Whether `e` is such a call.
+    mutating func noteResumed(_ e: Expr) -> Bool {
+        guard case .call(.method(let recv, "resume"), let args) = e.kind, case .name(let n) = recv.kind, n == resumedName,
+            args.count == 1
+        else {
+            return false
+        }
+        // (Without `c`, in case the value has another one.)
+        resumedName = ""
+        let t = try? expr(args[0].value, nil)
+        resumedName = n
+        if args[0].label == "returning" {
+            resumedType = t
+        } else if args[0].label == "with", let result = t, case .named(let r) = result {
+            resumedType = typeMembers[r]?.params["Success"]
+        }
+        if let found = resumedType, hasUnknown(found) {
+            resumedType = nil
+        }
+        return true
+    }
+
     // Whether the program has `async_sequences.swift`.
     var hasPipes: Bool {
         return libraryFuncs["__tsAsyncPipe"] != nil || libraryGenerics["__tsAsyncPipe"] != nil
@@ -621,14 +662,6 @@ extension Checker {
         for n in names {
             items += try library.items(n)
         }
-        for n in source.inlineArrays {
-            // (`replacing` would add a part of the library to this compiler.)
-            var text = ""
-            for (k, part) in library.inlineArray.split(separator: "$", omittingEmptySubsequences: false).enumerated() {
-                text += k == 0 ? String(part) : part.hasPrefix("N") ? String(n) + String(part.dropFirst()) : "$" + String(part)
-            }
-            items += try parseItems(text)
-        }
         var types: [Item] = []
         // Protocols the program declares, and those that refine them.
         var replaced: [String: Bool] = [:]
@@ -661,7 +694,7 @@ extension Checker {
                 continue
             }
             if !name.isEmpty && !(name == globalsEnum && ownGlobals) {
-                libraryTypes[name.hasPrefix("__InlineArray") ? "InlineArray" : name] = true
+                libraryTypes[name] = true
             }
             types.append(item)
         }
@@ -1201,13 +1234,15 @@ extension Checker {
             return nil
         }
         var t = Ty.void
-        if let want = expected, !hasUnknown(want) {
+        if let want = expected, !hasUnknown(want), !same(want, unitType) {
             t = want
         }
         if let p = c.params.first, let pt = p.type, case .generic(_, let targs) = pt.kind, !targs.isEmpty {
             t = try resolve(targs[0])
         } else if case .void = t, let x = resumedWith(c), let given = try? expr(x, nil) {
             // `{ c in c.resume(returning: 3) }` says it, too.
+            t = given
+        } else if case .void = t, let given = resumedInside(c) {
             t = given
         }
         let throwing = name.contains("Throwing") ? "Throwing" : ""
@@ -1380,6 +1415,17 @@ extension Checker {
         if !userTask {
             switch n {
             case "Task":
+                // `Task { 1 }` where a `Task<Int, any Error>` is expected is one.
+                if let want = withoutOptionals(expected) {
+                    let anyError = TypeRef(kind: .existential(["Error"]))
+                    if same(want, .named("__ThrowingVoidTask")) {
+                        return try redirect(.type(.generic("Task", [.name("Void"), anyError])), args, expected)
+                    }
+                    if isInstance(want, "__ThrowingTask"), case .named(let of) = want {
+                        let result = written(typeArguments(of)[0])
+                        return try redirect(.type(.generic("Task", [result, anyError])), args, expected)
+                    }
+                }
                 if let t = try startTask(args) {
                     return t
                 }
@@ -1455,10 +1501,15 @@ extension Checker {
             }
             return target
         }
-        if n == "String" && labels.count > 1 && labels[0].isEmpty && labels[1] == "radix" {
+        if n == "String" && labels.count > 1 && labels[0].isEmpty && labels[1] == "radix" && !ownRadix(args[0].value) {
             return try redirect(.name("__tsRadixString"), args, expected)
         }
         if n == "Unicode.Scalar" || n == "UnicodeScalar", labels == [""] {
+            // `Character(Unicode.Scalar(65))`: where no optional can be, a
+            // small number is a `UInt8`.
+            if let t = expected, optionalInner(t) == nil, !hasUnknown(t), let small = smallNumber(args[0].value) {
+                return try redirect(.name("__tsScalar"), [unlabeled(small)], expected)
+            }
             return try redirect(.name("__tsScalar"), args, expected)
         }
         return nil
@@ -1468,6 +1519,15 @@ extension Checker {
     mutating func foundationCall(_ n: String, _ args: [Arg], _ labels: [String]) throws -> Ty? {
         if n == "String" && labels == ["data", "encoding"] {
             return try redirect(.name("__tsStringFromData"), [unlabeled(args[0].value)], nil)
+        }
+        if n == "String" && labels.count > 1 && labels[0] == "format" && labels[1] == "locale" {
+            // There are only English texts.
+            return try foundationCall(n, [args[0]] + args.dropFirst(2), [labels[0]] + labels.dropFirst(2))
+        }
+        if n == "String" && labels == ["format", "arguments"] {
+            let list = args[1].value
+            let all = Expr.call(.name("__tsFormatArgs"), [unlabeled(list)]).placed(like: list)
+            return try redirect(.name("__tsFormat"), [unlabeled(args[0].value), unlabeled(all)], nil)
         }
         if n == "String" && labels.first == "format" {
             for k in 1..<labels.count where !labels[k].isEmpty {
@@ -1707,7 +1767,7 @@ extension Checker {
             }
             // A sequence's other methods are an array's, on its elements.
             if (sequenceMethods.contains(name) || arraySequenceMethods.contains(name)) && sequenceIterator(s) != nil {
-                if namesMethod(s, name, !args.isEmpty && isClosureArg(args[0].value)) {
+                if hasMethod(s, name, args) {
                     return nil
                 }
                 if let f = endingSequenceMethod(name, args) {
@@ -1721,6 +1781,20 @@ extension Checker {
             break
         }
         return nil
+    }
+
+    // Whether `String(e, radix: n)` is an initializer of the program's own,
+    // for other values than integers.
+    func ownRadix(_ e: Expr) -> Bool {
+        guard let n = memberOwner(.string), let info = structs[n], info.inits.contains(where: { $0.labels == ["", "radix"] })
+        else {
+            return false
+        }
+        var trial = self
+        if let t = try? trial.exprType(e, nil) {
+            return !isInteger(t)
+        }
+        return true
     }
 
     // `m.withLock { v in ... }`: in the closure, `v` is the value in the
@@ -1834,6 +1908,9 @@ extension Checker {
         case .named(let n):
             guard let info = structs[n], !info.isClass, !info.noncopyable, spanType(t) == nil else {
                 return false
+            }
+            if slotsName(t) != nil || isOwnedSlots(t) {
+                return true
             }
             // One that contains itself is an error found later.
             if outer.contains(n) {
@@ -1981,8 +2058,8 @@ extension Checker {
         }
         switch name {
         case "Task":
-            if !never && isVoid {
-                return .named("__ThrowingVoidTask")
+            if isVoid {
+                return .named(never ? "__VoidTask" : "__ThrowingVoidTask")
             }
             return try genericType(never ? "Task" : "__ThrowingTask", [t])
         case "CheckedContinuation", "UnsafeContinuation":
@@ -2012,6 +2089,10 @@ extension Checker {
             return try redirect(.name(f), withoutLabels(args), nil)
         }
         let at = try expr(args[0].value, nil)
+        if let kind = slotsName(at), !access.isUser(args[0].value.at) {
+            let f = kind == "__Slots" ? "__tsSlotsAddress" : "__tsMutableSlotsAddress"
+            return try redirect(.name(f), withoutLabels(args), nil)
+        }
         guard case .pointer(let p, let m) = at else {
             throw CheckError(message: "cannot convert value of type '\(display(at))' to '\(n)'", at: args[0].value.at, end: args[0].value.end)
         }
@@ -2047,16 +2128,9 @@ extension Checker {
     }
 
     // `[.a, .b]` for a library type made from an array literal (`Set`,
-    // `InlineArray`, option sets), or nil.
+    // option sets), or nil.
     mutating func arrayLiteral(_ elems: [Expr], _ n: String) throws -> Ty? {
         for sig in structs[n]!.staticMethods where sig.name == "__fromArrayLiteral" {
-            if n.hasPrefix("InlineArray<") {
-                let count = String(n.dropFirst(12).split(separator: ",")[0])
-                if count != String(elems.count) {
-                    throw CheckError(
-                        message: "expected \(count) elements in inline array literal, but got \(elems.count)")
-                }
-            }
             // (Not the call that the literal is an argument of.)
             callDepth += 1
             defer { callDepth -= 1 }

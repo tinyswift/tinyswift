@@ -14,11 +14,13 @@ use std::collections::{HashMap, HashSet};
 
 mod access;
 mod accumulators;
+mod any_collections;
 mod assoc;
 mod builtin_extensions;
 mod callable;
 mod casts;
 mod codable;
+mod collection_values;
 mod concurrency;
 mod constraints;
 mod debugging;
@@ -56,19 +58,23 @@ mod opaque;
 mod opening;
 mod operator_calls;
 mod overloads;
+mod own_functions;
 mod parallel;
 mod pattern_operators;
+mod pointer_arguments;
 mod protocol_statics;
 mod protocols;
 mod redeclared;
 mod regex_types;
 mod same_types;
+mod slots;
 mod spans;
 mod standins;
 mod static_choice;
 pub mod stdlib;
 mod subscripts;
 mod substring;
+mod super_bounds;
 mod super_subscripts;
 mod superclasses;
 mod throwing;
@@ -921,6 +927,7 @@ fn check_program(
     }
     let mut cx = Checker {
         access,
+        pointer_functions: Default::default(),
         names: HashMap::new(),
         intrinsics,
         foundation: false,
@@ -939,6 +946,7 @@ fn check_program(
         getter_methods: false,
         callable_types: false,
         dynamic_members: dynamic_members::any(&program.items),
+        class_bounds: super_bounds::any(&program.items),
         path_takers: key_paths::takers(&program.items),
         observed: HashSet::new(),
         direct: Direct::No,
@@ -1059,11 +1067,14 @@ fn check_program(
         type_places: HashMap::new(),
         coded: codable::Coded::new(),
         own_init: HashSet::new(),
+        resumed: None,
         member_names: method_values::member_names(&program),
+        says_as_any: program.says_as_any,
         user_types: HashSet::new(),
         synthesized_eq: HashSet::new(),
         synthesized_hash: HashSet::new(),
         pointer_structs: Vec::new(),
+        stored: HashMap::new(),
         co_entry: None,
         await_depth: 0,
         async_ctx: vec![true],
@@ -1162,12 +1173,8 @@ fn check_program(
             stdlib::add_library(&mut program, &own, &wrappers);
         }
     }
-    if !cx.intrinsics {
-        let own = stdlib::own_names(&program);
-        for n in program.inline_arrays.clone() {
-            stdlib::add_library(&mut program, &own, &stdlib::inline_array(n));
-        }
-    }
+    cx.pointer_functions = pointer_arguments::PointerFunctions::of(&program.items);
+    cx.stored = slots::stored(&program.items);
     if codable {
         cx.coded = codable::synthesize(&mut program, &cx.access)?;
         cx.required_spans = program.required_inits.iter().copied().collect();
@@ -2491,7 +2498,9 @@ fn walk_stmts(b: &Block, pred: &mut dyn FnMut(&Stmt) -> bool) -> bool {
 
 const MISMATCHED_RESULTS: &str = "function declares an opaque return type, but the return statements in its body do not have matching underlying types";
 
-fn is_builtin(name: &str) -> bool {
+/// Whether `name` is a function (or `Character`) that the checker itself
+/// knows.
+pub(crate) fn is_builtin(name: &str) -> bool {
     matches!(name, "print" | "abs" | "min" | "max" | "precondition" | "fatalError" | "Character")
 }
 
@@ -2521,6 +2530,55 @@ fn is_builtin_type(name: &str) -> bool {
             | "UnsafeRawPointer"
             | "OpaquePointer"
     ) || Type::numeric_by_name(name).is_some()
+}
+
+/// `p < q` and `p == q` for pointers that differ in `Mutable`, as a
+/// comparison of their addresses, `p - q`, and `p + n` for raw ones.
+fn pointer_order(op: BinOp, l: (&Expr, Type), r: (&Expr, Type), span: Span) -> Option<ExprKind> {
+    let (to, _) = l.1.pointer_info()?;
+    let side = |(e, t): (&Expr, Type), label: Option<&str>| Arg {
+        label: label.map(String::from),
+        value: opening::checked(e.clone(), t),
+    };
+    if r.1 == Type::Int && to == Type::Void && matches!(op, BinOp::Add | BinOp::Sub) {
+        // `raw + n` and `raw - n`
+        let mut by = side(r, Some("by"));
+        if op == BinOp::Sub {
+            let zero = Expr::new(ExprKind::Int(0), span);
+            by.value = Expr::new(ExprKind::Binary(BinOp::Sub, Box::new(zero), Box::new(by.value)), span);
+        }
+        let callee = Callee::Method(Box::new(side(l, None).value), "advanced".into(), span);
+        return Some(ExprKind::Call { callee, args: vec![by], target: CallTarget::Unresolved });
+    }
+    if r.1.pointer_info()?.0 != to {
+        return None;
+    }
+    if op == BinOp::Sub {
+        let gap = if to == Type::Void { "__tsRawGap" } else { "__tsPointerGap" };
+        return Some(library_members::library_call(gap.into(), [side(l, None), side(r, None)].into(), span));
+    }
+    let compares = match op {
+        BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => true,
+        BinOp::Eq | BinOp::Ne => l.1 != r.1,
+        _ => false,
+    };
+    let address = |x| {
+        let kind = library_members::library_call("UInt".into(), [side(x, Some("bitPattern"))].into(), span);
+        Box::new(Expr::new(kind, span))
+    };
+    compares.then(|| ExprKind::Binary(op, address(l), address(r)))
+}
+
+/// The `65` in `Unicode.Scalar(65)` as a `UInt8`, which always makes one.
+fn small_scalar(args: &mut [Arg]) {
+    if let [Arg { label: None, value }] = args
+        && matches!(value.kind, ExprKind::Int(0..=255))
+    {
+        let at = value.span;
+        let number = std::mem::replace(value, Expr::new(ExprKind::Nil, at));
+        let number = vec![Arg { label: None, value: number }];
+        *value = Expr::new(library_members::library_call("UInt8".into(), number, at), at);
+    }
 }
 
 /// What happens to an error thrown at some point of the program.
@@ -2585,6 +2643,8 @@ struct Checker {
     callable_types: bool,
     /// Whether a type may have members it finds out about.
     dynamic_members: bool,
+    /// Whether a protocol asks for subclasses of a class.
+    class_bounds: bool,
     /// The functions that take key paths (see `key_paths.rs`).
     path_takers: HashSet<String>,
     /// The stored properties with observers.
@@ -2614,6 +2674,8 @@ struct Checker {
     late_conformances: Vec<(StructId, String, Span)>,
     /// Inside the operand of a `try`.
     try_depth: usize,
+    /// The functions that take C's pointers.
+    pointer_functions: pointer_arguments::PointerFunctions,
     /// Member declarations of nominal types (for associated types).
     type_decls: HashMap<StructId, assoc::TypeDecls>,
     /// Associated types bound by each conforming type.
@@ -2803,8 +2865,12 @@ struct Checker {
     coded: codable::Coded,
     /// Types that declare an initializer in their own body.
     own_init: HashSet<String>,
+    /// The continuation whose type is being looked for, and that type.
+    resumed: Option<(String, Option<Type>)>,
     /// What the program's own methods are called.
     member_names: HashSet<String>,
+    /// See `Program`.
+    says_as_any: bool,
     /// Names of all struct, class and enum declarations.
     user_classes: HashSet<String>,
     class_types: metatypes::ClassTypes,
@@ -2820,6 +2886,8 @@ struct Checker {
     /// Struct pointee types of pointer types, with where they were named:
     /// checked to have a C layout once every struct is resolved.
     pointer_structs: Vec<(Type, Span)>,
+    /// See `slots`.
+    stored: HashMap<String, slots::Stored>,
     /// See `Checked::co_entry`.
     co_entry: Option<String>,
     /// Inside how many `await` expressions.
@@ -3175,6 +3243,9 @@ impl Checker {
                     }
                     if let Some(d) = self.unbound_member(t.span, other) {
                         return Err(d);
+                    }
+                    if other == crate::parser::PLACEHOLDER {
+                        return Err(Diagnostic::error(t.span, "type placeholder not allowed here"));
                     }
                     return Err(Diagnostic::error(t.span, format!("cannot find type '{other}' in scope")));
                 }
@@ -3625,7 +3696,8 @@ impl Checker {
             (None, _) => Type::Void,
         };
         self.implicit_result(&symbol, f.ret.as_ref());
-        self.any_setter |= f.kind == FuncKind::Setter || f.name.starts_with(STATIC_SETTER);
+        self.any_setter |=
+            f.kind == FuncKind::Setter || f.name.starts_with(STATIC_SETTER) || f.name == key_paths::PATH_SETTER;
         self.function_subscripts |= f.name == "subscript" && matches!(f.kind, FuncKind::Normal | FuncKind::Static);
         let label = f.params.first().and_then(|p| p.label.as_deref());
         self.getter_methods |= f.name.starts_with(GETTER) || label.is_some_and(|l| l.starts_with(GETTER));
@@ -4711,8 +4783,9 @@ impl Checker {
             // `Task<Success, Never>` and throwing `Task<Success, any Error>`.
             ("Task", [s, f]) if !self.user_task => {
                 let never = matches!(f, Type::Enum(id) if self.structs[id.0 as usize].name == "Never");
-                if !never && *s == Type::Void {
-                    return self.resolve_type(&TypeRef { kind: TypeRefKind::Name("__ThrowingVoidTask".into()), span });
+                if *s == Type::Void {
+                    let name = if never { "__VoidTask" } else { "__ThrowingVoidTask" };
+                    return self.resolve_type(&TypeRef { kind: TypeRefKind::Name(name.into()), span });
                 }
                 let name = if never { "Task" } else { "__ThrowingTask" };
                 return self.generic_type(name, vec![*s], span);
@@ -4744,6 +4817,10 @@ impl Checker {
                 return Err(Diagnostic::error(span, message));
             }
             ("UnsafeMutablePointer" | "UnsafePointer", [t]) => {
+                if !self.has_c_layout(*t) && self.generic_types.contains_key("__Slots") {
+                    let kind = if self.is_noncopyable(*t) { slots::OWNED } else { slots::slots_name(name) };
+                    return self.generic_type(kind, vec![*t], span);
+                }
                 if matches!(t, Type::Struct(_)) {
                     self.pointer_structs.push((*t, span));
                 } else if !is_c_scalar(*t) && t.pointer_info().is_none() && !has_unknown(*t) {
@@ -4825,6 +4902,9 @@ impl Checker {
                     let span = if stdlib::is_library(span) { self.user_span } else { span };
                     let message = if self.user_classes.contains(c) {
                         format!("'{name}' requires that '{t}' inherit from '{c}'")
+                    } else if c == crate::value_generics::COUNT {
+                        let parameter = if stdlib::is_library(g.span) { "count" } else { &g.name };
+                        format!("cannot pass type '{t}' as a value for generic value '{parameter}'")
                     } else {
                         format!("type '{t}' does not conform to protocol '{c}'")
                     };
@@ -4888,9 +4968,6 @@ impl Checker {
             let Some(id) = self.member_owner(outer) else { return Ok(outer) };
             around = self.instance_params.get(&id).cloned().unwrap_or_default();
             inst_name = format!("{}{short}<{}>", self.struct_info(id).name, written(&types[count..]));
-        }
-        if let Some(n) = inline_array_count(name) {
-            inst_name = format!("InlineArray<{n}, {}>", swift_type_name(types[0]));
         }
         // Generic types are specialized, so one that holds a bigger
         // instance of itself (`var next: Node<Node>?`) would never end.
@@ -5320,7 +5397,14 @@ impl Checker {
                 }
             }
             self.nonescaping_arg = hint.is_some();
-            let t = self.expr(&mut probe, hint);
+            let t = match &pt.kind {
+                // `Lens(\.name)` where `Lens<Person, A>` is wanted.
+                TypeRefKind::Generic(k, of) if key_paths::is_key_path(&probe) && !key_paths::has_root(&probe) => {
+                    let root = self.partial_type(&of[0], &names, &bound).filter(|t| !has_unknown(*t));
+                    self.key_path_type(&probe, root, k)
+                }
+                _ => self.expr(&mut probe, hint),
+            };
             self.nonescaping_arg = false;
             self.boxed = saved_boxed;
             let t = t?;
@@ -5911,7 +5995,7 @@ impl Checker {
         let copied: Vec<(String, Span)> = f
             .params
             .iter()
-            .filter(|p| p.inout && inout_capture::captured_in_closure(&f.body, &p.name))
+            .filter(|p| p.inout && inout_capture::captured_in_closure(&f.body, &p.name, &self.pointer_functions))
             .map(|p| (p.name.clone(), p.span))
             .collect();
         for (p, ty) in f.params.iter_mut().zip(&sig.params) {
@@ -5957,7 +6041,7 @@ impl Checker {
             }));
             let written: Vec<String> = members.iter().map(|m| crate::modules::plain(m).into_owned()).collect();
             members.extend(written);
-            if inout_capture::self_in_closure(&f.body, &members) {
+            if inout_capture::self_in_closure(&f.body, &members, &self.pointer_functions) {
                 copied.insert(0, ("self".to_string(), f.name_span));
             }
         }
@@ -6127,7 +6211,7 @@ impl Checker {
         if self.in_init
             && self.closures.is_empty()
             && matches!(s.kind, StmtKind::Expr(_) | StmtKind::Assign { .. })
-            && inout_capture::has_closure(s)
+            && inout_capture::has_closure(s, &self.pointer_functions)
             && self.lookup("self").is_none()
         {
             return self.stmt_of_init(s);
@@ -6307,7 +6391,10 @@ impl Checker {
                 // `a? = b` changes `a` itself, also when it holds an object.
                 let whole = matches!(target.kind, ExprKind::Name(_));
                 let is_class = !whole
-                    && self.expr(&mut probe, None)?.optional_inner().is_some_and(|t| matches!(t, Type::Class(_)));
+                    && self
+                        .expr(&mut probe, None)?
+                        .optional_inner()
+                        .is_some_and(|t| matches!(t, Type::Class(_)) || t.pointer_info().is_some());
                 self.boxed = saved_boxed;
                 if !is_class && !plain_expr(&base) {
                     return Err(Diagnostic::error(
@@ -6473,6 +6560,7 @@ impl Checker {
                 {
                     return Err(Diagnostic::error(target.span.to(value.span), "assigning a variable to itself"));
                 }
+                self.rewrite_super_member(target);
                 self.rewrite_dynamic_member(target);
                 if let Some(set) = self.set_key_path(target, *op, value)? {
                     s.kind = set.kind;
@@ -6488,7 +6576,7 @@ impl Checker {
                     s.kind = StmtKind::Expr(call);
                     return self.stmt(s);
                 }
-                let appends_to = matches!(op, AssignOp::Compound(BinOp::Add)).then(|| target.clone());
+                let appends_to = matches!(op, AssignOp::Compound(BinOp::Add | BinOp::Sub)).then(|| target.clone());
                 self.assign_target = true;
                 let whole = self.whole_target.replace(target.span);
                 let outer = self.unset.clone();
@@ -6503,8 +6591,24 @@ impl Checker {
                 if *op == AssignOp::Assign {
                     self.weak_value(target, value)?;
                 }
+                // `p += 1` moves a pointer.
+                if let (AssignOp::Compound(bop), Some((to, mutable)), Some(p)) = (&op, tt.pointer_info(), &appends_to) {
+                    let value = std::mem::replace(value, Expr::new(ExprKind::Nil, s.span));
+                    let name = match (bop, mutable) {
+                        (BinOp::Add, true) => "__tsForward",
+                        (BinOp::Add, false) => "__tsForwardConst",
+                        (_, true) => "__tsBack",
+                        (_, false) => "__tsBackConst",
+                    };
+                    let name = if to == Type::Void { format!("{name}Raw") } else { name.to_string() };
+                    let p = Expr::new(ExprKind::InOut(Box::new(p.clone())), target.span);
+                    let args = [p, value].map(|value| Arg { label: None, value }).into();
+                    s.kind = StmtKind::Expr(Expr::new(library_members::library_call(name, args, s.span), s.span));
+                    return self.stmt(s);
+                }
                 // `text += "x"` on a `Substring`, `xs[1...] += [4]`.
-                if (self.is_substring(tt) || self.is_slice(tt))
+                if matches!(op, AssignOp::Compound(BinOp::Add))
+                    && (self.is_substring(tt) || self.is_slice(tt))
                     && let Some(text) = appends_to
                 {
                     let value = std::mem::replace(value, Expr::new(ExprKind::Nil, s.span));
@@ -7302,6 +7406,9 @@ impl Checker {
             }
             _ => {
                 self.changed_in_place(e);
+                if let Some(what) = self.read_only_path(e) {
+                    return Err(Diagnostic::error(e.span, format!("cannot {verb} value: {what}")));
+                }
                 Err(Diagnostic::error(e.span, format!("cannot {verb} this expression: it is not a variable")))
             }
         }
@@ -7329,17 +7436,20 @@ impl Checker {
         if self.erasable(have, want) {
             return self.erase(e, want);
         }
+        if let Some(name) = self.super_bound(have, want) {
+            return self.as_super(e, name, want);
+        }
         if self.plain_key_path(e, want)? {
             return Ok(());
         }
         // What an optional holds, as an `any P`.
         if let (Some(x), Some(any)) = (have.optional_inner(), want.optional_inner())
-            && self.erasable(x, any)
+            && (self.erasable(x, any) || self.fitting_collection(x, any))
         {
             let span = e.span;
             let mut held = Expr::new(ExprKind::BindOptional(Box::new(e.clone())), span);
             held.ty = x;
-            self.erase(&mut held, any)?;
+            self.convert(&mut held, any)?;
             *e = Expr::new(ExprKind::OptionalEval(Box::new(held)), span);
             e.ty = want;
             return Ok(());
@@ -7385,6 +7495,9 @@ impl Checker {
         if self.fitting_function(have, want) {
             return self.fit_function(e, want);
         }
+        if self.fitting_collection(have, want) {
+            return self.fit_collection(e, want);
+        }
         if let Some(inner) = want.optional_inner() {
             if have == Type::Nil {
                 e.ty = want;
@@ -7398,6 +7511,7 @@ impl Checker {
                 || only_reads(have, inner)
                 || relabeled(have, inner)
                 || self.fitting_function(have, inner)
+                || self.fitting_collection(have, inner)
             {
                 if have != inner {
                     self.convert(e, inner)?;
@@ -7590,6 +7704,7 @@ impl Checker {
         if !self.type_params.is_empty() {
             self.rewrite_member_type(e);
         }
+        self.pointer_arguments(e);
         let ExprKind::Call { callee, args, .. } = &e.kind else {
             if let ExprKind::Name(n) = &e.kind
                 && let Some(literal) = self.magic(n, e.span)
@@ -7688,18 +7803,10 @@ impl Checker {
             };
         }
         // `[.a, .b]` for a type with a `__fromArrayLiteral` (option sets).
-        if let ExprKind::ArrayLit(elems) = &e.kind
+        if let ExprKind::ArrayLit(_) = &e.kind
             && let Some(Type::Struct(id)) = expected.map(|t| t.optional_inner().unwrap_or(t))
             && self.methods.keys().any(|(sid, n, _)| *sid == id && n.ends_with("__fromArrayLiteral"))
         {
-            if let Some(n) = self.instance_args.get(&id).and_then(|(name, _)| inline_array_count(name))
-                && elems.len() as u64 != n
-            {
-                return Err(Diagnostic::error(
-                    e.span,
-                    format!("expected {n} elements in inline array literal, but got {}", elems.len()),
-                ));
-            }
             let span = e.span;
             let lit = std::mem::replace(&mut e.kind, ExprKind::Nil);
             let base = Expr::new(ExprKind::Name(self.struct_info(id).name.clone()), span);
@@ -7710,7 +7817,7 @@ impl Checker {
             };
         }
         self.own_interpolation(e, expected);
-        self.own_literal(e, expected);
+        self.own_literal(e, expected)?;
         self.as_any_hashable(e, expected);
         let t = self.expr_inner(e, expected)?;
         self.check_effects(e)?;
@@ -7718,6 +7825,12 @@ impl Checker {
     }
 
     fn expr_inner(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<Type> {
+        if let Some(t) = self.note_resumed(e) {
+            return Ok(t);
+        }
+        if let Some(t) = self.own_or_builtin(e, expected)? {
+            return Ok(t);
+        }
         self.rewrite_key_paths(e);
         if let Some(t) = self.key_path(e, expected)? {
             return Ok(t);
@@ -7731,12 +7844,14 @@ impl Checker {
             concurrency::make_stream(e)?;
         }
         self.name_type_exprs(e)?;
+        self.rewrite_super_member(e);
         self.rewrite_dynamic_member(e);
         self.generic_base(e, expected)?;
         self.touch_default(e);
         self.rewrite_zip(e);
         self.rewrite_regex_tuple(e, expected)?;
         self.rewrite_regex_content(e)?;
+        self.expect_throwing_task(e, expected);
         self.rewrite_task(e)?;
         self.rewrite_continuation(e, expected)?;
         self.rewrite_random(e);
@@ -8112,9 +8227,16 @@ impl Checker {
                     self.unset = None;
                 }
                 let again = self.implicit.any.then(|| (**base).clone());
+                let pointer = (field == "pointee").then(|| (**base).clone());
                 let bt = self.expr(base, None);
                 self.unset = outer;
                 let bt = bt?;
+                if let Some(pointer) = pointer
+                    && self.is_owned_slots(bt)
+                {
+                    *e = slots::owned_place(pointer, Expr::new(ExprKind::Int(0), e.span), e.span);
+                    return self.expr(e, expected);
+                }
                 if field == "lazy"
                     && self.generic_funcs.contains_key("__tsLazy")
                     && (builtin_element(bt).is_some()
@@ -8642,6 +8764,7 @@ impl Checker {
                             && (kind != CastKind::AsForced
                                 || t.is_collection()
                                 || of_pattern
+                                || self.says_as_any && !stdlib::is_library(e.span)
                                 || t.is_numeric() && self.has_json_numbers())
                             && t.optional_inner().is_none())
                 {
@@ -8984,10 +9107,16 @@ impl Checker {
                     e.ty = Type::Bool;
                     return Ok(Type::Bool);
                 }
+                if let Some(made) = pointer_order(op, (l, lt), (r, rt), e.span) {
+                    e.kind = made;
+                    let t = self.expr(e, expected);
+                    strip_checked(e);
+                    return t;
+                }
                 // Pointer arithmetic and identity.
-                if let Some((pt, _)) = lt.pointer_info() {
+                if lt.pointer_info().is_some() {
                     let t = match op {
-                        BinOp::Add | BinOp::Sub if rt == Type::Int && pt != Type::Void => lt,
+                        BinOp::Add | BinOp::Sub if rt == Type::Int => lt,
                         BinOp::Eq | BinOp::Ne if rt == lt => Type::Bool,
                         _ => {
                             return Err(Diagnostic::error(
@@ -9275,7 +9404,14 @@ impl Checker {
             }
             ExprKind::Subscript(base, index) => {
                 let hint = self.keys_of_index(base, index);
+                let pointer = self.generic_types.contains_key(slots::OWNED).then(|| (**base).clone());
                 let bt = self.unwrapped(base, hint)?;
+                if let Some(pointer) = pointer
+                    && self.is_owned_slots(bt)
+                {
+                    *e = slots::owned_place(pointer, (**index).clone(), e.span);
+                    return self.expr(e, expected);
+                }
                 if let Some(t) = self.extension_subscript(e)? {
                     return Ok(t);
                 }
@@ -9499,6 +9635,12 @@ impl Checker {
             *callee = Callee::Name("__tsRawAllocate".into(), *at);
             return self.call(e, expected).map(Some);
         }
+        // `UnsafePointer<Int>(p)`
+        if let Callee::Type(TypeRef { kind: TypeRefKind::Generic(n, _), .. }) = callee
+            && matches!(n.as_str(), "UnsafeMutablePointer" | "UnsafePointer")
+        {
+            *callee = Callee::Name(n.clone(), span);
+        }
         let (pt, name) = match callee {
             Callee::Method(recv, name, _) => {
                 let ExprKind::TypeExpr(tr) = &recv.kind else { return Ok(None) };
@@ -9506,7 +9648,12 @@ impl Checker {
                 if !matches!(n.as_str(), "UnsafeMutablePointer" | "UnsafePointer") {
                     return Ok(None);
                 }
-                (self.resolve_value_type(&tr.clone())?, name.clone())
+                let t = self.resolve_value_type(&tr.clone())?;
+                if self.slots_of(t).is_some() || self.is_owned_slots(t) {
+                    recv.kind = ExprKind::Name(t.to_string());
+                    return self.call(e, expected).map(Some);
+                }
+                (t, name.clone())
             }
             Callee::ImplicitMember(name, _) => match expected.map(|t| t.optional_inner().unwrap_or(t)) {
                 Some(t @ Type::Pointer(_)) => (t, name.clone()),
@@ -9537,7 +9684,16 @@ impl Checker {
                     args[0].label = None;
                     return self.call(e, expected).map(Some);
                 }
+                let given = args[0].value.clone();
                 let at = self.expr(&mut args[0].value, None)?;
+                if let Some(of) = self.slots_of(at)
+                    && stdlib::is_library(span)
+                {
+                    let f = if of { "__tsMutableSlotsAddress" } else { "__tsSlotsAddress" };
+                    *callee = Callee::Name(f.into(), span);
+                    args[0] = Arg { label: None, value: given };
+                    return self.call(e, expected).map(Some);
+                }
                 let from_mutable = match at.pointer_info() {
                     Some((Type::Void, m)) => m,
                     // A typed pointer's memory, as C sees it.
@@ -9562,7 +9718,19 @@ impl Checker {
                 let mutable = n == "UnsafeMutablePointer";
                 let label = if mutable { Some("mutating") } else { None };
                 expect_args(n, args, &[label], span)?;
+                let given = args[0].value.clone();
                 let at = self.expr(&mut args[0].value, None)?;
+                if self.is_owned_slots(at) {
+                    args[0].value = given;
+                    *n = slots::OWNED.into();
+                    return self.call(e, expected).map(Some);
+                }
+                if let Some(of) = self.slots_of(at) {
+                    let label = if of && !mutable { Some(slots::OF.to_string()) } else { args[0].label.take() };
+                    args[0] = Arg { label, value: given };
+                    *n = slots::slots_name(n).into();
+                    return self.call(e, expected).map(Some);
+                }
                 let Some((p, m)) = at.pointer_info() else {
                     return Err(Diagnostic::error(
                         args[0].value.span,
@@ -9592,9 +9760,10 @@ impl Checker {
     /// Replaces `Stack<Int>` in `Stack<Int>.make()` with the instance's name.
     fn name_type_exprs(&mut self, e: &mut Expr) -> Result<()> {
         // `UnsafeMutablePointer<T>.allocate(...)` is a built-in call.
-        if let ExprKind::Call { callee: Callee::Method(recv, ..), .. } = &e.kind
+        if let ExprKind::Call { callee: Callee::Method(recv, m, _), .. } = &e.kind
             && matches!(&recv.kind, ExprKind::TypeExpr(TypeRef { kind: TypeRefKind::Generic(n, _), .. })
-                if n == "UnsafeMutablePointer" || n == "UnsafePointer")
+                if matches!(n.as_str(), "UnsafeMutablePointer" | "UnsafePointer")
+                    && (m == "allocate" || !self.extended_builtins.contains(n)))
         {
             return Ok(());
         }
@@ -9637,11 +9806,27 @@ impl Checker {
         matches!(t, Type::Struct(id) if self.struct_info(id).name == "Unicode.Scalar")
     }
 
+    /// `Unicode.Scalar(65)` where no optional can be.
+    fn small_scalar_call(&self, arg: &mut Expr) {
+        if let ExprKind::Call { callee, args, .. } = &mut arg.kind
+            && match callee {
+                Callee::Name(n, _) => (n == "Unicode.Scalar" || n == "UnicodeScalar") && self.lookup(n).is_none(),
+                Callee::Method(base, m, _) => {
+                    m == "Scalar" && matches!(&base.kind, ExprKind::Name(n) if n == "Unicode")
+                }
+                _ => false,
+            }
+        {
+            small_scalar(args);
+        }
+    }
+
     /// `Character(scalar)`: the scalar's text (its `description`).
     fn scalar_text(&mut self, arg: &mut Expr) {
         if matches!(arg.kind, ExprKind::Str(_) | ExprKind::Closure(_)) {
             return;
         }
+        self.small_scalar_call(arg);
         let is_scalar = matches!(self.expr(&mut arg.clone(), None),
             Ok(Type::Struct(id)) if self.struct_info(id).name == "Unicode.Scalar");
         if is_scalar {
@@ -9665,13 +9850,18 @@ impl Checker {
         }
     }
 
-    fn bytes_call(&mut self, e: &mut Expr) -> Result<bool> {
+    fn bytes_call(&mut self, e: &mut Expr, expected: Option<Type>) -> Result<bool> {
         let ExprKind::Call { callee: Callee::Name(n, nspan), args, target } = &mut e.kind else { return Ok(false) };
         let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
         // `Unicode.Scalar(v)`: failable except from a `UInt8` (prelude
         // overloads of `__tsScalar`).
         if (n == "Unicode.Scalar" || n == "UnicodeScalar") && labels == [None] && self.lookup(n).is_none() {
             *n = "__tsScalar".into();
+            // `Character(Unicode.Scalar(65))`: where no optional can be, a
+            // small number is a `UInt8`.
+            if expected.is_some_and(|t| t.optional_inner().is_none() && !has_unknown(t)) {
+                small_scalar(args);
+            }
             *target = CallTarget::Unresolved;
             return Ok(true);
         }
@@ -9684,14 +9874,32 @@ impl Checker {
         if n != "String" || labels != [Some("decoding"), Some("as")] {
             return Ok(false);
         }
-        let utf8 = matches!(&args[1].value.kind, ExprKind::Member(b, m, _)
-            if m == "self" && matches!(&b.kind, ExprKind::Name(u) if u == "UTF8"));
-        if !utf8 {
-            return Err(Diagnostic::error(args[1].value.span, "only 'UTF8.self' is supported here"));
-        }
+        let coding = match &args[1].value.kind {
+            ExprKind::Member(b, m, _) if m == "self" => match &b.kind {
+                ExprKind::Name(u) => u.strip_prefix("Unicode.").unwrap_or(u),
+                // `Unicode.UTF8`
+                ExprKind::Member(unicode, u, _) if matches!(&unicode.kind, ExprKind::Name(n) if n == "Unicode") => u,
+                _ => "",
+            },
+            _ => "",
+        };
+        let wide = match coding {
+            "UTF8" => None,
+            "UTF16" => Some("__tsStringOfUTF16"),
+            "UTF32" => Some("__tsStringOfUTF32"),
+            _ => {
+                let message = "only 'UTF8.self', 'UTF16.self' and 'UTF32.self' are supported here";
+                return Err(Diagnostic::error(args[1].value.span, message));
+            }
+        };
         let span = *nspan;
         args.truncate(1);
         args[0].label = None;
+        if let Some(decode) = wide {
+            *n = decode.into();
+            *target = CallTarget::Unresolved;
+            return Ok(true);
+        }
         let bytes = Type::array(Type::UInt8);
         // Checked on a copy: the call checks the argument again.
         let t = self.expr(&mut args[0].value.clone(), Some(bytes))?;
@@ -9802,7 +10010,7 @@ impl Checker {
         if self.foundation {
             stdlib::foundation_call(e)?;
         }
-        if self.bytes_call(e)? {
+        if self.bytes_call(e, expected)? {
             return self.call(e, expected);
         }
         // `String.Index(utf16Offset: 3, in: s)`
@@ -10061,7 +10269,7 @@ impl Checker {
                 // A sequence's other methods (`map`, `filter`, `reversed`,
                 // ...) are an array's, on its elements.
                 if (SEQUENCE_METHODS.contains(&name.as_str()) || ARRAY_SEQUENCE_METHODS.contains(&name.as_str()))
-                    && self.is_sequence(recv, Some(name), args.first().is_some_and(|a| self.is_closure(&a.value)))
+                    && self.is_sequence(recv, Some((name, args)))
                     && !(substring_test && self.expr(&mut (**recv).clone(), None).is_ok_and(|t| self.is_substring(t)))
                 {
                     let labels: Vec<Option<&str>> = args.iter().map(|a| a.label.as_deref()).collect();
@@ -10663,6 +10871,10 @@ impl Checker {
                 return Ok(r);
             }
             Callee::Type(tr) => {
+                if unbound::is_partly_given(tr) {
+                    self.partly_given(e)?;
+                    return self.expr(e, expected);
+                }
                 let t = self.resolve_value_type(tr)?;
                 if let Type::Struct(id) | Type::Class(id) | Type::Enum(id) = t {
                     let n = self.struct_info(id).name.clone();
@@ -10708,6 +10920,14 @@ impl Checker {
                 if t.optional_inner().is_some() && matches!(&args[..], [a] if a.label.is_none()) {
                     *callee = Callee::Name("__tsOptional".into(), tr.span);
                     return self.call(e, Some(t));
+                }
+                // `Point(x: 1, y: 2)` of a tuple type.
+                if t.tuple_elems().is_some_and(|all| all.len() == args.len() && args.len() > 1) {
+                    let ty = tr.clone();
+                    let all = std::mem::take(args).into_iter().map(|a| (a.label, a.value)).collect();
+                    let value = Box::new(Expr::new(ExprKind::Tuple(all), span));
+                    *e = Expr::new(ExprKind::Cast { value, kind: CastKind::As, ty, target: Type::Unknown }, span);
+                    return self.expr(e, expected);
                 }
                 if t.array_elem().is_none() {
                     return Err(Diagnostic::error(tr.span, format!("type '{t}' has no initializers here")));
@@ -10858,6 +11078,7 @@ impl Checker {
         if name == "String"
             && self.lookup(&name).is_none()
             && matches!(args.as_slice(), [a, b, ..] if a.label.is_none() && b.label.as_deref() == Some("radix"))
+            && !self.own_radix(&args[0].value)
         {
             *callee = Callee::Name("__tsRadixString".into(), name_span);
             return self.call(e, expected);
@@ -10877,7 +11098,7 @@ impl Checker {
         let name = if collects { "Array".to_string() } else { name };
         if name == "Array" && self.lookup(&name).is_none() && args.len() == 1 && args[0].label.is_none() {
             self.range_of(expected.and_then(|t| t.without_optionals().array_elem()), &mut args[0].value);
-            if self.is_sequence(&args[0].value, None, false) {
+            if self.is_sequence(&args[0].value, None) {
                 *callee = Callee::Name("__tsCollect".into(), name_span);
                 return self.call(e, expected);
             }
@@ -10979,7 +11200,7 @@ impl Checker {
         if self.self_ctx.is_some_and(|(id, _)| {
             filters && self.filters_to_itself(Type::Struct(id))
                 || self.is_builtin_method(id, &name)
-                || self.is_sequence_method(id, &name)
+                || self.is_sequence_method(id, &name, args)
                 || self.is_library_method(id, &name)
         }) && !(matches!(name.as_str(), "min" | "max") && args.len() > 1)
         {
@@ -11111,7 +11332,15 @@ impl Checker {
                 *callee = Callee::Method(Box::new(base), FAILABLE.into(), name_span);
                 return self.call(e, expected);
             }
-            self.fill_member_defaults(id, &real, args, &mut labels);
+            // `S()` is the initializer that a struct has by itself before
+            // one whose arguments can all be left out.
+            let plain = args.is_empty()
+                && keeps_memberwise
+                && !info.is_enum
+                && info.fields.iter().all(|f| f.has_default || f.mutable && f.ty.optional_inner().is_some());
+            if !plain {
+                self.fill_member_defaults(id, &real, args, &mut labels);
+            }
             self.opens_init = !dynamic && !direct;
             let generic = self.generic_init_call(id, args, &labels, expected, span);
             self.opens_init = false;
@@ -11982,6 +12211,8 @@ impl Checker {
             || only_reads(have, want)
             || relabeled(have, want)
             || self.fitting_function(have, want)
+            || self.fitting_collection(have, want)
+            || self.super_bound(have, want).is_some()
         {
             return true;
         }
@@ -11989,7 +12220,9 @@ impl Checker {
             Some(inner) => {
                 have == Type::Nil
                     || self.convertible(have, inner)
-                    || have.optional_inner().is_some_and(|x| self.erasable(x, inner))
+                    || have
+                        .optional_inner()
+                        .is_some_and(|x| self.erasable(x, inner) || self.fitting_collection(x, inner))
             }
             None => false,
         }
@@ -13206,7 +13439,8 @@ impl Checker {
     /// Whether `e` is a value of a user `Sequence` type (without a method
     /// named `method`), found by checking a copy of it when that is harmless.
     /// (`{ ... }` is not for the `contains(_:)` of a range or a set.)
-    fn is_sequence(&mut self, e: &Expr, method: Option<&String>, closure: bool) -> bool {
+    /// (For a call of `method` with `args`: that is not a method of its own.)
+    fn is_sequence(&mut self, e: &Expr, method: Option<(&String, &[Arg])>) -> bool {
         if !plain_expr(e) {
             return false;
         }
@@ -13215,7 +13449,7 @@ impl Checker {
         let Ok(Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
             return t.is_ok_and(|t| self.any_sequence(t));
         };
-        self.sequence_iterator(id).is_some() && method.is_none_or(|m| !self.names_method(id, m, closure))
+        self.sequence_iterator(id).is_some() && method.is_none_or(|(m, args)| !self.has_method_for(id, m, args))
     }
 
     /// Whether `t` is an `any Collection<Int>` or the like.
@@ -13269,13 +13503,64 @@ impl Checker {
     }
 
     /// Whether the sequence `id` gets the method `name` from an array.
-    fn is_sequence_method(&self, id: StructId, name: &str) -> bool {
+    fn is_sequence_method(&self, id: StructId, name: &str, args: &[Arg]) -> bool {
         (SEQUENCE_METHODS.contains(&name) || ARRAY_SEQUENCE_METHODS.contains(&name))
             && self.sequence_iterator(id).is_some()
-            && !self.names_method(id, name, false)
+            && !self.has_method_for(id, name, args)
             || concurrency::PIPE_METHODS.contains(&name)
                 && self.sequence_throws(id).is_some()
                 && !self.names_method(id, name, false)
+    }
+
+    /// Whether `String(e, radix: n)` is an initializer of the program's own,
+    /// for other values than integers.
+    fn own_radix(&mut self, e: &Expr) -> bool {
+        let Some(id) = self.member_owner(Type::String) else { return false };
+        let radix =
+            |k: &MethodKey| k.0 == id && k.1 == "init" && matches!(k.2.as_slice(), [None, Some(l)] if l == "radix");
+        self.methods.keys().any(radix) && !self.expr(&mut e.clone(), None).is_ok_and(Type::is_integer)
+    }
+
+    /// Whether `id` has a method `name` of its own that the labels (and
+    /// closures) in `args` fit.
+    fn has_method_for(&self, id: StructId, name: &str, args: &[Arg]) -> bool {
+        if !self.names_method(id, name, args.first().is_some_and(|a| self.is_closure(&a.value))) {
+            return false;
+        }
+        // (A parameter's label, if it has a default value, and if it may
+        // take a closure.)
+        let fits = |params: Vec<(&Option<String>, bool, bool)>| {
+            let mut left = args.iter().peekable();
+            let all = params.into_iter().all(|(label, default, closure)| {
+                let fits = left.next_if(|a| match self.is_closure(&a.value) {
+                    true => closure && (a.label.is_none() || a.label == *label),
+                    false => a.label == *label,
+                });
+                fits.is_some() || default
+            });
+            all && left.next().is_none()
+        };
+        let own = |k: &MethodKey| k.0 == id && k.1 == name;
+        let plain = self.methods.iter().filter(|(k, _)| own(k)).any(|(_, m)| {
+            let params = m.labels.iter().zip(&m.params).enumerate();
+            fits(
+                params
+                    .map(|(i, (l, t))| {
+                        let other = t.is_numeric() || matches!(t, Type::String | Type::Bool);
+                        (
+                            l,
+                            m.defaults.get(i).is_some_and(Option::is_some),
+                            !other && !t.to_string().contains("KeyPath<"),
+                        )
+                    })
+                    .collect(),
+            )
+        });
+        plain
+            || self.generic_methods.iter().filter(|(k, _)| own(k)).any(|(_, (decl, _))| {
+                let path = |t: &TypeRef| matches!(&t.kind, TypeRefKind::Generic(n, _) if n.ends_with("KeyPath"));
+                fits(decl.params.iter().map(|p| (&p.label, p.default.is_some(), !path(&p.ty))).collect())
+            })
     }
 
     /// Whether `id` has a method `name` of its own, which may take a closure.
@@ -13296,7 +13581,7 @@ impl Checker {
     /// Whether `e` is a sequence of characters other than an array or a
     /// string.
     fn gives_characters(&mut self, e: &Expr) -> bool {
-        if !self.is_sequence(e, None, false) {
+        if !self.is_sequence(e, None) {
             return false;
         }
         let Ok(t) = self.expr(&mut e.clone(), None) else { return false };
@@ -13521,6 +13806,9 @@ impl Checker {
                     [a] if a.label.is_none() || a.label.as_deref() == Some("describing") => {
                         if a.label.is_none() && self.gives_characters(&a.value) {
                             collect_sequence(&mut a.value);
+                        }
+                        if a.label.is_none() {
+                            self.small_scalar_call(&mut a.value);
                         }
                         self.value(&mut a.value, None)?;
                         self.substring_text(&mut a.value)?;
@@ -14057,6 +14345,8 @@ fn calls_method(e: &Expr) -> bool {
         ExprKind::Paren(i) | ExprKind::Unary(_, i) => calls_method(i),
         ExprKind::Binary(_, l, r) => calls_method(l) || calls_method(r),
         ExprKind::Call { callee: Callee::Method(..), args, .. } => !args.is_empty(),
+        // (Of `self`.)
+        ExprKind::Call { callee: Callee::Name(n, _), args, .. } => n == "reduce" && args.len() == 2,
         _ => false,
     }
 }
@@ -14149,6 +14439,12 @@ fn names_with_defaults(items: &[Item]) -> HashSet<String> {
     out
 }
 
+/// Whether the parameters from `start` on all have a default value or an
+/// argument with their label in `args`.
+fn rest_given(labels: &[Option<String>], defaults: &[Option<Expr>], start: usize, args: &[Arg]) -> bool {
+    (start..labels.len()).all(|j| defaults[j].is_some() || args.iter().any(|a| a.label == labels[j]))
+}
+
 /// Inserts default values for the parameters a call leaves out, if the
 /// call's labels then match `labels`. Returns whether it did.
 fn fill_defaults(
@@ -14176,18 +14472,23 @@ fn fill_defaults(
             packs.push((i, taken));
             plan.push(None);
         } else if defaults[i].is_some()
-            && passing.get(i) == Some(&Passing::Data)
+            && matches!(passing.get(i), Some(Passing::Data | Passing::Autoclosure))
             && args.get(next).is_some_and(is_trailing_closure)
         {
             // A closure is for one of the parameters after it.
+            plan.push(None);
+        } else if defaults[i].is_some()
+            && args.get(next).is_some_and(is_trailing_closure)
+            && !rest_given(labels, defaults, i + 1, &args[next + 1..])
+        {
+            // One of them needs it.
             plan.push(None);
         } else if next < args.len() && args[next].label == *l {
             plan.push(Some(next));
             next += 1;
         } else if next < args.len()
             && is_trailing_closure(&args[next])
-            && (i + 1..labels.len())
-                .all(|j| defaults[j].is_some() || args[next + 1..].iter().any(|a| a.label == labels[j]))
+            && rest_given(labels, defaults, i + 1, &args[next + 1..])
         {
             // `t.keep { ... }` for `keep(where:)`.
             args[next].label.clone_from(l);
@@ -14459,7 +14760,15 @@ fn unify(
         TypeRefKind::Generic(n, args) if args.len() == 1 && (n == "UnsafePointer" || n == "UnsafeMutablePointer") => {
             match t.pointer_info() {
                 Some((t, _)) => unify(&args[0], t, names, bound, span, inst),
-                None => Ok(()),
+                None => match t {
+                    Type::Struct(id) => match inst.get(&id) {
+                        Some((n, ts)) if n == "__MutableSlots" || n == "__Slots" || n == slots::OWNED => {
+                            unify(&args[0], ts[0], names, bound, span, inst)
+                        }
+                        _ => Ok(()),
+                    },
+                    _ => Ok(()),
+                },
             }
         }
         TypeRefKind::Generic(..) | TypeRefKind::Member(..) => match t {
@@ -15079,11 +15388,6 @@ fn allow_slice(e: &mut Expr) {
     {
         *n = format!("{SLICE_INDEX}Ok");
     }
-}
-
-/// `N`, for the library's `__InlineArrayN` (`InlineArray<N, Element>`).
-fn inline_array_count(name: &str) -> Option<u64> {
-    name.strip_prefix("__InlineArray")?.parse().ok()
 }
 
 /// The values of the branches of an `if` or `switch` that is all of a body

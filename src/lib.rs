@@ -5,6 +5,7 @@ pub mod ast;
 pub mod build_cache;
 mod captured;
 pub mod cheader;
+pub mod class_bounds;
 mod closure_types;
 pub mod codegen_c;
 pub mod conditional;
@@ -25,6 +26,7 @@ mod module_names;
 pub mod modules;
 #[cfg(feature = "cranelift")]
 pub mod native;
+pub mod nested_protocols;
 pub mod noalloc;
 pub mod ns_errors;
 mod observers;
@@ -41,10 +43,13 @@ pub mod sema;
 pub mod semver;
 pub mod sha256;
 pub mod tar;
+pub mod testing;
 pub mod token_rules;
+pub mod tuple_properties;
 pub mod unavailable;
 pub mod unicode;
 pub mod unsafety;
+pub mod value_generics;
 pub mod wasm;
 mod wrappers;
 mod yields;
@@ -151,71 +156,15 @@ pub fn test_module(
     let mut file = diag::SourceFile::concat(files.clone());
     file.set_modules(modules);
     file.conditions = conditions.clone();
-    let tests = lexer::lex_files(&file)
+    let program = lexer::lex_files(&file)
         .and_then(|t| parser::parse_source(t, Some(std::rc::Rc::new(file.clone()))))
-        .map_err(|d| file.render(&d))?
-        .tests;
-    files.push(("<test runner>/main.swift".into(), test_runner(&tests)));
+        .map_err(|d| file.render(&d))?;
+    let tests = program.tests;
+    files.push(("<test runner>/main.swift".into(), testing::main_file(&tests, program.test_uses)));
     let mut file = diag::SourceFile::concat(files);
     file.set_modules(modules);
     file.conditions = conditions.clone();
     Ok((file, tests.len()))
-}
-
-/// The first part of a test run's `main.swift`.
-pub(crate) const TEST_RUNNER: &str = r#"var __tsIssues = 0
-var __tsTestIssues = 0
-var __tsFailed = 0
-var __tsCurrent = ""
-func __tsExpect(_ ok: Bool, _ what: String, _ loc: String) {
-    if !ok {
-        __tsIssues += 1
-        __tsTestIssues += 1
-        print("✘ Test \(__tsCurrent) recorded an issue at \(loc): Expectation failed: \(what)")
-    }
-}
-func __tsIssueCount(_ n: Int) -> String {
-    return n == 1 ? "1 issue" : "\(n) issues"
-}
-func __tsStart(_ name: String) {
-    __tsCurrent = name
-    __tsTestIssues = 0
-}
-func __tsFinish() {
-    if __tsTestIssues == 0 {
-        print("✔ Test \(__tsCurrent) passed.")
-    } else {
-        __tsFailed += 1
-        print("✘ Test \(__tsCurrent) failed with \(__tsIssueCount(__tsTestIssues)).")
-    }
-}
-print("◇ Test run started.")
-"#;
-
-fn test_runner(tests: &[ast::TestDecl]) -> String {
-    let mut s = String::from(TEST_RUNNER);
-    for t in tests {
-        let name = match &t.display {
-            Some(d) => format!("\\\"{}\\\"", d.replace('\\', "\\\\").replace('"', "\\\"")),
-            None => format!("{}()", t.func),
-        };
-        s.push_str(&format!("__tsStart(\"{name}\")\n"));
-        if t.throws {
-            s.push_str(&format!(
-                "do {{\n    try {}()\n}} catch {{\n    __tsIssues += 1\n    __tsTestIssues += 1\n    print(\"✘ Test \\(__tsCurrent) recorded an issue: Caught error: \\(error)\")\n}}\n",
-                t.func
-            ));
-        } else {
-            s.push_str(&format!("{}()\n", t.func));
-        }
-        s.push_str("__tsFinish()\n");
-    }
-    let n = tests.len();
-    let with = if n == 1 { "1 test".to_string() } else { format!("{n} tests") };
-    s.push_str(&format!(
-        "if __tsFailed == 0 {{\n    print(\"✔ Test run with {with} passed.\")\n}} else {{\n    print(\"✘ Test run with {with} failed with \\(__tsIssueCount(__tsIssues)).\")\n}}\n"
-    ));
-    s
 }
 
 /// Runs the front end on the source of a runtime library, which may use

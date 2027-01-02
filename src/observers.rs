@@ -15,6 +15,22 @@ pub enum Owner {
     Type,
     /// An inherited property.
     Super,
+    /// A variable with a property wrapper: the stored value is called as
+    /// `marker` says, until `wrappers` puts the wrapper's there.
+    Wrapped,
+}
+
+impl Owner {
+    fn stored(self, name: &str) -> String {
+        match self {
+            Owner::Wrapped => marker(name),
+            _ => format!("${name}"),
+        }
+    }
+}
+
+pub fn marker(name: &str) -> String {
+    format!("$wrapped_{name}")
 }
 
 /// Whether `tokens` use the name `name`.
@@ -45,7 +61,7 @@ pub fn accessors(block: &[Token], name: &str, at: Span, of: Owner) -> Result<Vec
                 *n = match n.as_str() {
                     "ts_new" => "$new".into(),
                     "ts_old" => "$old".into(),
-                    "ts_stored" => format!("${name}"),
+                    "ts_stored" => of.stored(name),
                     "ts_name" => name.to_string(),
                     _ => continue,
                 };
@@ -198,10 +214,10 @@ fn stored_names(body: &[Token], name: &str, of: Owner, out: &mut Vec<Token>) {
             Tok::Ident(n) if n == name => {
                 let label = matches!(before, Some(Tok::LParen | Tok::Comma))
                     && matches!(body.get(i + 1), Some(Token { tok: Tok::Colon, .. }));
-                let member =
-                    matches!(before, Some(Tok::Dot)) && !(of == Owner::Type && i > 1 && body[i - 2].tok == Tok::SelfKw);
+                let member = matches!(before, Some(Tok::Dot))
+                    && !(matches!(of, Owner::Type | Owner::Wrapped) && i > 1 && body[i - 2].tok == Tok::SelfKw);
                 if !label && !member {
-                    *n = format!("${name}");
+                    *n = of.stored(name);
                 }
             }
             _ => {}

@@ -36,6 +36,9 @@ func withBounds(_ f: FuncDecl, _ bounds: Chosen) -> FuncDecl {
 extension Checker {
     // `any P<Int> & Q`: `same` says what associated types are.
     mutating func constrainedType(_ ps: [String], _ places: [Int], _ same: [AssocReq]) throws -> Ty {
+        if let t = try anySequence(ps, same) {
+            return t
+        }
         let plain = try existentialType(ps, places)
         if same.isEmpty {
             return plain

@@ -683,7 +683,10 @@ pub(super) fn lock_actors(program: &mut Program, cx: &mut Checker) {
         for f in functions(item) {
             locker.block(&mut f.body);
             let Some((id, _)) = locker.cx.all_sigs.get(&f.symbol).and_then(|s| s.owner) else { continue };
-            let isolated = matches!(f.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter)
+            // (A task that an initializer starts waits for it only if that one
+            // can be on the actor.)
+            let isolated = (matches!(f.kind, FuncKind::Normal | FuncKind::Getter | FuncKind::Setter)
+                || f.kind == FuncKind::Init && f.is_async)
                 && !locker.cx.nonisolated.contains(&f.symbol);
             if isolated && locker.cx.struct_info(id).is_actor {
                 on_actor(&mut f.body, Type::Class(id), f.name_span);

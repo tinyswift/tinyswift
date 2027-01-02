@@ -92,6 +92,9 @@ impl Checker {
 
     /// `any P<Int> & Q`: `same` says what associated types are.
     pub(super) fn constrained_type(&mut self, protos: &[(String, Span)], same: &[AssocReq]) -> Result<Type> {
+        if let Some(t) = self.any_of_sequence(protos, same)? {
+            return Ok(t);
+        }
         if same.is_empty() {
             return self.existential_type(protos);
         }

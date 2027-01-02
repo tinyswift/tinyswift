@@ -125,8 +125,13 @@ impl Checker {
         let held = from.optional_inner().unwrap_or(from);
         let is_any = matches!(held, Type::Existential(_));
         if is_any && held == from {
-            // In generic code, `to` may be a type that no such value has.
-            let never = !self.type_params.is_empty()
+            // In generic code, `to` may be a type that no such value has, and
+            // elsewhere a class of which only subclasses conform.
+            let count = self.structs.len() as u32;
+            let above = matches!(to, Type::Class(c) if (0..count).map(StructId).any(|s| {
+                s != c && self.is_subclass(s, c) && self.erasable(self.nominal_type(s), from)
+            }));
+            let never = (above || !self.type_params.is_empty())
                 && !matches!(to, Type::Existential(_))
                 && to.optional_inner().is_none()
                 && !from.existential_protos().is_some_and(|ps| ps.is_empty())

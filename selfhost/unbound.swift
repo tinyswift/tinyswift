@@ -8,6 +8,21 @@ struct Unbound {
     var parameters: [String] = []
 }
 
+func isOpenType(_ t: TypeRef) -> Bool {
+    if case .name(placeholderType) = t.kind {
+        return true
+    }
+    return false
+}
+
+// Whether `t` has `_` for one of its type arguments.
+func isPartlyGiven(_ t: TypeRef) -> Bool {
+    if case .generic(_, let args) = t.kind {
+        return args.contains(where: isOpenType)
+    }
+    return false
+}
+
 extension Checker {
     // The names of the generic parameters of `name`, if that is a generic
     // type which needs its type arguments here.
@@ -29,6 +44,11 @@ extension Checker {
     func opened(_ t: TypeRef, _ out: inout Unbound) -> TypeRef {
         var kind = t.kind
         switch t.kind {
+        case .name(placeholderType):
+            let name = "$T\(out.names.count)"
+            out.names.append(name)
+            out.parameters.append("_")
+            return TypeRef.name(name).placed(t.at, end: t.end)
         case .name(let n):
             var args: [TypeRef] = []
             for p in unboundParameters(n) {
@@ -80,7 +100,7 @@ extension Checker {
         }
         var value = e
         let inner = insideOptional(t)
-        if case .name(let n) = inner.kind {
+        if let n = openName(inner) {
             // `.a(1)` is `G.a(1)`, and `[1, 2]` for a set `Set([1, 2])`.
             let base = Expr.name(n).placed(inner.at, end: inner.end)
             switch e.kind {
@@ -105,6 +125,12 @@ extension Checker {
                 break
             }
         }
+        // `let x: Pair<Int8, _> = Pair(a: 1, b: "x")`
+        if case .generic(let n, _) = inner.kind, openName(inner) == nil, isGeneric(n), isPartlyGiven(inner),
+            case .call(.name(n), let args) = e.kind
+        {
+            value = Expr(kind: .call(.type(inner), args), at: e.at, nameAt: e.nameAt, end: e.end)
+        }
         var found = try self.value(value, nil)
         // `let b: Base = Derived()`
         if case .generic(let name, _) = insideOptional(pattern).kind,
@@ -127,6 +153,60 @@ extension Checker {
             map.append((n, written(t)))
         }
         return (replacedNames(pattern, map), value)
+    }
+
+    // `Pair<Int8, _>(a: 1, b: "x")` as `Pair(a: 1, b: "x")`, which finds the
+    // type arguments that are given in `toldArguments`. What is not of the
+    // program, `Dictionary<String, _>(...)`, is cast to the type.
+    mutating func partlyGiven(_ t: TypeRef, _ args: [Arg], _ expected: Ty?) throws -> Ty? {
+        let name: String
+        let types: [TypeRef]
+        switch t.kind {
+        case .generic(let n, let all):
+            name = n
+            types = all
+        case .dict(let k, let v):
+            name = "Dictionary"
+            types = [k, v]
+        default:
+            return nil
+        }
+        if !types.contains(where: isOpenType) {
+            return nil
+        }
+        if !isGeneric(name) {
+            let made = Expr.call(.name(name), args).placed(t.at, end: t.end)
+            return try replaced(.cast(made, "as", t), expected)
+        }
+        var known: [Ty?] = []
+        for a in types {
+            let given: Ty? = isOpenType(a) ? nil : try resolveValue(a)
+            known.append(given)
+        }
+        toldArguments = (name, known)
+        // (On the side: what it notes is of this call, not of the one made.)
+        var trial = self
+        let made = try trial.inferGenericInit(name, args, args.map { $0.label }, nil)
+        let given = trial.typeMembers[made]?.params ?? [:]
+        let all = (genericDecl(name)?.generics ?? []).map { written(given[$0.name] ?? .unknown) }
+        return try redirect(.type(TypeRef.generic(name, all).placed(t.at, end: t.end)), args, expected)
+    }
+
+    // The generic type that `t` is, if it says none of its type arguments.
+    func openName(_ t: TypeRef) -> String? {
+        switch t.kind {
+        case .name(let n):
+            return n
+        case .generic(let n, let args):
+            for a in args {
+                guard case .name(placeholderType) = a.kind else {
+                    return nil
+                }
+            }
+            return n
+        default:
+            return nil
+        }
     }
 
     func insideOptional(_ t: TypeRef) -> TypeRef {

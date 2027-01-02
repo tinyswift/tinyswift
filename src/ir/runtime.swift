@@ -2552,18 +2552,12 @@ func _coEnter(_ co: Int) {
     _freeState(co, 64)
 }
 
-/// Starts a task, which runs at once until it finishes or first suspends;
-/// but if the caller is changing a variable that the task may use (`busy`),
-/// or holds a mutex, only when the caller suspends or finishes.
+/// Starts a task, which runs when the caller suspends or finishes.
 func _tsCoSpawn(_ function: Int, _ argument: Int, _ parallel: Bool, _ busy: Int) {
     let co = _allocState(64)
     _setWord(co + 24, function)
     _setWord(co + 32, argument)
-    if busy != 0 || _word(_coHeld()) > 0 {
-        _coPush(co)
-    } else {
-        _coEnter(co)
-    }
+    _coPush(co)
 }
 
 func _tsCoHold(_ lock: Int) { _setWord(_coHeld(), _word(_coHeld()) + 1) }
@@ -2853,7 +2847,19 @@ func _tsCoYield() -> Int {
     }
     let co = _coCurrent()
     if co == _coTop() {
-        return _coRunNext(false) ? 1 : 0
+        // After all that are ready by now.
+        var ready = 0
+        var c = _word(_coHead())
+        while c != 0 {
+            ready += 1
+            c = _word(c)
+        }
+        let ran = _coRunNext(false)
+        while ready > 1 {
+            _ = _coRunNext(false)
+            ready -= 1
+        }
+        return ran ? 1 : 0
     }
     _coPush(co)
     return _coLeave()

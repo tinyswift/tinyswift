@@ -138,11 +138,16 @@ extension Checker {
             if inner != nil {
                 return heldCast(x, kind, type, e)
             }
-            // In generic code, `to` may be a type that no such value has.
+            // In generic code, `to` may be a type that no such value has, and
+            // elsewhere a class of which only subclasses conform.
             if case .existential = to {
                 return nil
             }
-            if typeParams.isEmpty || optionalInner(to) != nil || same(held, .existential([])) || erasable(to, held) {
+            var above = false
+            if isClass(to), case .named(let n) = to, !erasable(to, held) {
+                above = (structOrder + typeInstances).contains { $0 != n && isSubclass($0, n) && erasable(.named($0), held) }
+            }
+            if typeParams.isEmpty && !above || optionalInner(to) != nil || same(held, .existential([])) || erasable(to, held) {
                 return nil
             }
             return Expr(kind: .cast(asAny(x), kind, type)).placed(like: e)

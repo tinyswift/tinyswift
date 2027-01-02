@@ -1,0 +1,22 @@
+◇ Test run started.
+◇ Suite NumberTests started.
+✔ Test NumberTests.testSteps() passed.
+✔ Test NumberTests.testEqual() passed.
+✔ Test NumberTests.testErrors() passed.
+✘ Test NumberTests.testFails() recorded an issue at classes.swift:53: XCTAssertEqual failed: ("2") is not equal to ("3") - sums
+✘ Test NumberTests.testFails() recorded an issue at classes.swift:54: XCTAssertTrue failed
+✘ Test NumberTests.testFails() recorded an issue at classes.swift:55: failed - on purpose
+✘ Test NumberTests.testFails() failed with 3 issues.
+✘ Test NumberTests.testStops() recorded an issue at classes.swift:59: XCTUnwrap failed: expected non-nil value of type "Int" - no number
+✘ Test NumberTests.testStops() failed with 1 issue.
+✘ Test NumberTests.testThrows() recorded an issue: Caught error: small
+✘ Test NumberTests.testThrows() failed with 1 issue.
+➜ Test NumberTests.testSkips() skipped: "not here"
+◇ Suite WaitingTests started.
+✔ Test WaitingTests.testLater() passed.
+✔ Test WaitingTests.testExpectation() passed.
+✘ Test WaitingTests.testTooLate() recorded an issue at classes.swift:91: Asynchronous wait failed: Exceeded timeout with unfulfilled expectations: "never".
+✘ Test WaitingTests.testTooLate() failed with 1 issue.
+✘ Suite NumberTests failed with 5 issues.
+✘ Suite WaitingTests failed with 1 issue.
+✘ Test run with 10 tests in 2 suites failed with 6 issues.

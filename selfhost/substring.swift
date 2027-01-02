@@ -96,8 +96,17 @@ extension Checker {
 
     // `text += "x"` on a `Substring`, or of one to a string, or `+=` on an
     // `ArraySlice`, as a call.
+    // `p += 1` moves a pointer, as another one.
     mutating func textAssignment(_ target: Expr, _ op: String, _ value: Expr) -> Expr? {
-        guard op == "+=", let t = try? expr(target, nil) else {
+        guard op == "+=" || op == "-=", let t = try? expr(target, nil) else {
+            return nil
+        }
+        if case .pointer(let to, let mutable) = t {
+            let name = (op == "+=" ? "__tsForward" : "__tsBack") + (mutable ? "" : "Const") + (same(to, .void) ? "Raw" : "")
+            let p = Expr(kind: .inOut(target), at: target.at, nameAt: target.nameAt, end: target.end)
+            return Expr.call(.name(name), [unlabeled(p), unlabeled(value)]).placed(target.at, end: value.end)
+        }
+        if op == "-=" {
             return nil
         }
         var value = value

@@ -91,7 +91,7 @@ impl Checker {
     pub(super) fn wants_context(&self, e: &Expr) -> bool {
         let base = match &e.kind {
             ExprKind::Call { callee: Callee::Name(n, _), args, .. } => {
-                return n == crate::parser::KEY_PATH || self.differ_in_results(n, args);
+                return n == crate::parser::KEY_PATH && !key_paths::has_root(e) || self.differ_in_results(n, args);
             }
             ExprKind::Paren(x) => return self.wants_context(x),
             ExprKind::Member(base, ..) | ExprKind::Call { callee: Callee::Method(base, ..), .. } => base,
@@ -134,7 +134,11 @@ impl Checker {
                 Err(d) => failed = failed.or(Some(d)),
             }
         }
-        for f in methods.iter().filter(|f| f.kind == FuncKind::Static && f.name == member) {
+        // Those that say more about what they take come first.
+        let open = |f: &&FuncDecl| f.params.iter().filter(|p| !has_parts(&p.ty)).count();
+        let mut named: Vec<_> = methods.iter().filter(|f| f.kind == FuncKind::Static && f.name == member).collect();
+        named.sort_by_key(open);
+        for f in named {
             let mut filled = args.to_vec();
             let defaults: Vec<Option<Expr>> = f.params.iter().map(|p| p.default.clone()).collect();
             if !fill_defaults(&param_labels(f), &defaults, &param_passing(f), &mut filled) {
@@ -163,6 +167,18 @@ impl Checker {
                 .with_note(format!("write the type arguments, as in '{name}<Int>.{member}'"))
         }))
     }
+}
+
+/// Whether `t` is made of other types, as `[T]` is.
+fn has_parts(t: &TypeRef) -> bool {
+    matches!(
+        t.kind,
+        TypeRefKind::Array(_)
+            | TypeRefKind::Dict(..)
+            | TypeRefKind::Generic(..)
+            | TypeRefKind::Tuple(_)
+            | TypeRefKind::Func(..)
+    )
 }
 
 /// Whether `e` is a number that is written out with a fraction.

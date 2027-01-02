@@ -725,11 +725,17 @@ extension Checker {
                     return try replaced(Expr(kind: .cast(value, "as?", .name("__T"))), some)
                 }
             } else {
-                for s in structOrder + typeInstances where isSubclass(s, have) && erasable(.named(s), any) {
-                    throw CheckError(
-                        message:
-                        "casting to '\(display(any))' is not supported yet when the value may be a '\(display(t))', which only its subclass '\(display(.named(s)))' conforms to",
-                        at: erased.opened[n].at, end: erased.opened[n].end)
+                // The subclasses that conform, but for those of another one.
+                let all = (structOrder + typeInstances).filter { isSubclass($0, have) && erasable(.named($0), any) }
+                let firsts = all.filter { s in !all.contains { $0 != s && isSubclass(s, $0) } }
+                if !firsts.isEmpty {
+                    var made = Expr(kind: .cast(Expr(kind: .null), "as", .name("__R")))
+                    for s in firsts {
+                        let isOne = Expr(kind: .cast(value, "is", written(.named(s))))
+                        let held = Expr(kind: .cast(value, "as!", written(.named(s))))
+                        made = Expr(kind: .ternary(isOne, Expr(kind: .cast(.paren(held), "as", .name("__R"))), made))
+                    }
+                    return try replaced(made, some)
                 }
             }
         }

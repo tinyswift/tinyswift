@@ -56,6 +56,20 @@ pub struct Wrapped {
     /// The type and the initial value.
     pub ty: Vec<Token>,
     pub init: Option<Vec<Token>>,
+    /// The getter and setter that its observers make, where the value is
+    /// called as `observers::marker` says.
+    pub observers: Vec<Token>,
+    /// The wrappers after the first: `@B(1)` in `@A @B(1) var x: Int`, which
+    /// is in an `A<B<Int>>`.
+    pub inner: Vec<Inner>,
+}
+
+/// One more wrapper of a variable, as written.
+#[derive(Clone, Debug)]
+pub struct Inner {
+    pub wrapper: Wrapper,
+    pub type_args: Option<Vec<Token>>,
+    pub args: Option<Vec<Token>>,
 }
 
 /// How the variable of a wrapper starts.
@@ -726,30 +740,21 @@ impl Wrapper {
         Some(out)
     }
 
-    /// What stands for the variable `v`, which is a member of a type if
-    /// `member`, a struct's or an enum's if `in_value`.
-    pub fn make(&self, v: &Wrapped, member: bool, in_value: bool) -> Result<Made> {
-        let at = v.at;
+    /// What the generic names stand for if the value is of the type `ty`, and
+    /// this type with them, as far as they are known.
+    fn of(
+        &self,
+        ty: &[Token],
+        type_args: Option<&Vec<Token>>,
+        at: Span,
+    ) -> (HashMap<String, Vec<Token>>, Vec<Token>, bool) {
         let mut bound = HashMap::new();
-        if let Some(args) = &v.type_args {
+        if let Some(args) = type_args {
             for (g, a) in self.generics.iter().zip(split(args)) {
                 bound.insert(g.clone(), a.to_vec());
             }
         } else {
-            let plain = v.init.as_deref().filter(|_| v.ty.is_empty()).and_then(plain_type);
-            bind(&self.value.ty, plain.as_ref().unwrap_or(&v.ty), &self.generics, &mut bound);
-        }
-        // (Other types may be the same by another name.)
-        if let [ty @ .., last] = &self.value.ty[..]
-            && last.tok == Tok::Question
-            && self.generics.is_empty()
-            && ty.iter().all(|t| matches!(t.tok, Tok::Ident(_) | Tok::Question))
-            && ty.iter().map(|t| &t.tok).eq(v.ty.iter().map(|t| &t.tok))
-        {
-            let shown = v.ty.iter().map(|t| if t.tok == Tok::Question { "?" } else { word(Some(t)) });
-            let shown = crate::modules::plain(&shown.collect::<String>()).into_owned();
-            let message = format!("property type '{shown}' does not match 'wrappedValue' type '{shown}?'");
-            return Err(Diagnostic::error(v.name_span, message));
+            bind(&self.value.ty, ty, &self.generics, &mut bound);
         }
         let mut own = quote(&self.name, at);
         if self.name.contains(crate::modules::MARK) {
@@ -763,19 +768,59 @@ impl Wrapper {
             }
             out_extend(&mut own, ">", at);
         }
-        let ty = match v.ty.is_empty() {
-            false => v.ty.clone(),
+        (bound, own, known)
+    }
+
+    /// What stands for the variable `v`, which is a member of a type if
+    /// `member`, a struct's or an enum's if `in_value`.
+    pub fn make(&self, v: &Wrapped, member: bool, in_value: bool) -> Result<Made> {
+        let at = v.at;
+        let plain = v.init.as_deref().filter(|_| v.ty.is_empty()).and_then(plain_type);
+        // The type of the value, from the wrapper next to it outwards.
+        let mut value = plain.unwrap_or_else(|| v.ty.clone());
+        let mut ty = v.ty.clone();
+        let mut from_value = quote("ts__value", at);
+        let around = |own: &[Token], value: &[Token], args: Option<&Vec<Token>>| {
+            let mut out = own.to_vec();
+            out_extend(&mut out, "(wrappedValue:", at);
+            out.extend(value.iter().cloned());
+            if let Some(args) = args.filter(|a| !a.is_empty()) {
+                out_extend(&mut out, ",", at);
+                out.extend(args.iter().cloned());
+            }
+            out_extend(&mut out, ")", at);
+            out
+        };
+        for w in v.inner.iter().rev() {
+            let (bound, own, known) = w.wrapper.of(&value, w.type_args.as_ref(), at);
+            if ty.is_empty() {
+                ty = w.wrapper.filled(&w.wrapper.value.ty, &bound, &own).unwrap_or_default();
+            }
+            from_value = around(&own, &from_value, w.args.as_ref());
+            value = if known { own } else { Vec::new() };
+        }
+        let (bound, own, known) = self.of(&value, v.type_args.as_ref(), at);
+        // (Other types may be the same by another name.)
+        if let [ty @ .., last] = &self.value.ty[..]
+            && last.tok == Tok::Question
+            && self.generics.is_empty()
+            && v.inner.is_empty()
+            && ty.iter().all(|t| matches!(t.tok, Tok::Ident(_) | Tok::Question))
+            && ty.iter().map(|t| &t.tok).eq(v.ty.iter().map(|t| &t.tok))
+        {
+            let shown = v.ty.iter().map(|t| if t.tok == Tok::Question { "?" } else { word(Some(t)) });
+            let shown = crate::modules::plain(&shown.collect::<String>()).into_owned();
+            let message = format!("property type '{shown}' does not match 'wrappedValue' type '{shown}?'");
+            return Err(Diagnostic::error(v.name_span, message));
+        }
+        let ty = match ty.is_empty() {
+            false => ty,
             true => self.filled(&self.value.ty, &bound, &own).ok_or_else(|| {
                 Diagnostic::error(v.name_span, "a variable with a property wrapper needs a type annotation here")
             })?,
         };
-        let mut from_value = own.clone();
-        out_extend(&mut from_value, "(wrappedValue: ts__value", at);
-        if let Some(args) = v.args.as_ref().filter(|a| !a.is_empty()) {
-            out_extend(&mut from_value, ",", at);
-            from_value.extend(args.iter().cloned());
-        }
-        out_extend(&mut from_value, ")", at);
+        from_value = around(&own, &from_value, v.args.as_ref());
+        // (Only the outermost one may start without the value.)
         let labels: Vec<String> = v.args.as_deref().map(params).unwrap_or_default().into_iter().map(|p| p.0).collect();
         // An optional starts as `nil`.
         let optional = v.ty.last().is_some_and(|t| t.tok == Tok::Question) && !self.accepts(&labels);
@@ -833,9 +878,20 @@ impl Wrapper {
                 (true, true) => format!("nonmutating set {{ x.{what} = newValue }}"),
             };
             let mut new = quote(&format!("{{ get {{ return x.{what} }} {set} }}"), at);
+            // (Each in a chain has its own place: that says which one a
+            // change is for.)
+            let mut links = 0;
             for t in &mut new {
-                if word(Some(t)) == "x" {
-                    t.tok = Tok::Ident(format!("_{}", v.name));
+                match word(Some(t)) {
+                    "x" => {
+                        t.tok = Tok::Ident(format!("_{}", v.name));
+                        links = 0;
+                    }
+                    "wrappedValue" => {
+                        t.span = Span::new(at.start, at.end + links);
+                        links += 1;
+                    }
+                    _ => {}
                 }
             }
             out.append(&mut new);
@@ -843,7 +899,28 @@ impl Wrapper {
         declare(&mut out, v.name.clone(), v.name_span);
         out_extend(&mut out, ":", at);
         out.extend(ty);
-        accessors(&mut out, "wrappedValue", &self.value);
+        // Setting the value of an inner one sets that of the outer ones, up to
+        // one that stays the same.
+        let mut all = self.value.clone();
+        for w in &v.inner {
+            let inner = &w.wrapper.value;
+            all.settable = inner.settable && (inner.nonmutating || all.settable);
+            all.nonmutating |= inner.nonmutating;
+        }
+        let path = vec!["wrappedValue"; 1 + v.inner.len()].join(".");
+        if v.observers.is_empty() {
+            accessors(&mut out, &path, &all);
+        } else if all.settable {
+            let set = v.observers.iter().position(|t| word(Some(t)) == "set").filter(|_| all.nonmutating && in_value);
+            for (i, t) in v.observers.iter().enumerate() {
+                if Some(i) == set {
+                    out_extend(&mut out, "nonmutating", at);
+                }
+                stored_value(t, &v.name, 1 + v.inner.len(), &mut out);
+            }
+        } else {
+            return Err(Diagnostic::error(at, "a variable whose property wrapper is read-only cannot have observers"));
+        }
         if let Some(p) = &self.projected {
             let Some(ty) = self.filled(&p.ty, &bound, &own).filter(|t| !t.is_empty()) else {
                 return Err(Diagnostic::error(
@@ -859,6 +936,36 @@ impl Wrapper {
         }
         Ok(Made { tokens: out, start, from_value })
     }
+}
+
+/// Adds `t`, where `observers::marker` stands for the value in `name`'s
+/// wrapper, `layers` deep.
+fn stored_value(t: &Token, name: &str, layers: usize, out: &mut Vec<Token>) {
+    let mut t = t.clone();
+    match &mut t.tok {
+        Tok::Ident(n) if *n == crate::observers::marker(name) => {
+            *n = format!("_{name}");
+            let span = t.span;
+            out.push(t);
+            for k in 0..layers {
+                let from = out.len();
+                out_extend(out, ".wrappedValue", Span::new(span.start, span.end + k));
+                out[from].space_before = false;
+            }
+            return;
+        }
+        Tok::Str(parts) => {
+            for p in parts {
+                if let crate::lexer::StrPart::Interp(inner) = p {
+                    let mut new = Vec::new();
+                    inner.iter().for_each(|t| stored_value(t, name, layers, &mut new));
+                    *inner = new;
+                }
+            }
+        }
+        _ => {}
+    }
+    out.push(t);
 }
 
 fn out_extend(out: &mut Vec<Token>, text: &str, at: Span) {

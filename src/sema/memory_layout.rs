@@ -115,7 +115,7 @@ impl Checker {
         };
         let pick: fn(u64, u64) -> u64 = match what {
             "Size" => |size, _| size,
-            "Stride" => |size, alignment| size.next_multiple_of(alignment).max(1),
+            "Stride" | "StrideOrZero" => |size, alignment| size.next_multiple_of(alignment).max(1),
             "Alignment" => |_, alignment| alignment,
             _ => return Ok(()),
         };
@@ -126,6 +126,10 @@ impl Checker {
             false => self.layout(t, &mut Vec::new()).map(|l| (l.size, l.alignment)),
         };
         let Some((size, alignment)) = known else {
+            if what == "StrideOrZero" {
+                e.kind = ExprKind::Int(0);
+                return Ok(());
+            }
             self.struct_order()?;
             let what = if raw { "raw memory" } else { "the memory layout" };
             return Err(Diagnostic::error(e.span, format!("{what} of '{t}' values is not supported yet")));
