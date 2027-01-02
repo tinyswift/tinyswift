@@ -1,0 +1,13 @@
+made
+load
+[1, 2] 2
+[1, 2, 3] page!
+load
+2
+[9, 2]
+local
+load
+[1, 2, 5]
+["at 1", "at 2", "last"]
+11 12 2
+2

@@ -28,7 +28,10 @@ extension Checker {
     // `x.name`, also in `x.name(...)`, as the subscript that it means.
     // (And members of the class of an `any P`, see superbounds.swift.)
     func withDynamicMember(_ written: Expr) -> Expr {
-        let e = withSuperMember(written)
+        var e = withSuperMember(written)
+        if wrappedLocals, case .name(let n) = e.kind, let place = wrappedLocal(n, e) {
+            e = place
+        }
         if !placedGetters.isEmpty, case .subscriptExpr = placedGetter(e).kind {
             return placedGetter(e)
         }
@@ -99,8 +102,17 @@ extension Checker {
             let index = Expr.tuple([dynamicMemberLabel], [key]).placed(at, end: end)
             let made = Expr(kind: .subscriptExpr(base, index), at: e.at, nameAt: e.nameAt, end: e.end)
             var trial = self
-            if (try? trial.exprType(made, nil)) != nil {
+            do {
+                _ = try trial.exprType(made, nil)
                 return made
+            } catch let error as CheckError {
+                // (`subscript<T>(dynamicMember: String) -> T?`: what is
+                // wanted says what `T` is.)
+                if error.message.contains("could not be inferred") {
+                    return made
+                }
+            } catch {
+                continue
             }
         }
         return nil

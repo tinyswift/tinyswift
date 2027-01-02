@@ -154,7 +154,13 @@ func isOptionalType(_ t: TypeRef?) -> Bool {
 }
 
 func fieldOf(_ fields: [Field], _ name: String) -> Field? {
-    return fields.first { $0.name == name }
+    return fields.first { keyName($0) == name }
+}
+
+// The name of the key for the property `f`: that of `@Clamped var x`, which
+// `_x` holds, is `x`.
+func keyName(_ f: Field) -> String {
+    return f.wrapped && f.name.hasPrefix("_") ? String(f.name.dropFirst()) : f.name
 }
 
 // `let x = value` is never decoded.
@@ -171,7 +177,7 @@ func storedCoding(_ isClass: Bool, _ fields: [Field], _ keys: [String], _ encode
         for k in keys {
             if let f = fieldOf(fields, k) {
                 let how = isOptionalType(f.type) ? "encodeIfPresent" : "encode"
-                body += "try __container.\(how)(self.\(quotedName(k)), forKey: .\(quotedName(k)))\n"
+                body += "try __container.\(how)(self.\(quotedName(f.name)), forKey: .\(quotedName(k)))\n"
             }
         }
         out += encodeMethod(body)
@@ -180,8 +186,14 @@ func storedCoding(_ isClass: Bool, _ fields: [Field], _ keys: [String], _ encode
         var body = "let __container = try decoder.container(keyedBy: CodingKeys.self)\n"
         for k in keys {
             if let f = fieldOf(fields, k), isDecoded(f) {
+                let name = quotedName(f.name)
+                if f.wrapped, let t = f.type {
+                    // (The program can have a `decode` of its own for that.)
+                    body += "self.\(name) = try __container.decode(\(writtenText(t)).self, forKey: .\(quotedName(k)))\n"
+                    continue
+                }
                 let how = isOptionalType(f.type) ? "__getIfPresent" : "__get"
-                body += "self.\(quotedName(k)) = try __container.\(how)(.\(quotedName(k)))\n"
+                body += "self.\(name) = try __container.\(how)(.\(quotedName(k)))\n"
             }
         }
         out += decodeMethod(isClass, body)
@@ -558,9 +570,6 @@ extension Checker {
         let fails = CheckError(
             message: "type '\(d.name)' does not conform to protocol '\(encodes ? "Encodable" : "Decodable")'",
             at: d.nameAt)
-        if d.body.fields.contains(where: { $0.wrapped }) {
-            throw CheckError(message: "Codable types with property wrappers are not supported yet", at: d.nameAt)
-        }
         if fieldOf(d.body.fields, "CodingKeys") != nil {
             throw fails.noted("'CodingKeys' is not an enum")
         }
@@ -570,7 +579,7 @@ extension Checker {
             throw fails.noted("the superclass has no designated 'init()' that can be called here")
         }
         let fields = d.body.fields.filter { !$0.name.contains("$") }
-        var keys = fields.map { $0.name }
+        var keys = fields.map { keyName($0) }
         let declared = world.keys(d.name, "CodingKeys")
         if !declared.found {
             types.append(keysEnum("CodingKeys", keys))
@@ -584,13 +593,13 @@ extension Checker {
         }
         if decodes {
             for f in fields
-            where !keys.contains(f.name) && f.defaultValue == nil && !(f.mutable && isOptionalType(f.type)) {
+            where !keys.contains(keyName(f)) && f.defaultValue == nil && !(f.mutable && isOptionalType(f.type)) {
                 throw fails
             }
-            coded["\(d.name) Decodable"] = keys.filter { isDecoded(fieldOf(fields, $0)!) }
+            coded["\(d.name) Decodable"] = keys.map { fieldOf(fields, $0)! }.filter { isDecoded($0) }.map { $0.name }
         }
         if encodes {
-            coded["\(d.name) Encodable"] = keys
+            coded["\(d.name) Encodable"] = keys.map { fieldOf(fields, $0)!.name }
         }
         return storedCoding(d.kind == "class", fields, keys, encodes, decodes)
     }

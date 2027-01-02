@@ -84,7 +84,12 @@ impl Checker {
         [path, text].into_iter().find_map(|key| {
             let index = ExprKind::Tuple(vec![(Some(LABEL.into()), Expr::new(key, at))]);
             let made = Expr::new(ExprKind::Subscript(Box::new(base.clone()), Box::new(Expr::new(index, at))), span);
-            self.expr_recorded(&mut made.clone(), None).ok().map(|_| made)
+            match self.expr_recorded(&mut made.clone(), None) {
+                // (`subscript<T>(dynamicMember: String) -> T?`: what is
+                // wanted says what `T` is.)
+                Err(e) if !e.message.contains("could not be inferred") => None,
+                _ => Some(made),
+            }
         })
     }
 }

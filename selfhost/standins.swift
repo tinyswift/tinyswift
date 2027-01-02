@@ -517,8 +517,9 @@ struct StandInMaker {
                     methods.append(standInMember(kind, p.name, [], p.type, p.at))
                 }
                 if p.settable && !has("setter", p.name) {
-                    methods.append(
-                        standInMember("setter", p.name, [standInParameter("newValue", p.type, p.at)], nil, p.at))
+                    var setter = standInMember("setter", p.name, [standInParameter("newValue", p.type, p.at)], nil, p.at)
+                    setter.isMutating = !p.setsElsewhere
+                    methods.append(setter)
                 }
             }
         }
@@ -776,10 +777,62 @@ struct StandInMaker {
         return out
     }
 
-    mutating func useMethods(_ methods: [FuncDecl], _ owner: TypeRef, _ outer: Chosen, _ settled: [Int: Bool]?) {
+    // The stand-ins for the parameters that the requirements of `methods` on
+    // the types around them name: `U` in `func f<U>() where Element == Box<U>`.
+    // By where the member is named.
+    mutating func told(_ methods: [FuncDecl]) -> [Int: Chosen] {
+        var all: [Int: Chosen] = [:]
+        for m in methods {
+            var names = false
+            for r in m.requires {
+                if let t = r.same, m.generics.contains(where: { mentions(t, $0.name) }) {
+                    names = true
+                }
+            }
+            if !names {
+                continue
+            }
+            var map: Chosen = []
+            if let made = parameters(m.generics, [], [], signatureTypes(m)) {
+                map = made
+            } else {
+                for g in m.generics {
+                    map.append((g.name, TypeRef.name("Int").placed(g.at, end: noPlace)))
+                }
+            }
+            all[m.nameAt] = map
+        }
+        return all
+    }
+
+    // What `m` requires, of the stand-ins in `told`.
+    func requires(_ m: FuncDecl, _ told: [Int: Chosen]) -> [TypeRequirement] {
+        guard let map = told[m.nameAt] else {
+            return m.requires
+        }
+        var all = m.requires
+        for k in 0..<all.count {
+            if let t = all[k].same {
+                all[k].same = replacedNames(t, map)
+            }
+        }
+        return all
+    }
+
+    mutating func useMethods(
+        _ methods: [FuncDecl], _ owner: TypeRef, _ outer: Chosen, _ settled: [Int: Bool]?, _ told: [Int: Chosen],
+        _ alone: [Int]
+    ) {
         for m in methods where !m.generics.isEmpty {
             let before = numbers
-            if let types = parameters(m.generics, [], outer, signatureTypes(m)) {
+            var chosen = told[m.nameAt]
+            if chosen != nil && !alone.contains(m.nameAt) {
+                continue
+            }
+            if chosen == nil {
+                chosen = parameters(m.generics, [], outer, signatureTypes(m))
+            }
+            if let types = chosen {
                 let own = settled == nil || settled![m.nameAt] != nil ? [m.nameAt] : []
                 uses.methods.append(
                     MethodUse(owner: owner, at: m.nameAt, types: types, settles: settles(before, own)))
@@ -797,13 +850,14 @@ struct StandInMaker {
             all += e.body.methods
         }
         if generics.isEmpty {
-            useMethods(all, TypeRef.name(name).placed(at, end: noPlace), [], nil)
+            useMethods(all, TypeRef.name(name).placed(at, end: noPlace), [], nil, [:], [])
             return
         }
+        let told = told(all)
         var sets: [[TypeRequirement]] = [[]]
-        sets += methods.map { $0.requires }
+        sets += methods.map { requires($0, told) }
         // The members with their constraints.
-        var constrained: [(Int, String)] = methods.map { ($0.nameAt, requirementsKey($0.requires)) }
+        var constrained: [(Int, String)] = methods.map { ($0.nameAt, requirementsKey(requires($0, told))) }
         for e in extensions where e.copyableWhere == nil {
             var own: [TypeRequirement] = []
             let args = e.arguments ?? []
@@ -812,10 +866,10 @@ struct StandInMaker {
             }
             own += e.requires
             for m in e.body.methods {
-                constrained.append((m.nameAt, requirementsKey(own + m.requires)))
+                constrained.append((m.nameAt, requirementsKey(own + requires(m, told))))
             }
             sets.append(own)
-            sets += e.body.methods.map { own + $0.requires }
+            sets += e.body.methods.map { own + requires($0, told) }
         }
         for set in distinctSets(sets) {
             let before = numbers
@@ -824,9 +878,10 @@ struct StandInMaker {
             }
             let me = genericRef(name, generics.map { chosen(map, $0.name)! }, at)
             let key = requirementsKey(set)
-            let settled = settles(before, constrained.filter { $0.1 == key }.map { $0.0 })
+            let alone = constrained.filter { $0.1 == key }.map { $0.0 }
+            let settled = settles(before, alone)
             uses.types.append((me, settled))
-            useMethods(all, me, map, settled)
+            useMethods(all, me, map, settled, told, alone)
         }
     }
 
@@ -837,9 +892,14 @@ struct StandInMaker {
         for a in p.assoc {
             names.append((a.name, TypeRef.name("Self.\(a.name)").placed(p.nameAt, end: noPlace)))
         }
+        var all: [FuncDecl] = []
+        for e in extensions {
+            all += e.body.methods
+        }
+        let told = told(all)
         var sets: [[TypeRequirement]] = []
         for e in extensions {
-            sets += e.body.methods.map { e.requires + $0.requires }
+            sets += e.body.methods.map { e.requires + requires($0, told) }
         }
         for set in distinctSets(sets) {
             var own: [TypeRequirement] = []
@@ -865,7 +925,7 @@ struct StandInMaker {
                 let key = requirementsKey(set)
                 var alone: [Int] = []
                 for e in extensions {
-                    for m in e.body.methods where requirementsKey(e.requires + m.requires) == key {
+                    for m in e.body.methods where requirementsKey(e.requires + requires(m, told)) == key {
                         alone.append(m.nameAt)
                     }
                 }
@@ -875,8 +935,17 @@ struct StandInMaker {
                         uses.given[n, default: [:]][at] = true
                     }
                 }
+                // The methods' own requirements can name `Item`, too.
+                var around = map
+                if case .name(let me) = map[0].1.kind {
+                    for q in closure([p.name]) {
+                        for a in protocols[q]?.assoc ?? [] {
+                            around.append((a.name, TypeRef.name("\(me).\(a.name)").placed(p.nameAt, end: noPlace)))
+                        }
+                    }
+                }
                 for e in extensions {
-                    useMethods(e.body.methods, map[0].1, map, settled)
+                    useMethods(e.body.methods, map[0].1, around, settled, told, alone)
                 }
             }
         }

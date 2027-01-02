@@ -7,7 +7,7 @@ use super::*;
 use crate::lexer::{StrPart, Tok, Token};
 
 const ANY_HASHABLE: &str = "AnyHashable";
-const NAMES: [&str; 29] = [
+const NAMES: [&str; 30] = [
     ANY_HASHABLE,
     "TextOutputStream",
     "MemoryLayout",
@@ -29,6 +29,7 @@ const NAMES: [&str; 29] = [
     "RandomNumberGenerator",
     "SystemRandomNumberGenerator",
     "unsafeBitCast",
+    "Unmanaged",
     "withoutActuallyEscaping",
     "_isDebugAssertConfiguration",
     "withCString",
@@ -110,7 +111,7 @@ pub(crate) const KEY_PATH_NAMES: [&str; 7] = [
 const MIRROR_NAMES: [&str; 3] = ["Mirror", "dump", "CustomReflectable"];
 
 /// What gives or names a buffer pointer (`buffers.swift`).
-const BUFFER_NAMES: [&str; 13] = [
+const BUFFER_NAMES: [&str; 14] = [
     "unsafeUninitializedCapacity",
     "UnsafeBufferPointer",
     "UnsafeMutableBufferPointer",
@@ -121,6 +122,7 @@ const BUFFER_NAMES: [&str; 13] = [
     "withUnsafeBytes",
     "withUnsafeMutableBytes",
     "withUnsafeTemporaryAllocation",
+    "withUTF8",
     "withUnsafePointer",
     "withUnsafeMutablePointer",
     "withContiguousStorageIfAvailable",
@@ -145,11 +147,36 @@ pub(crate) fn uses(tokens: &[Token]) -> (bool, bool, bool) {
     )
 }
 
-/// Whether `tokens` name Foundation's `Data`, which is a collection.
+/// Whether `e` is `xs.lazy.map { ... }`, perhaps with more steps between.
+pub(super) fn steps_lazily(e: &Expr) -> bool {
+    let ExprKind::Call { callee: Callee::Method(base, name, _), .. } = &e.kind else { return false };
+    let mut from = base;
+    let mut lazily = matches!(name.as_str(), "map" | "filter" | "compactMap" | "flatMap");
+    while lazily {
+        from = match &from.kind {
+            ExprKind::Member(_, n, _) if n == "lazy" => return true,
+            ExprKind::Call { callee: Callee::Method(x, n, _), .. } => {
+                lazily = matches!(
+                    n.as_str(),
+                    "map" | "filter" | "compactMap" | "flatMap" | "prefix" | "dropFirst" | "drop" | "reversed"
+                );
+                x
+            }
+            _ => return false,
+        };
+    }
+    false
+}
+
+/// Whether `tokens` name Foundation's `Data`, which is a collection, or
+/// make one.
 pub(crate) fn uses_data(tokens: &[Token]) -> bool {
     let is = |t: &Token, name: &str| matches!(&t.tok, Tok::Ident(n) if n == name);
     let imports = |w: &[Token]| is(&w[1], "Foundation") && is(&w[0], "import");
-    tokens.windows(2).any(imports) && tokens.iter().any(|t| is(t, "Data"))
+    // `text.data(using: ...)`
+    let makes = |w: &[Token]| is(&w[0], "data") && w[1].tok == Tok::LParen && is(&w[2], "using");
+    let named = |t: &Token| is(t, "Data") || is(t, "JSONEncoder");
+    tokens.windows(2).any(imports) && (tokens.iter().any(named) || tokens.windows(3).any(makes))
 }
 
 /// Whether `tokens` use the positions in a `Set`, as far as they tell.

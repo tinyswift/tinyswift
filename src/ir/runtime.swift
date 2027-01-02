@@ -1673,6 +1673,9 @@ func _tsCharCount(_ s: Int) -> Int {
     return k
 }
 
+/// The byte at offset `i` of `s`, which has one there.
+func _tsStrByteAt(_ s: Int, _ i: Int) -> UInt8 { _tsLoad8(s + 32 + i) }
+
 /// The start (byte offset) of the scalar that has the byte at offset `i`
 /// of `s`, or `i` at the end.
 func _tsScalarStart(_ s: Int, _ i: Int) -> Int {
@@ -2328,8 +2331,79 @@ func _wordIs(_ p: Int, _ n: Int, _ word: Int, _ len: Int) -> Bool {
     return true
 }
 
-/// Parses all of `s` as a decimal floating-point number (`1`, `-2.5`,
-/// `1e10`, `.5`, `inf`, `nan`). Correctly rounded, using big integers beyond the exact fast path.
+/// Parses the bytes from `start` to `end`, which follow `0x`: `1.8p3`.
+func _parseHexDouble(_ start: Int, _ end: Int) -> (Bool, Double) {
+    var at = start
+    var bits: UInt64 = 0
+    var exp = 0
+    var seen = false
+    var dot = false
+    var sticky = false
+    while at < end {
+        let c = Int(_tsLoad8(at))
+        let low = c | 32
+        var d = -1
+        if c >= 48 && c <= 57 {
+            d = c - 48
+        } else if low >= 97 && low <= 102 {
+            d = low - 87
+        }
+        if c == 46 && !dot {
+            dot = true
+        } else if d >= 0 {
+            seen = true
+            if bits < 0x0100_0000_0000_0000 {
+                bits = bits * 16 + UInt64(d)
+                if dot {
+                    exp -= 4
+                }
+            } else {
+                if d != 0 {
+                    sticky = true
+                }
+                if !dot {
+                    exp += 4
+                }
+            }
+        } else {
+            break
+        }
+        at += 1
+    }
+    if !seen {
+        return (false, 0)
+    }
+    if at < end && (Int(_tsLoad8(at)) | 32) == 112 {
+        at += 1
+        var eneg = false
+        if at < end && (_tsLoad8(at) == 43 || _tsLoad8(at) == 45) {
+            eneg = _tsLoad8(at) == 45
+            at += 1
+        }
+        if at == end {
+            return (false, 0)
+        }
+        var e = 0
+        while at < end {
+            let d = Int(_tsLoad8(at)) - 48
+            if d < 0 || d > 9 {
+                return (false, 0)
+            }
+            if e < 100000 {
+                e = e * 10 + d
+            }
+            at += 1
+        }
+        exp += eneg ? -e : e
+    }
+    if at != end {
+        return (false, 0)
+    }
+    return (true, bits == 0 ? 0 : _makeDouble(bits, exp, sticky))
+}
+
+/// Parses all of `s` as a floating-point number (`1`, `-2.5`, `1e10`, `.5`,
+/// `0x1.8p3`, `inf`, `nan`). Correctly rounded, using big integers beyond the exact fast path.
 func _tsParseDouble(_ s: Int) -> (Bool, Double) {
     let n = _tsStrCount(s)
     let p = s + 32
@@ -2344,6 +2418,10 @@ func _tsParseDouble(_ s: Int) -> (Bool, Double) {
     }
     if _wordIs(p + i, n - i, 0x6e616e, 3) {
         return (true, _inf() - _inf())
+    }
+    if i + 2 < n && _tsLoad8(p + i) == 48 && (Int(_tsLoad8(p + i + 1)) | 32) == 120 {
+        let (good, v) = _parseHexDouble(p + i + 2, p + n)
+        return (good, neg ? -v : v)
     }
     // The significant digits (at most 120 of them) go into a big
     // integer; the value is that times 10^exp, plus a bit if `sticky`.

@@ -178,6 +178,19 @@ func declaredNames(_ s: Stmt, _ out: inout [String]) {
     }
 }
 
+// `stmts`, in a scope of their own if they declare one of `names` anew:
+// `case .some(let x): let x = x + 1`.
+func apart(_ stmts: [Stmt], _ names: [String]) -> [Stmt] {
+    var own: [String] = []
+    for s in stmts {
+        declaredNames(s, &own)
+    }
+    if stmts.isEmpty || !own.contains(where: { names.contains($0) }) {
+        return stmts
+    }
+    return [Stmt(kind: .block(stmts), at: stmts[0].at, end: stmts[stmts.count - 1].end)]
+}
+
 func boundBy(_ conds: [Cond], _ out: inout [String]) {
     for c in conds {
         switch c {

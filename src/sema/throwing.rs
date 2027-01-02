@@ -668,6 +668,25 @@ impl Normalizer<'_> {
         }
     }
 
+    /// Moves the throwing call that the place `t` starts at, if it does, into
+    /// a `let`: `try bank[1].name = "x"` where the getter of `bank[1]` throws.
+    fn hoist_start(&mut self, t: &mut Expr, out: &mut Vec<Stmt>) -> Result<()> {
+        if matches!(t.kind, ExprKind::Call { .. }) {
+            return if self.effect(t) { self.value(t, out) } else { Ok(()) };
+        }
+        match &mut t.kind {
+            ExprKind::Subscript(base, _)
+            | ExprKind::Member(base, ..)
+            | ExprKind::TupleField(base, _)
+            | ExprKind::Upcast(base)
+            | ExprKind::ForceUnwrap(base)
+            | ExprKind::InOut(base)
+            | ExprKind::Access(base, _)
+            | ExprKind::Paren(base) => self.hoist_start(base, out),
+            _ => Ok(()),
+        }
+    }
+
     fn block(&mut self, b: &mut Block) -> Result<()> {
         let mut out = Vec::new();
         for s in std::mem::take(&mut b.stmts) {
@@ -780,12 +799,17 @@ impl Normalizer<'_> {
             return Ok(());
         }
         let mut ks = children(e);
+        // (A receiver is evaluated first.)
+        if let Some((k, Eval::Place)) = ks.first_mut() {
+            self.hoist_start(k, out)?;
+        }
         let Some(last) = (0..ks.len()).rev().find(|&i| self.effect(ks[i].0)) else { return Ok(()) };
         if ks[last].1 != Eval::Always {
             return Err(unsupported_try(ks[last].0.span));
         }
         for (i, (k, how)) in ks.iter_mut().enumerate().take(last + 1) {
             if *how == Eval::Place {
+                self.hoist_start(k, out)?;
                 if self.effect(k) {
                     return Err(unsupported_try(k.span));
                 }
@@ -1120,6 +1144,7 @@ impl Normalizer<'_> {
             StmtKind::VarDecl { init: Some(e), .. } | StmtKind::Expr(e) => self.root(e, out)?,
             StmtKind::VarDecl { init: None, .. } => {}
             StmtKind::Assign { target, value, .. } => {
+                self.hoist_start(target, out)?;
                 // Swift evaluates the target's subscripts before the value.
                 if crate::codegen_c::contains_call(value) {
                     self.hoist_indices(target, out);

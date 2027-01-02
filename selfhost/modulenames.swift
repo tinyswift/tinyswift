@@ -41,6 +41,26 @@ struct ModuleNames {
         return i == 0 || !isPunctToken(tokens[i - 1], ".") && identText(tokens[i - 1]) != "import"
     }
 
+    // The library's name for the type `tokens[i]` of a string:
+    // `String.Encoding`.
+    func stringType(_ tokens: [Token], _ i: Int) -> String? {
+        guard i + 2 < tokens.count, case .ident(let n) = tokens[i].tok, n == "String" || n == "NSString",
+            names.contains("Foundation"), isPunctToken(tokens[i + 1], "."), i == 0 || !isPunctToken(tokens[i - 1], ".")
+        else {
+            return nil
+        }
+        switch identText(tokens[i + 2]) {
+        case "Encoding":
+            return "__StringEncoding"
+        case "CompareOptions":
+            return "__CompareOptions"
+        case "EnumerationOptions":
+            return "__EnumerationOptions"
+        default:
+            return nil
+        }
+    }
+
     func uses(_ tokens: [Token]) -> Bool {
         for (i, t) in tokens.enumerated() {
             if case .str(let parts) = t.tok {
@@ -49,7 +69,7 @@ struct ModuleNames {
                         return true
                     }
                 }
-            } else if isModule(tokens, i) {
+            } else if isModule(tokens, i) || stringType(tokens, i) != nil {
                 return true
             }
         }
@@ -82,6 +102,12 @@ struct ModuleNames {
                         at: next.at, end: next.end)
                     i += 2
                 }
+            } else if let name = stringType(tokens, i), !declared.contains(identText(tokens[i + 2])) {
+                let next = tokens[i + 2]
+                t = Token(
+                    tok: .ident(name), newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: next.at,
+                    end: next.end)
+                i += 2
             }
             out.append(t)
             i += 1

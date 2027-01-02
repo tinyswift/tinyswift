@@ -16,8 +16,35 @@ pub(super) struct Extra {
 
 const INDEX_SETS: &str = "indexSets";
 const NOTIFICATIONS: &str = "notifications";
+const TIMERS: &str = "timers";
+const LOGS: &str = "logs";
+const RANGE_SETS: &str = "rangeSets";
 const BYTE_COUNTS: &str = "byteCounts";
 const SEARCHING: &str = "searching";
+const TEXT_SEARCHES: &str = "textSearches";
+const ISO_DATES: &str = "isoDates";
+const INDEX_PATHS: &str = "indexPaths";
+const ERASED_COLLECTIONS: &str = "erasedCollections";
+const STRING_VIEWS: &str = "stringViews";
+const ENCODINGS: &str = "encodings";
+/// The encodings of strings other than UTF-8.
+pub(super) const ENCODING_NAMES: [&str; 13] = [
+    "ascii",
+    "isoLatin1",
+    "windowsCP1252",
+    "utf16",
+    "unicode",
+    "utf16BigEndian",
+    "utf16LittleEndian",
+    "utf32",
+    "utf32BigEndian",
+    "utf32LittleEndian",
+    "allowLossyConversion",
+    "lengthOfBytes",
+    "canBeConverted",
+];
+const NUMBER_LOCALES: &str = "numberLocales";
+const LIST_STYLES: &str = "listStyles";
 
 const FILES: &str = "files";
 const PROCESSES: &str = "processes";
@@ -64,7 +91,7 @@ const MATH: [&str; 16] = [
 ];
 
 /// Those in `more_math.swift`.
-const MORE_MATH_NAMES: [&str; 40] = [
+const MORE_MATH_NAMES: [&str; 44] = [
     "asin",
     "acos",
     "atan",
@@ -79,6 +106,10 @@ const MORE_MATH_NAMES: [&str; 40] = [
     "log1p",
     "cbrt",
     "fabs",
+    "lround",
+    "llround",
+    "lrint",
+    "llrint",
     "rint",
     "nearbyint",
     "fmin",
@@ -114,7 +145,7 @@ const SCALAR_NAMES: [&str; 3] = ["unicodeScalars", "Unicode", "UnicodeScalar"];
 const DURATION_NAMES: [&str; 6] =
     ["Duration", "ContinuousClock", "SuspendingClock", "measure", "minuteSecond", "hourMinuteSecond"];
 
-pub(super) const ALL: [Extra; 40] = [
+pub(super) const ALL: [Extra; 58] = [
     Extra {
         section: "units",
         source: include_str!("units.swift"),
@@ -275,6 +306,47 @@ pub(super) const ALL: [Extra; 40] = [
         names: &["Sequence", "IteratorProtocol", "Collection", "BidirectionalCollection", "RandomAccessCollection"],
     },
     Extra {
+        section: ERASED_COLLECTIONS,
+        source: include_str!("erased_collections.swift"),
+        foundation: false,
+        names: &["AnyCollection", "AnyBidirectionalCollection", "AnyRandomAccessCollection", "AnyIndex"],
+    },
+    Extra {
+        section: "setAlgebra",
+        source: "extension Set: SetAlgebra {}\n",
+        foundation: false,
+        names: &["SetAlgebra"],
+    },
+    Extra {
+        section: "unsafelyUnwrapped",
+        source: "extension Optional {\n    var unsafelyUnwrapped: Wrapped {\n        return self!\n    }\n}\n",
+        foundation: false,
+        names: &["unsafelyUnwrapped"],
+    },
+    Extra {
+        section: "calendarSearches",
+        source: include_str!("calendar_searches.swift"),
+        foundation: true,
+        names: &["nextDate", "enumerateDates", "bySetting", "matchesComponents"],
+    },
+    Extra {
+        section: STRING_VIEWS,
+        source: include_str!("string_views.swift"),
+        foundation: false,
+        names: &[
+            "__utf8View",
+            "__utf16View",
+            "__scalarView",
+            "__UTF8View",
+            "__UTF8Part",
+            "__UTF16View",
+            "__ScalarView",
+            "__ScalarPart",
+            "samePosition",
+            "within",
+        ],
+    },
+    Extra {
         section: "anyCollections",
         source: include_str!("any_collections.swift"),
         foundation: false,
@@ -294,6 +366,7 @@ pub(super) const ALL: [Extra; 40] = [
             "withUnsafePointer",
             "withUnsafeMutablePointer",
             "withUnsafeTemporaryAllocation",
+            "withUTF8",
             "withContiguousStorageIfAvailable",
             "unsafeUninitializedCapacity",
         ],
@@ -350,6 +423,34 @@ pub(super) const ALL: [Extra; 40] = [
         foundation: false,
         names: &["withUnsafeBufferPointer", "withUnsafeMutableBufferPointer"],
     },
+    Extra { section: TIMERS, source: include_str!("timers.swift"), foundation: true, names: &["Timer"] },
+    Extra { section: LOGS, source: include_str!("logs.swift"), foundation: true, names: &["NSLog"] },
+    Extra { section: "caches", source: include_str!("caches.swift"), foundation: true, names: &["NSCache"] },
+    Extra { section: "int128", source: include_str!("int128.swift"), foundation: false, names: &["Int128", "UInt128"] },
+    Extra {
+        section: RANGE_SETS,
+        source: include_str!("range_sets.swift"),
+        foundation: false,
+        names: &["RangeSet", "DiscontiguousSlice", "removeSubranges", "removingSubranges", "moveSubranges"],
+    },
+    Extra { section: ENCODINGS, source: include_str!("encodings.swift"), foundation: true, names: &ENCODING_NAMES },
+    Extra { section: NUMBER_LOCALES, source: include_str!("number_locales.swift"), foundation: true, names: &[] },
+    Extra { section: LIST_STYLES, source: include_str!("list_styles.swift"), foundation: true, names: &["list"] },
+    Extra { section: "byteStyles", source: include_str!("byte_styles.swift"), foundation: true, names: &["byteCount"] },
+    Extra {
+        section: TEXT_SEARCHES,
+        source: include_str!("text_searches.swift"),
+        foundation: true,
+        names: &["rangeOfCharacter", "enumerateSubstrings"],
+    },
+    Extra {
+        section: ISO_DATES,
+        source: include_str!("iso_dates.swift"),
+        foundation: true,
+        names: &["ISO8601DateFormatter"],
+    },
+    Extra { section: "objects", source: include_str!("objects.swift"), foundation: true, names: &["NSObject"] },
+    Extra { section: INDEX_PATHS, source: include_str!("index_paths.swift"), foundation: true, names: &["IndexPath"] },
 ];
 
 const FILE_NAMES: [&str; 5] = ["FileManager", "FileHandle", "FileAttributeKey", "FileAttributeType", "ObjCBool"];
@@ -360,25 +461,37 @@ pub(crate) fn uses(tokens: &[Token]) -> Vec<&'static str> {
     let processes = names(tokens, &["executableURL", "Pipe"], false);
     // (`String(format: f, arguments: xs)`)
     let named = |n: &str| names(tokens, &[n], false);
-    let arguments = named("CVarArg") || named("format") && named("arguments");
+    let arguments = named("CVarArg") || named("NSLog") || named("format") && named("arguments");
     let strings = names(tokens, NS_STRING_NAMES, false) || names(tokens, &["NSRegularExpression", PATTERNS], false);
+    let date_formats = (names(tokens, &["formatted"], true) || named("strategy"))
+        && names(tokens, &["Date", "Calendar", "DateFormatter", "ISO8601DateFormatter"], false);
     let needed = |x: &&Extra| match x.section {
         CONTIGUOUS_BUFFERS => names(tokens, x.names, true) && named("ContiguousArray"),
         C_VAR_ARGS => arguments,
         NS_STRING_ARGS => arguments && strings,
         SEARCHING => names(tokens, x.names, true) || searches(tokens),
         PROCESSES => processes,
+        RANGE_SETS => named("RangeSet") || names(tokens, x.names, true) || calls(tokens, "indices"),
         NS_STRINGS => strings,
         NS_REGEX => names(tokens, x.names, false) || names(tokens, &[PATTERNS], false),
         PATTERN_SEARCHES => names(tokens, &[PATTERNS], false),
         NO_PATTERNS => !names(tokens, &[PATTERNS], false),
         NORMAL_FORMS => names(tokens, &NORMAL_FORM_NAMES, false),
         NO_NORMAL_FORMS => !names(tokens, &NORMAL_FORM_NAMES, false),
-        DATE_FORMATS => names(tokens, x.names, true) && names(tokens, &["Date"], false),
+        DATE_FORMATS => date_formats,
+        // (What dates are read with.)
+        ISO_DATES => date_formats || names(tokens, x.names, false),
         DURATIONS | DURATION_LOCALES => {
             let located = x.section == DURATIONS || names(tokens, &["Locale"], false);
             located && names(tokens, x.names, true) && names(tokens, &DURATION_NAMES, false)
         }
+        ENCODINGS => {
+            let types = named("Encoding") || named("__StringEncoding") || named("bytes") && named("encoding");
+            types || names(tokens, x.names, true) || named("allowLossyConversion")
+        }
+        // (`.number.locale(.init(identifier: "de_DE"))`)
+        NUMBER_LOCALES => names(tokens, &["formatted", "number"], true) && names(tokens, &["locale"], true),
+        LIST_STYLES => named("formatted") && names(tokens, x.names, true),
         WASM_MATH => {
             let of_module = names(tokens, &crate::module_names::FOUNDATION, false);
             of_module || names(tokens, &MATH[5..], false) || names(tokens, &MORE_MATH_NAMES, false)
@@ -402,6 +515,15 @@ fn names(tokens: &[Token], all: &[&str], members: bool) -> bool {
     })
 }
 
+/// Whether the method `name` is called in `tokens`.
+fn calls(tokens: &[Token], name: &str) -> bool {
+    tokens.iter().enumerate().any(|(i, t)| match &t.tok {
+        Tok::Ident(n) => n == name && tokens.get(i + 1).is_some_and(|t| t.tok == Tok::LParen),
+        Tok::Str(parts) => parts.iter().any(|p| matches!(p, StrPart::Interp(inner) if calls(inner, name))),
+        _ => false,
+    })
+}
+
 /// Whether `tokens` have a `split(separator:)` that is for more than one
 /// element, as far as they tell, or a `contains([...])`.
 fn searches(tokens: &[Token]) -> bool {
@@ -419,11 +541,13 @@ fn searches(tokens: &[Token]) -> bool {
     )
 }
 
-/// Whether one of the sections `used` needs `Collection`, `OperationQueue`
+/// Whether one of the sections `used` needs `Collection`, threads
 /// and `AnyHashable`, and `NumberFormatter`.
 pub(crate) fn needs(used: &[&str]) -> (bool, bool, bool) {
-    let sets = used.contains(&INDEX_SETS) || used.contains(&SEARCHING);
-    (sets, used.contains(&NOTIFICATIONS), used.contains(&BYTE_COUNTS))
+    let sets = [INDEX_SETS, SEARCHING, RANGE_SETS, INDEX_PATHS, TEXT_SEARCHES, ERASED_COLLECTIONS, STRING_VIEWS]
+        .iter()
+        .any(|s| used.contains(s));
+    (sets, used.contains(&NOTIFICATIONS) || used.contains(&TIMERS), used.contains(&BYTE_COUNTS))
 }
 
 /// The sources that a program that needs the sections `used` and declares
@@ -433,7 +557,11 @@ pub(super) fn sources(
     foundation: bool,
     own: &std::collections::HashSet<String>,
 ) -> impl Iterator<Item = &'static str> {
-    let free = |x: &&Extra| !x.names.iter().any(|n| own.contains(*n)) && (foundation || !x.foundation);
+    // (Only methods and labels of the views have names that a program can use.)
+    let free = |x: &&Extra| {
+        let taken = x.section != STRING_VIEWS && x.names.iter().any(|n| own.contains(*n));
+        !taken && (foundation || !x.foundation)
+    };
     let all: Vec<_> = ALL.iter().filter(|x| used.contains(&x.section)).filter(free).map(|x| x.source).collect();
     all.into_iter()
 }

@@ -95,6 +95,10 @@ extension Lower {
             if isLiteral(lo) && !isLiteral(hi) {
                 lt = try typeOf(hi, nil)
             }
+            if c.counts(lt) {
+                try stmt(eachStep(name, lo, hi, closed, body, s))
+                return
+            }
             let first = try value(lo, lt)
             let last = try value(hi, lt)
             check(binary("Bool", "le", first.id, last.id), "Range requires lowerBound <= upperBound")
@@ -199,7 +203,7 @@ extension Lower {
             return
         }
         let e = (try? c.chaining(e)) ?? e
-        if let s = c.selfType, !c.initsObject(s), let value = selfInitValue(e, s) {
+        if let s = c.selfType, !c.initsObject(s), let value = c.delegated(e, s) {
             let around = c.enter(e)
             defer { c.access.place = around }
             try assignment(.selfRef, "=", value)

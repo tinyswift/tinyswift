@@ -315,7 +315,7 @@ struct Locale: Hashable, Sendable {
     }
 }
 
-struct DateComponents: Hashable, Sendable {
+struct DateComponents: Hashable, Sendable, CustomStringConvertible {
     var calendar: Calendar?
     var timeZone: TimeZone?
     var era: Int?
@@ -327,12 +327,18 @@ struct DateComponents: Hashable, Sendable {
     var second: Int?
     var nanosecond: Int?
     var weekday: Int?
+    var weekdayOrdinal: Int?
+    var quarter: Int?
+    var weekOfMonth: Int?
     var weekOfYear: Int?
+    var dayOfYear: Int?
     var yearForWeekOfYear: Int?
+    var isLeapMonth: Bool?
     init(
         calendar: Calendar? = nil, timeZone: TimeZone? = nil, era: Int? = nil, year: Int? = nil, month: Int? = nil,
         day: Int? = nil, hour: Int? = nil, minute: Int? = nil, second: Int? = nil, nanosecond: Int? = nil,
-        weekday: Int? = nil, weekOfYear: Int? = nil, yearForWeekOfYear: Int? = nil
+        weekday: Int? = nil, weekdayOrdinal: Int? = nil, quarter: Int? = nil, weekOfMonth: Int? = nil,
+        weekOfYear: Int? = nil, yearForWeekOfYear: Int? = nil
     ) {
         self.calendar = calendar
         self.timeZone = timeZone
@@ -345,8 +351,35 @@ struct DateComponents: Hashable, Sendable {
         self.second = second
         self.nanosecond = nanosecond
         self.weekday = weekday
+        self.weekdayOrdinal = weekdayOrdinal
+        self.quarter = quarter
+        self.weekOfMonth = weekOfMonth
         self.weekOfYear = weekOfYear
         self.yearForWeekOfYear = yearForWeekOfYear
+    }
+    var description: String {
+        var out = ""
+        if let c = calendar {
+            out += "calendar: \(c.identifier) "
+        }
+        if let zone = timeZone {
+            out += "timeZone: \(zone) "
+        }
+        let all: [(String, Int?)] = [
+            ("era", era), ("year", year), ("month", month), ("day", day), ("hour", hour), ("minute", minute),
+            ("second", second), ("nanosecond", nanosecond), ("weekday", weekday), ("weekdayOrdinal", weekdayOrdinal),
+            ("quarter", quarter), ("weekOfMonth", weekOfMonth), ("weekOfYear", weekOfYear), ("dayOfYear", dayOfYear),
+            ("yearForWeekOfYear", yearForWeekOfYear),
+        ]
+        for (name, value) in all {
+            if let n = value {
+                out += "\(name): \(n) "
+            }
+        }
+        if let leap = isLeapMonth {
+            out += "isLeapMonth: \(leap) "
+        }
+        return out
     }
     var date: Date? {
         guard let c = calendar else {
@@ -365,7 +398,11 @@ struct DateComponents: Hashable, Sendable {
         case .second: return second
         case .nanosecond: return nanosecond
         case .weekday: return weekday
+        case .weekdayOrdinal: return weekdayOrdinal
+        case .quarter: return quarter
+        case .weekOfMonth: return weekOfMonth
         case .weekOfYear: return weekOfYear
+        case .dayOfYear: return dayOfYear
         case .yearForWeekOfYear: return yearForWeekOfYear
         }
     }
@@ -380,23 +417,48 @@ struct DateComponents: Hashable, Sendable {
         case .second: second = value
         case .nanosecond: nanosecond = value
         case .weekday: weekday = value
+        case .weekdayOrdinal: weekdayOrdinal = value
+        case .quarter: quarter = value
+        case .weekOfMonth: weekOfMonth = value
         case .weekOfYear: weekOfYear = value
+        case .dayOfYear: dayOfYear = value
         case .yearForWeekOfYear: yearForWeekOfYear = value
         }
     }
 }
 
+// The region of a locale, or the one where its language comes from.
+func __tsRegion(_ locale: String) -> String? {
+    let parts = locale.replacingOccurrences(of: "-", with: "_").split(separator: "_").map { String($0) }
+    for p in parts.dropFirst() where p.count == 2 {
+        return p.uppercased()
+    }
+    let homes = ["en": "US", "ja": "JP", "ko": "KR", "zh": "CN", "sv": "SE", "da": "DK", "cs": "CZ", "el": "GR"]
+    return parts.first.flatMap { $0.count == 2 ? homes[$0] ?? $0.uppercased() : nil }
+}
 struct Calendar: Hashable, Sendable {
     enum Identifier: Sendable {
         case gregorian, iso8601
     }
     enum Component: Hashable, Sendable {
-        case era, year, month, day, hour, minute, second, nanosecond, weekday, weekOfYear, yearForWeekOfYear
+        case era, year, month, day, hour, minute, second, nanosecond, weekday, weekdayOrdinal, quarter, weekOfMonth,
+            weekOfYear, dayOfYear, yearForWeekOfYear
     }
     let identifier: Calendar.Identifier
     var timeZone = TimeZone.current
     var firstWeekday: Int
     var minimumDaysInFirstWeek: Int
+    // Its region says when weeks start.
+    var locale: Locale? {
+        didSet {
+            if identifier == .gregorian, let region = locale.flatMap({ __tsRegion($0.identifier) }) {
+                let sunday = "US CA MX BR CO PE VE JP KR TW HK SG IN IL ZA PH TH ID PK KE SA "
+                let four = "AT BE BG CH CZ DE DK ES FI FR GB GR HU IE IS IT LI LT LU MC NL NO PL PT RU SE SK "
+                firstWeekday = sunday.contains(region + " ") ? 1 : 2
+                minimumDaysInFirstWeek = four.contains(region + " ") ? 4 : 1
+            }
+        }
+    }
     init(identifier: Calendar.Identifier) {
         self.identifier = identifier
         firstWeekday = identifier == .iso8601 ? 2 : 1
@@ -444,7 +506,9 @@ struct Calendar: Hashable, Sendable {
             switch c {
             case .era: all.era = year > 0 ? 1 : 0
             case .year: all.year = year > 0 ? year : 1 - year
-            case .month: all.month = month
+            case .month:
+                all.month = month
+                all.isLeapMonth = false
             case .day: all.day = day
             case .hour: all.hour = rest / 3600
             case .minute: all.minute = rest / 60 % 60
@@ -453,6 +517,12 @@ struct Calendar: Hashable, Sendable {
                 let part = date.timeIntervalSinceReferenceDate - date.timeIntervalSinceReferenceDate.rounded(.down)
                 all.nanosecond = Int(part * 1_000_000_000)
             case .weekday: all.weekday = __weekday(days)
+            case .weekdayOrdinal: all.weekdayOrdinal = (day - 1) / 7 + 1
+            case .quarter: all.quarter = (month - 1) / 3 + 1
+            case .weekOfMonth:
+                let ahead = (__weekday(days - day + 1) - firstWeekday + 7) % 7
+                all.weekOfMonth = (day + ahead - 1) / 7 + (7 - ahead >= minimumDaysInFirstWeek ? 1 : 0)
+            case .dayOfYear: all.dayOfYear = days - __tsDaysFrom(year, 1, 1) + 1
             case .weekOfYear: all.weekOfYear = (days - __firstWeek(weekYear)) / 7 + 1
             case .yearForWeekOfYear: all.yearForWeekOfYear = weekYear
             }
@@ -463,7 +533,10 @@ struct Calendar: Hashable, Sendable {
         var c = self
         c.timeZone = zone
         var all = c.dateComponents(
-            [.era, .year, .month, .day, .hour, .minute, .second, .nanosecond, .weekday, .weekOfYear, .yearForWeekOfYear],
+            [
+                    .era, .year, .month, .day, .hour, .minute, .second, .nanosecond, .weekday, .weekdayOrdinal, .quarter,
+                    .weekOfMonth, .weekOfYear, .dayOfYear, .yearForWeekOfYear,
+            ],
             from: date)
         all.calendar = c
         all.timeZone = zone
@@ -496,10 +569,13 @@ struct Calendar: Hashable, Sendable {
         var days = __tsFloorDiv(local, 86400)
         let rest = local - days * 86400
         switch component {
-        case .day, .weekday:
+        case .day, .weekday, .dayOfYear:
             days += value
-        case .weekOfYear:
+        case .weekOfYear, .weekOfMonth, .weekdayOrdinal:
             days += value * 7
+        case .quarter:
+            // (As in Foundation.)
+            return date
         case .month, .year, .yearForWeekOfYear:
             let (year, month, day) = __tsCivil(days)
             let months = year * 12 + month - 1 + (component == .month ? value : value * 12)
@@ -625,7 +701,59 @@ struct Calendar: Hashable, Sendable {
 }
 
 class DateFormatter {
-    var dateFormat: String! = ""
+    enum Style: RawRepresentable, Sendable {
+        case none, short, medium, long, full
+        typealias RawValue = UInt
+
+        var rawValue: UInt {
+            switch self {
+            case .none: return 0
+            case .short: return 1
+            case .medium: return 2
+            case .long: return 3
+            case .full: return 4
+            }
+        }
+
+        init?(rawValue: UInt) {
+            switch rawValue {
+            case 0: self = .none
+            case 1: self = .short
+            case 2: self = .medium
+            case 3: self = .long
+            case 4: self = .full
+            default: return nil
+            }
+        }
+    }
+
+    var __format: String? = nil
+    var dateFormat: String! {
+        get { return __format ?? __styled }
+        set { __format = newValue }
+    }
+    var dateStyle = Style.none {
+        didSet { __format = nil }
+    }
+    var timeStyle = Style.none {
+        didSet { __format = nil }
+    }
+    // (As in American English.)
+    var __styled: String {
+        let date = ["", "M/d/yy", "MMM d, y", "MMMM d, y", "EEEE, MMMM d, y"][Int(dateStyle.rawValue)]
+        let time = ["", "h:mm\u{202f}a", "h:mm:ss\u{202f}a", "h:mm:ss\u{202f}a z", "h:mm:ss\u{202f}a zzzz"][
+            Int(timeStyle.rawValue)]
+        if date.isEmpty || time.isEmpty {
+            return date + time
+        }
+        return date + (dateStyle == .long || dateStyle == .full ? " 'at' " : ", ") + time
+    }
+    class func localizedString(from date: Date, dateStyle: Style, timeStyle: Style) -> String {
+        let f = DateFormatter()
+        f.dateStyle = dateStyle
+        f.timeStyle = timeStyle
+        return f.string(from: date)
+    }
     var timeZone: TimeZone! = TimeZone.current
     var locale: Locale! = Locale(identifier: "en_US")
     var calendar: Calendar! = Calendar(identifier: .gregorian)
@@ -700,7 +828,9 @@ class DateFormatter {
             case "w": out += __tsPadded(d.weekOfYear!, n)
             case "Q", "q": out += __tsPadded((d.month! + 2) / 3, n)
             case "Z", "X", "x": out += __offset(letter, n, offset)
-            case "z": out += timeZone!.abbreviation(for: date)!
+            case "z":
+                let short = timeZone!.abbreviation(for: date)!
+                out += n == 4 && short == "GMT" ? "Greenwich Mean Time" : short
             default: fatalError("DateFormatter: '\(letter)' in 'dateFormat' is not supported yet")
             }
         }

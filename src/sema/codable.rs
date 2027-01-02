@@ -30,8 +30,9 @@ struct Known {
 }
 
 /// The names that a program with `Codable` types uses.
-pub(crate) const NAMES: [&str; 11] = [
+pub(crate) const NAMES: [&str; 12] = [
     "Codable",
+    "CodingKeyRepresentable",
     "Encodable",
     "Decodable",
     "CodingKey",
@@ -173,25 +174,55 @@ fn is_optional(f: &FieldDecl) -> bool {
     }
 }
 
+/// What marks a field that holds a property wrapper, before its name.
+const WRAPPER: &str = "(wrapper)";
+
+fn is_wrapper(f: &FieldDecl) -> bool {
+    f.name.starts_with(WRAPPER)
+}
+
+fn stored_name(f: &FieldDecl) -> &str {
+    f.name.strip_prefix(WRAPPER).unwrap_or(&f.name)
+}
+
+/// The name of the key for the property `f`: that of `@Clamped var x`, which
+/// `_x` holds, is `x`.
+fn key_name(f: &FieldDecl) -> &str {
+    match f.name.strip_prefix(WRAPPER) {
+        Some(held) => held.strip_prefix('_').unwrap_or(held),
+        None => &f.name,
+    }
+}
+
 /// `encode(to:)` and `init(from:)` of a type with the stored properties
 /// `fields`, for the keys `keys`.
 fn stored_members(class: bool, fields: &[FieldDecl], keys: &[String], encodes: bool, decodes: bool) -> String {
-    let of = |k: &String| fields.iter().find(|f| f.name == *k);
+    let of = |k: &String| fields.iter().find(|f| key_name(f) == k).map(|f| (f, key(k)));
     let mut out = String::new();
     if encodes {
         let mut body = "var __container = encoder.container(keyedBy: CodingKeys.self)\n".to_string();
-        for f in keys.iter().filter_map(of) {
+        for (f, k) in keys.iter().filter_map(of) {
             let how = if is_optional(f) { "encodeIfPresent" } else { "encode" };
-            body += &format!("try __container.{how}(self.{0}, forKey: .{0})\n", key(&f.name));
+            body += &format!("try __container.{how}(self.{}, forKey: .{k})\n", key(stored_name(f)));
         }
         out += &encode_method(&body);
     }
     if decodes {
         let mut body = "let __container = try decoder.container(keyedBy: CodingKeys.self)\n".to_string();
         // `let x = value` is never decoded.
-        for f in keys.iter().filter_map(of).filter(|f| f.mutable || f.default.is_none()) {
-            let how = if is_optional(f) { "__getIfPresent" } else { "__get" };
-            body += &format!("self.{0} = try __container.{how}(.{0})\n", key(&f.name));
+        for (f, k) in keys.iter().filter_map(of).filter(|(f, _)| f.mutable || f.default.is_none()) {
+            let name = key(stored_name(f));
+            match (is_wrapper(f), &f.ty) {
+                // (The program can have a `decode` of its own for that.)
+                (true, Some(t)) => {
+                    let t = super::constraints::text(t);
+                    body += &format!("self.{name} = try __container.decode({t}.self, forKey: .{k})\n");
+                }
+                _ => {
+                    let how = if is_optional(f) { "__getIfPresent" } else { "__get" };
+                    body += &format!("self.{name} = try __container.{how}(.{k})\n");
+                }
+            }
         }
         out += &decode_method(class, &body);
     }
@@ -471,10 +502,6 @@ pub(super) fn synthesize(program: &mut Program, access: &access::Access) -> Resu
                     add.members += &raw_members(s.is_class, encodes, decodes);
                 }
                 Item::Struct(s) => {
-                    if s.fields.iter().any(|f| program.wrapped.contains(&f.name_span.start)) {
-                        let message = "Codable types with property wrappers are not supported yet";
-                        return Err(Diagnostic::error(s.name_span, message));
-                    }
                     if s.fields.iter().any(|f| f.name == "CodingKeys") {
                         return Err(fails(Some("'CodingKeys' is not an enum")));
                     }
@@ -486,10 +513,14 @@ pub(super) fn synthesize(program: &mut Program, access: &access::Access) -> Resu
                     {
                         return Err(fails(Some("the superclass has no designated 'init()' that can be called here")));
                     }
-                    let fields: Vec<FieldDecl> = s.fields.iter().filter(|f| !f.name.contains('$')).cloned().collect();
+                    let mut fields: Vec<FieldDecl> =
+                        s.fields.iter().filter(|f| !f.name.contains('$')).cloned().collect();
+                    for f in fields.iter_mut().filter(|f| program.wrapped.contains(&f.name_span.start)) {
+                        f.name.insert_str(0, WRAPPER);
+                    }
                     let keys = match keys_of(name, "CodingKeys") {
                         None => {
-                            let all: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+                            let all: Vec<String> = fields.iter().map(|f| key_name(f).to_string()).collect();
                             let names: Vec<&str> = all.iter().map(String::as_str).collect();
                             add.types.push(keys_enum("CodingKeys", &names));
                             all
@@ -497,16 +528,18 @@ pub(super) fn synthesize(program: &mut Program, access: &access::Access) -> Resu
                         Some(Some(keys)) => keys,
                         Some(None) => return Err(fails(Some("'CodingKeys' is not an enum"))),
                     };
-                    if keys.iter().any(|k| !fields.iter().any(|f| f.name == *k)) {
+                    if keys.iter().any(|k| !fields.iter().any(|f| key_name(f) == k)) {
                         return Err(fails(None));
                     }
-                    let given =
-                        |f: &FieldDecl| keys.contains(&f.name) || f.default.is_some() || (f.mutable && is_optional(f));
+                    let given = |f: &FieldDecl| {
+                        keys.iter().any(|k| k == key_name(f)) || f.default.is_some() || (f.mutable && is_optional(f))
+                    };
                     if decodes && !fields.iter().all(given) {
                         return Err(fails(None));
                     }
-                    note(&mut coded, keys.clone(), &|n| {
-                        fields.iter().any(|f| f.name == n && (f.mutable || f.default.is_none()))
+                    let coded_fields = fields.iter().filter(|f| keys.iter().any(|k| k == key_name(f)));
+                    note(&mut coded, coded_fields.map(|f| stored_name(f).to_string()).collect(), &|n| {
+                        fields.iter().any(|f| stored_name(f) == n && (f.mutable || f.default.is_none()))
                     });
                     add.members += &stored_members(s.is_class, &fields, &keys, encodes, decodes);
                 }

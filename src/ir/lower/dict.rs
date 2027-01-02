@@ -443,7 +443,7 @@ impl<'a> FnBuilder<'a> {
                 let x = if t == Type::Int { v[0] } else { self.emit(Type::Int, Op::Truncate(v[0])) };
                 mix(self, x)
             }
-            Type::Enum(_) => mix(self, v[0]),
+            Type::Enum(_) | Type::Pointer(_) => mix(self, v[0]),
             Type::Struct(id) => {
                 let mut h = self.int(0);
                 let mut at = 0;

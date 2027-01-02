@@ -304,6 +304,10 @@ extension Checker {
                 noteErased(t, .existential([]))
             }
         }
+        // What `==` of an `NSObject` gives `isEqual`.
+        if structs["NSObject"] != nil && isLibraryType("NSObject") {
+            noteErased(.named("NSObject"), .existential([]))
+        }
         // The standard input and output of a `Process`.
         if structs["Process"] != nil && structs["Pipe"] != nil {
             noteErased(.named("Pipe"), .existential([]))

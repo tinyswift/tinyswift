@@ -862,6 +862,9 @@ final class Lower {
         if c.fittingFunction(v.ty, want) {
             return try lower(c.fittedFunction(held(v), v.ty), want)
         }
+        if c.fittingTuple(v.ty, want) {
+            return try lower(c.fittedTuple(held(v), v.ty, want), want)
+        }
         if c.fittingCollection(v.ty, want) {
             return try lower(c.fittedCollection(held(v), want), want)
         }

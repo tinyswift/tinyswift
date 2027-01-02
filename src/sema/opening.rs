@@ -539,13 +539,74 @@ func __c{n}({own}) {effects}{result}{{
 
     /// Whether the property `name` of `any` can be set.
     pub(super) fn sets_opened(&self, any: Type, name: &str) -> bool {
-        self.required_property(any, name, false).is_some_and(|p| p.settable && !self.of_self(&p.ty, any))
+        match self.required_property(any, name, false) {
+            Some(p) => p.settable && !self.of_self(&p.ty, any),
+            None => self.added_setter(any, name).is_some(),
+        }
+    }
+
+    /// The setter of the property `name` that an extension of a protocol of
+    /// `any` adds.
+    fn added_setter(&self, any: Type, name: &str) -> Option<FuncDecl> {
+        let mut all = self.protocol_members(any, name).into_iter();
+        let set = all.find(|f| f.kind == FuncKind::Setter && f.requires.is_empty());
+        set.filter(|f| !f.params.iter().any(|p| self.of_self(&p.ty, any)))
+    }
+
+    /// The setter that a protocol of `any` requires for the subscript with
+    /// these argument labels.
+    fn required_subscript_setter(&self, any: Type, labels: &[Option<String>]) -> Option<FuncDecl> {
+        let all = self.protocol_members(any, "subscript").into_iter();
+        let mut fits = all.filter(|f| f.kind == FuncKind::Setter && param_labels(f).split_last().unwrap().1 == labels);
+        fits.next().filter(|f| !f.params.iter().any(|p| self.of_self(&p.ty, any) || p.variadic))
+    }
+
+    /// The `any P` and the arguments of the checked `e`, if it is a use of
+    /// a subscript of one that can be set.
+    pub(super) fn opened_subscript(&self, e: &Expr) -> Option<(Expr, Vec<Arg>)> {
+        let ExprKind::Call { args, target: CallTarget::Func(symbol), .. } = &e.kind else { return None };
+        let labels = self.opened_subscripts.get(symbol)?;
+        let any = args[0].value.clone();
+        self.required_subscript_setter(any.ty, labels)?;
+        let index = args[1..].iter().zip(labels).map(|(a, l)| Arg { label: l.clone(), value: a.value.clone() });
+        Some((any, index.collect()))
+    }
+
+    /// The function that sets the subscript of `any` called with the checked
+    /// `args`, which is a `t`.
+    pub(super) fn opened_subscript_setter(&mut self, any: Type, args: &[Arg], t: Type, span: Span) -> Result<FuncSig> {
+        let labels: Vec<_> = args.iter().map(|a| a.label.clone()).collect();
+        let f = self.required_subscript_setter(any, &labels).expect("a setter");
+        let mut params = vec![(any, f.mutating && !self.holds_objects(any))];
+        let mut index = Vec::new();
+        for (i, (p, label)) in f.params.iter().zip(&labels).enumerate() {
+            params.push((self.resolve_value_type(&p.ty)?, false));
+            let label = label.as_ref().map_or(String::new(), |l| format!("{l}: "));
+            index.push(format!("{label}__a{}", i + 1));
+        }
+        params.push((t, false));
+        let key = format!("set [{}] {:?}", index.join(", "), params);
+        let doing = Doing {
+            body: format!("__c[{}] = __a{}", index.join(", "), params.len() - 1),
+            params,
+            me: 0,
+            ret: Type::Void,
+            throws: None,
+            is_async: false,
+            callee: String::new(),
+            owner: None,
+        };
+        self.opened(key, doing, span)
     }
 
     /// The function that sets the property `name` of `any`, which is a `t`.
     pub(super) fn opened_setter(&mut self, any: Type, name: &str, t: Type, span: Span) -> Result<FuncSig> {
+        let elsewhere = match self.required_property(any, name, false) {
+            Some(p) => p.sets_elsewhere,
+            None => self.added_setter(any, name).is_some_and(|f| !f.mutating),
+        };
         let doing = Doing {
-            params: vec![(any, !self.holds_objects(any)), (t, false)],
+            params: vec![(any, !elsewhere && !self.holds_objects(any)), (t, false)],
             me: 0,
             ret: Type::Void,
             throws: None,
@@ -615,6 +676,7 @@ func __c{n}({own}) {effects}{result}{{
             return Err(Diagnostic::error(span, format!("value of type '{any}' has no subscripts")));
         };
         *e = self.opened_with(&sig, *base, "subscript", &labels, args, span)?;
+        self.opened_subscripts.insert(sig.symbol, labels);
         Ok(e.ty)
     }
 

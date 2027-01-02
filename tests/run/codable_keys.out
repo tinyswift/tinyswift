@@ -1,0 +1,4 @@
+{"exits":{"north":"attic","south":"hall"},"floors":{"0":[1],"1":[]},"names":{"#x":true},"plain":["a",1]}
+true hall true
+not a room
+0 [2] 3

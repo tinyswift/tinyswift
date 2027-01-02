@@ -136,6 +136,17 @@ extension Checker {
     }
 }
 
+// Whether the members that `ext` gives to conforming types are for the
+// built-in ones, too: those of a program, and the library's for `RangeSet`s.
+func forBuiltins(_ ext: TypeDecl) -> Bool {
+    return ext.nameAt != noPlace || ext.body.methods.contains { ofRangeSets($0) }
+}
+
+// Whether the library's member `m` gives or takes a `RangeSet`.
+func ofRangeSets(_ m: FuncDecl) -> Bool {
+    return m.kind == "normal" && m.name == "indices" || m.params.first?.name == "subranges"
+}
+
 // When the built-in type called `n`, which can conform to `p`, does.
 func ownCondition(_ n: String, _ p: String) -> [TypeRequirement] {
     if p == "Sequence" || p == "CustomStringConvertible" || collectionProtocols.contains(p) || isPointerName(n) {
@@ -621,6 +632,29 @@ extension Checker {
             return label.isEmpty ? "__Sequence_contains" : nil
         default:
             return nil
+        }
+    }
+
+    // Whether `e` is `xs.lazy.map { ... }`, perhaps with more steps between.
+    func stepsLazily(_ e: Expr) -> Bool {
+        guard case .call(.method(let base, let name), _) = e.kind,
+            ["map", "filter", "compactMap", "flatMap"].contains(name)
+        else {
+            return false
+        }
+        var from = base
+        while true {
+            switch from.kind {
+            case .member(_, let n) where n == "lazy":
+                return true
+            case .call(.method(let x, let n), _):
+                if !["map", "filter", "compactMap", "flatMap", "prefix", "dropFirst", "drop", "reversed"].contains(n) {
+                    return false
+                }
+                from = x
+            default:
+                return false
+            }
         }
     }
 

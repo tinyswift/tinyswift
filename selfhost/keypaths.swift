@@ -63,6 +63,20 @@ func isKeyPath(_ e: Expr) -> Bool {
     return false
 }
 
+// Whether one of the arguments `args` is a key path to a value of type `t`,
+// a generic parameter.
+func pathGives(_ t: TypeRef, _ args: [Arg], _ params: [FuncParam]) -> Bool {
+    guard case .name(let n) = t.kind else {
+        return false
+    }
+    for (k, a) in args.enumerated() where k < params.count && isKeyPath(a.value) {
+        if case .generic(_, let of) = params[k].type.kind, let value = of.last, case .name(let v) = value.kind, v == n {
+            return true
+        }
+    }
+    return false
+}
+
 // Whether the key path `e` says what it starts from: `\Person.name`.
 func hasRoot(_ e: Expr) -> Bool {
     guard let c = pathLiteral(e), let p = c.params.first else {
@@ -127,8 +141,8 @@ struct PathParts {
 }
 
 extension Checker {
-    // Notes the functions of `items` that take key paths, by name (that of
-    // the type, for an initializer).
+    // Notes the functions and cases of `items` that take key paths, by name
+    // (that of the type, for an initializer, and `init` for a `.init(...)`).
     mutating func notePathTakers(_ items: [Item]) {
         for item in items {
             switch item {
@@ -140,8 +154,12 @@ extension Checker {
                 }
                 for f in d.body.fields where isPathType(f.type) {
                     pathTakers[d.name] = true
+                    pathTakers["init"] = true
                 }
             case .enumDecl(let d):
+                for c in d.body.cases where c.payload.contains(where: { isPathType($0) }) {
+                    pathTakers[c.name] = true
+                }
                 for f in d.body.methods {
                     notePathTaker(f, d.name)
                 }
@@ -157,7 +175,11 @@ extension Checker {
 
     mutating func notePathTaker(_ f: FuncDecl, _ owner: String) {
         for p in f.params where isPathType(p.type) {
-            pathTakers[f.kind == "init" ? owner : f.name] = true
+            if f.kind == "init" || f.name == failableName {
+                pathTakers[owner] = true
+                pathTakers["init"] = true
+            }
+            pathTakers[f.name] = true
         }
     }
 
@@ -165,6 +187,10 @@ extension Checker {
     // unless the function takes key paths, and `x[keyPath: k]` as
     // `k.__read(x)`.
     func withKeyPaths(_ e: Expr) -> Expr {
+        // (`Field<Person>` is an instance of `Field`.)
+        func takesPath(_ n: String) -> Bool {
+            return pathTakers[n] == true || n.contains("<") && pathTakers[String(n.prefix { $0 != "<" })] == true
+        }
         switch e.kind {
         case .call(let callee, let args):
             if !args.contains(where: { isKeyPath($0.value) }) {
@@ -172,11 +198,11 @@ extension Checker {
             }
             switch callee {
             case .name(let n):
-                if n == keyPathName || pathTakers[n] == true {
+                if n == keyPathName || takesPath(n) {
                     return e
                 }
             case .method(let t, "init"):
-                guard case .name(let n) = t.kind, pathTakers[n] != true else {
+                guard case .name(let n) = t.kind, !takesPath(n) else {
                     return e
                 }
             case .method(_, let n), .implicit(let n):

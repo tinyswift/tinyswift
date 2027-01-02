@@ -215,7 +215,7 @@ fn fill(raw: &str, cases: &mut [Case]) -> Result<()> {
                 c.value = quote(&n.to_string(), at);
                 Some(n + 1)
             }
-            [Token { tok: Tok::Int(n), .. }] => Some(n + 1),
+            [Token { tok: Tok::Int(n), .. }] => Some(n.saturating_add(1)),
             [Token { tok: Tok::Minus, .. }, Token { tok: Tok::Int(n), .. }] => Some(1 - n),
             _ => None,
         };

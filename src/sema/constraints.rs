@@ -25,7 +25,7 @@ pub(super) const NUMBER_PROTOCOLS: [&str; 11] = [
 ];
 
 /// `BinaryInteger` in the library, where a program may declare its own.
-const INTEGER: &str = "__Integer";
+pub(super) const INTEGER: &str = "__Integer";
 
 /// In place of the protocols of a placeholder: it may have any member type.
 pub(super) const ANY_MEMBER: &str = "?";
@@ -190,6 +190,17 @@ pub(super) fn is_number(t: Type, p: &str) -> bool {
 }
 
 impl Checker {
+    /// Whether ranges of `t`, which is no number, have elements that can be
+    /// counted: it is `Strideable` in steps of `Int`.
+    pub(super) fn counts(&self, t: Type) -> bool {
+        let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { return false };
+        self.is_library_protocol("Strideable")
+            && self.conforms_to(t, "Strideable")
+            && self.methods.iter().any(|((i, n, labels), s)| {
+                *i == id && is_named(n, "advanced") && labels.len() == 1 && s.params == [Type::Int]
+            })
+    }
+
     /// Turns the type arguments of `extension Box<Int>` into requirements,
     /// checks that the names in the extension's requirements are there, and
     /// gives them to its members.
@@ -229,9 +240,9 @@ impl Checker {
                 format!("trailing 'where' clause in extension of non-generic type '{target}'"),
             ));
         }
-        self.check_requirement_names(&mut requires, target, generics)?;
+        self.check_requirement_names(&mut requires, target, generics, &[])?;
         for m in &mut ext.methods {
-            self.check_requirement_names(&mut m.requires, target, generics)?;
+            self.check_requirement_names(&mut m.requires, target, generics, &m.generics)?;
             m.requires.splice(0..0, requires.iter().cloned());
         }
         if !requires.is_empty() {
@@ -254,12 +265,13 @@ impl Checker {
 
     /// Checks the names in the requirements of an extension of `owner` or of
     /// one of its members. (`generics`: its parameters; `None` for a
-    /// protocol.)
+    /// protocol; `own`: those of the member.)
     pub(super) fn check_requirement_names(
         &mut self,
         all: &mut [Requirement],
         owner: &str,
         generics: Option<&[GenericParam]>,
+        own: &[GenericParam],
     ) -> Result<()> {
         if all.is_empty() {
             return Ok(());
@@ -285,6 +297,7 @@ impl Checker {
                 }
                 RequirementKind::Same(t) | RequirementKind::Inherits(t) => {
                     names.push("Self".into());
+                    names.extend(own.iter().map(|g| g.name.clone()));
                     self.requirement_types.push((names.clone(), associated.clone(), t.clone()));
                 }
             }
@@ -297,7 +310,7 @@ impl Checker {
     pub(super) fn check_protocol_requirements(&mut self, names: &[String]) -> Result<()> {
         for n in names {
             let mut wheres = std::mem::take(&mut self.protocols.get_mut(n).unwrap().wheres);
-            self.check_requirement_names(&mut wheres, n, None)?;
+            self.check_requirement_names(&mut wheres, n, None, &[])?;
             self.protocols.get_mut(n).unwrap().wheres = wheres;
             let mut associated = self.associated_names(n);
             let d = &self.protocols[n];
@@ -446,7 +459,7 @@ impl Checker {
                     let want = self.resolve_type(want);
                     self.sig_owner = saved;
                     let want = want?;
-                    if want != t {
+                    if want.as_value() != t.as_value() {
                         return Ok(Some((format!("requires the types '{t}' and '{want}' be equivalent"), note)));
                     }
                 }
@@ -535,6 +548,39 @@ impl Checker {
         }
     }
 
+    /// What `where Element == Box<U>` says of the member's own `U` in the
+    /// instance `id`.
+    fn told_generics(&mut self, id: StructId, m: &mut FuncDecl) -> Result<()> {
+        let names: Vec<String> = m.generics.iter().map(|g| g.name.clone()).collect();
+        let mut i = 0;
+        while i < m.requires.len() {
+            let r = m.requires[i].clone();
+            i += 1;
+            let RequirementKind::Same(want) = &r.kind else { continue };
+            if !names.iter().any(|n| standins::mentions(want, n)) {
+                continue;
+            }
+            // (The types of what a type does not conform to are not there.)
+            if self.unmet_requirement(id, &m.requires[..i - 1])?.is_some() {
+                return Ok(());
+            }
+            let Some(t) = self.requirement_type(id, &r)? else { continue };
+            let mut bound = HashMap::new();
+            let fits = unify(want, t, &names, &mut bound, r.span, &self.instance_args).is_ok();
+            let map: Vec<_> = bound.iter().map(|(n, t)| (n.clone(), self.written(*t, r.span))).collect();
+            for g in &mut m.generics {
+                if let Some((_, to)) = map.iter().find(|(n, _)| fits && *n == g.name) {
+                    g.assoc_reqs.push(AssocReq::Same(String::new(), r.span, to.clone()));
+                }
+            }
+            let unknown =
+                names.iter().map(|n| (n.clone(), TypeRef { kind: TypeRefKind::Name("Never".into()), span: r.span }));
+            let map = map.into_iter().chain(unknown).collect::<Vec<_>>();
+            m.requires[i - 1].kind = RequirementKind::Same(standins::replaced(want, &map));
+        }
+        Ok(())
+    }
+
     /// Drops those of `id`'s members whose requirements it does not meet.
     /// (`owner`: its declared name.)
     pub(super) fn applicable(&mut self, id: StructId, methods: &mut Vec<FuncDecl>, owner: &str) -> Result<()> {
@@ -543,7 +589,8 @@ impl Checker {
         }
         let generic = self.struct_info(id).type_args.is_some();
         let mut kept: Vec<FuncDecl> = Vec::new();
-        for m in std::mem::take(methods) {
+        for mut m in std::mem::take(methods) {
+            self.told_generics(id, &mut m)?;
             if let Some((message, note)) = self.unmet_requirement(id, &m.requires)? {
                 let protocol = self.default_of.get(&m.name_span.start);
                 self.unmet.entry(self.nominal_type(id).to_string()).or_default().push(Unmet {

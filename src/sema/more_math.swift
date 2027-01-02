@@ -15,6 +15,10 @@
 @_extern(c) func cbrt(_ x: Double) -> Double
 #endif
 func fabs(_ x: Double) -> Double { return abs(x) }
+func lround(_ x: Double) -> Int { return Int(x.rounded()) }
+func llround(_ x: Double) -> Int64 { return Int64(x.rounded()) }
+func lrint(_ x: Double) -> Int { return Int(x.rounded(.toNearestOrEven)) }
+func llrint(_ x: Double) -> Int64 { return Int64(x.rounded(.toNearestOrEven)) }
 func rint(_ x: Double) -> Double { return x.rounded(.toNearestOrEven) }
 func nearbyint(_ x: Double) -> Double { return x.rounded(.toNearestOrEven) }
 func fmin(_ x: Double, _ y: Double) -> Double { return x != x || y < x ? y : x }

@@ -720,14 +720,52 @@ func isTypeName(_ tokens: [Token], _ i: Int) -> Bool {
     return false
 }
 
+// Whether the collection literal whose tokens start at `start` has texts next
+// to numbers or truth values.
+func mixesLiterals(_ tokens: [Token], _ start: Int) -> Bool {
+    var depth = 0
+    var text = false
+    var other = false
+    var k = start
+    while k < tokens.count {
+        let starts = k == start || isPunctToken(tokens[k - 1], ",") || isPunctToken(tokens[k - 1], ":")
+        let counts = depth == 0 && starts && !(k + 1 < tokens.count && isPunctToken(tokens[k + 1], ":"))
+        switch tokens[k].tok {
+        case .str:
+            text = text || counts
+        case .int, .float:
+            other = other || counts
+        case .punct(let p):
+            if ["(", "[", "{"].contains(p) {
+                depth += 1
+            } else if [")", "]", "}"].contains(p) {
+                if depth == 0 {
+                    return text && other
+                }
+                depth -= 1
+            } else if p == "true" || p == "false" {
+                other = other || counts
+            }
+        default:
+            break
+        }
+        k += 1
+    }
+    return false
+}
+
 // Where the first `Any`, `any P` or cast in `tokens` is: what makes a value
 // of any type one.
 func firstAny(_ tokens: [Token]) -> Int {
     for k in 0..<tokens.count {
         let t = tokens[k]
         switch t.tok {
+        case .punct("["):
+            if mixesLiterals(tokens, k + 1) {
+                return t.at
+            }
         case .ident(let n):
-            if ["Any", "AnyHashable", "is", "Mirror", "dump", "FileManager", "FileHandle", "Pipe", "executableURL", "JSONSerialization", "NSNull", "NSError", "CustomNSError", "CocoaError"].contains(n) || keyPathNames.contains(n) {
+            if ["Any", "AnyHashable", "is", "Mirror", "dump", "FileManager", "FileHandle", "Pipe", "executableURL", "JSONSerialization", "NotificationCenter", "Notification", "Timer", "NSObject", "NSNull", "NSError", "CustomNSError", "CocoaError"].contains(n) || keyPathNames.contains(n) {
                 return t.at
             }
             if n == "as" && k + 1 < tokens.count {
@@ -849,6 +887,7 @@ func resolveOperators(_ all: [[Token]]) throws -> ([[Token]], OperatorTable) {
         expandAnyPatterns(&out[f])
     }
     expandLibraryAliases(&out)
+    expandStringViews(&out)
     expandFoundationErrors(&out)
     plainFilters(&out)
     table.builders = try findBuilders(&out)

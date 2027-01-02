@@ -1467,6 +1467,8 @@ pub struct PropReq {
     pub name_span: Span,
     pub ty: TypeRef,
     pub settable: bool,
+    /// `{ get nonmutating set }`
+    pub sets_elsewhere: bool,
     pub is_static: bool,
 }
 

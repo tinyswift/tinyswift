@@ -48,7 +48,9 @@ extension Checker {
             }
             base = Expr.selfRef.placed(like: e)
             name = n
-            owner = selfType
+            if let s = selfType, hasGetterPlace(s, n) {
+                owner = s
+            }
         case .member(let recv, let n):
             base = recv
             name = n
@@ -58,14 +60,15 @@ extension Checker {
             if !placedGetters.contains(n) || typeNamed(recv) != nil {
                 return e
             }
+            // (The type may be one that is made here.)
             var trial = self
-            if let t = try? trial.expr(recv, nil) {
-                owner = trial.memberOwner(t)
+            if let t = try? trial.expr(recv, nil), let s = trial.memberOwner(t), trial.hasGetterPlace(s, n) {
+                owner = s
             }
         default:
             return e
         }
-        guard let s = owner, hasGetterPlace(s, name) else {
+        if owner == nil {
             return e
         }
         let index = Expr(kind: .tuple([getterPrefix + name], [Expr.int(0).placed(like: e)])).placed(like: e)
@@ -102,7 +105,7 @@ extension Checker {
         guard let s = trial.memberOwner(t) else {
             return false
         }
-        return hasGetterMethod(s, n, false)
+        return trial.hasGetterMethod(s, n, false)
     }
 
     // Whether the getter of the property `n` of the type `s` is a method. (A
@@ -139,6 +142,30 @@ extension Checker {
             i -= 1
         }
         return false
+    }
+
+    // `_x.wrappedValue` for the local variable `x`, if it has a property
+    // wrapper (see `localPlace`).
+    func wrappedLocal(_ n: String, _ e: Expr) -> Expr? {
+        let getter = "func \(getterPrefix)\(n)("
+        var i = scopes.count - 1
+        while i >= 1 {
+            if scopes[i].contains(where: { $0.key.hasPrefix(getter) }) {
+                for count in 1..<5 where scopes[i]["func \(localPlace)\(count)_\(n)()"] != nil {
+                    var made = Expr.name("_" + n).placed(like: e)
+                    for _ in 0..<count {
+                        made = Expr.member(made, "wrappedValue").placed(like: e)
+                    }
+                    return made
+                }
+                return nil
+            }
+            if scopes[i][n] != nil {
+                return nil
+            }
+            i -= 1
+        }
+        return nil
     }
 
     // `v = value` or `v += value` as a call, if `v` is a computed local

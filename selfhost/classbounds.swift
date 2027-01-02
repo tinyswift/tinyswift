@@ -28,7 +28,119 @@ func startsNamed(_ tokens: [Token], _ i: Int, _ what: String) -> Bool {
         && (i == 0 || !isPunctToken(tokens[i - 1], "."))
 }
 
-func boundClasses(_ files: [[Token]]) -> [[Token]] {
+// What `typealias Both = Base & P` stands for, by name.
+func compositions(_ files: [[Token]]) -> [String: [Token]] {
+    var out: [String: [Token]] = [:]
+    for tokens in files {
+        for i in 0..<tokens.count
+        where identText(tokens[i]) == "typealias" && i + 3 < tokens.count && isPunctToken(tokens[i + 2], "=") {
+            var end = i + 3 + max(2 * dottedNames(tokens, i + 3).count - 1, 0)
+            var several = false
+            while end < tokens.count && isPunctToken(tokens[end], "&") {
+                several = true
+                end += 2 * max(dottedNames(tokens, end + 1).count, 1)
+            }
+            if several {
+                out[identText(tokens[i + 1])] = Array(tokens[i + 3..<min(end, tokens.count)])
+            }
+        }
+    }
+    return out
+}
+
+// `class C: Both` becomes `class C: Base, P`, with the class first.
+func spreadCompositions(_ files: [[Token]]) -> [[Token]] {
+    let all = compositions(files)
+    var names: [String: Bool] = [:]
+    for tokens in files {
+        for i in 0..<tokens.count where startsNamed(tokens, i, "class") {
+            names[identText(tokens[i + 1])] = true
+        }
+    }
+    var out: [[Token]] = []
+    for tokens in files {
+        var made: [Token] = []
+        var done = 0
+        for i in 0..<tokens.count where i >= done && startsNamed(tokens, i, "class") {
+            var depth = 0
+            var colon = -1
+            var end = i + 2
+            var changes = false
+            while end < tokens.count {
+                let t = word(tokens[end])
+                if ["where", "{", "}"].contains(t) {
+                    break
+                }
+                depth += t == "<" ? 1 : t == ">" ? -1 : 0
+                if t == ":" && depth == 0 && colon < 0 {
+                    colon = end
+                } else if colon >= 0 && (isPunctToken(tokens[end], "&") || all[identText(tokens[end])] != nil) {
+                    changes = true
+                }
+                end += 1
+            }
+            if !changes || end == tokens.count {
+                continue
+            }
+            var parts: [[Token]] = [[]]
+            var leading = -1
+            depth = 0
+            for k in colon + 1..<end {
+                let t = word(tokens[k])
+                depth += t == "<" ? 1 : t == ">" ? -1 : 0
+                if depth == 0 && isPunctToken(tokens[k], ",") && leading < 0 {
+                    // (A class that is not in the first of them is out of
+                    // place.)
+                    leading = parts.count
+                }
+                if depth == 0 && (isPunctToken(tokens[k], "&") || isPunctToken(tokens[k], ",")) {
+                    parts.append([])
+                    continue
+                }
+                guard let of = all[identText(tokens[k])], depth == 0, !isPunctToken(tokens[k - 1], ".") else {
+                    parts[parts.count - 1].append(tokens[k])
+                    continue
+                }
+                for t in of {
+                    if isPunctToken(t, "&") {
+                        parts.append([])
+                    } else {
+                        var x = tokens[k].with(t.tok)
+                        x.newlineBefore = false
+                        parts[parts.count - 1].append(x)
+                    }
+                }
+            }
+            var bases: [[Token]] = []
+            var others: [[Token]] = []
+            for (n, p) in parts.enumerated() {
+                let last = p.last(where: { !identText($0).isEmpty })
+                if let t = last, leading < 0 || n < leading, names[identText(t)] != nil {
+                    bases.append(p)
+                } else {
+                    others.append(p)
+                }
+            }
+            var comma = tokens[colon].with(.punct(","))
+            comma.newlineBefore = false
+            made += Array(tokens[done...colon])
+            var first = true
+            for p in bases + others {
+                if !first {
+                    made.append(comma)
+                }
+                made += p
+                first = false
+            }
+            done = end
+        }
+        out.append(made + Array(tokens[done...]))
+    }
+    return out
+}
+
+func boundClasses(_ given: [[Token]]) -> [[Token]] {
+    let files = spreadCompositions(given)
     var classes: [String: BoundClass] = [:]
     for k in 0..<files.count {
         let tokens = files[k]

@@ -24,6 +24,64 @@ func isOpaqueRef(_ t: TypeRef) -> Bool {
     return false
 }
 
+// The types that `t` has in it, if results may have `some P` there.
+func resultParts(_ t: TypeRef) -> [TypeRef] {
+    switch t.kind {
+    case .optional(let x), .array(let x):
+        return [x]
+    case .dict(let k, let v):
+        return [k, v]
+    case .tuple(_, let ts):
+        return ts
+    default:
+        return []
+    }
+}
+
+// The first `some P` in `t`.
+func firstOpaque(_ t: TypeRef) -> TypeRef? {
+    if isOpaqueRef(t) {
+        return t
+    }
+    for x in resultParts(t) {
+        if let found = firstOpaque(x) {
+            return found
+        }
+    }
+    return nil
+}
+
+// Whether `f` returns `some P`, or a tuple, array or the like of them.
+func isOpaque(_ f: FuncDecl) -> Bool {
+    guard let r = f.ret else {
+        return false
+    }
+    return firstOpaque(r) != nil
+}
+
+// The type of a result that is written `r` if a value of type `t` is
+// returned: for `(some P)?` an optional one.
+func shaped(_ r: TypeRef, _ t: Ty) -> Ty {
+    switch (r.kind, t) {
+    case (.optional, .null):
+        return t
+    case (.optional(let x), .optional(let inner)):
+        return .optional(shaped(x, inner))
+    case (.optional(let x), _):
+        return .optional(shaped(x, t))
+    case (.tuple(let names, let rs), .tuple(let labels, let ts)) where rs.count == ts.count:
+        var made: [Ty] = []
+        var all: [String] = []
+        for k in 0..<rs.count {
+            made.append(shaped(rs[k], ts[k]))
+            all.append(names[k].isEmpty ? labels[k] : names[k])
+        }
+        return .tuple(all, made)
+    default:
+        return t
+    }
+}
+
 func isOpaqueUnknown(_ t: Ty) -> Bool {
     if case .existential(let ps) = t, ps.first == "$opaque" {
         return true
@@ -248,6 +306,9 @@ extension Checker {
         (typeParams, filling, nonescapingArg, exprDepth) = (w.params, 0, false, 0)
         inferring = true
         inferred = nil
+        let savedShape = inferredShape
+        inferredShape = w.f.ret
+        defer { inferredShape = savedShape }
         opaqueOpen.append(opaqueKey(w.f, w.owner, w.params))
         var failure: Error? = nil
         do {
@@ -281,21 +342,67 @@ extension Checker {
                 "function declares an opaque return type, but has no return statements in its body from which to infer an underlying type",
                 at: from, end: to)
         }
-        guard failure == nil, let t = found, !isOpaqueUnknown(t) else {
+        guard failure == nil, let t = found, !isOpaqueUnknown(t), !same(t, .null) else {
             return (
                 nil,
                 failure ?? CheckError(message: "cannot infer the underlying type of this opaque result", at: from, end: to)
             )
         }
+        // (`some P<Output>` names the associated types of the owner.)
+        let around = resolveSelf
+        resolveSelf = w.owner ?? around
+        defer { resolveSelf = around }
         try checkOpaque(w.f.name, w.f.ret, t, at, end)
         opaque[opaqueKey(w.f, w.owner, w.params)] = t
         return (t, nil)
     }
 
+    // Checks that each `some P` in `r` names protocols.
+    func checkOpaqueNames(_ r: TypeRef) throws {
+        guard case .opaque(let protos) = r.kind else {
+            for x in resultParts(r) {
+                try checkOpaqueNames(x)
+            }
+            return
+        }
+        for k in 0..<protos.count where !isProtocolName(protos[k]) {
+            let p = protos[k]
+            let place = k < r.namesAt.count ? r.namesAt[k] : r.at
+            if structs[p] != nil || isBuiltinTypeName(p) {
+                throw CheckError(message: "an 'opaque' type must specify only protocols", at: place)
+            }
+            throw CheckError(
+                message: "cannot find type '\(p)' in scope", at: place, end: p.contains(".") ? place + p.count : noPlace)
+        }
+    }
+
     // Checks that `t`, what `name` returns or is, is what its `some P`,
     // `type`, says.
     mutating func checkOpaque(_ name: String, _ type: TypeRef?, _ t: Ty, _ from: Int, _ to: Int) throws {
-        guard let r = type, case .opaque(let protos) = r.kind else {
+        guard let r = type, firstOpaque(r) != nil else {
+            return
+        }
+        guard case .opaque(let protos) = r.kind else {
+            var inner: [Ty] = []
+            switch t {
+            case .optional(let x), .array(let x):
+                inner = [x]
+            case .dict(let k, let v):
+                inner = [k, v]
+            case .tuple(_, let ts):
+                inner = ts
+            default:
+                break
+            }
+            let parts = resultParts(r)
+            if parts.count != inner.count {
+                throw CheckError(
+                    message: "cannot convert return expression of type '\(display(t))' to the result type of '\(name)'", at: from,
+                    end: to)
+            }
+            for k in 0..<parts.count {
+                try checkOpaque(name, parts[k], inner[k], from, to)
+            }
             return
         }
         for k in 0..<protos.count where !conforms(t, protos[k]) {

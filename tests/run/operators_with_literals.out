@@ -1,0 +1,3 @@
+["usr", "local", "bin", "swift"]
+600 400 500
+Ann ["a", "b"] 2.0 true

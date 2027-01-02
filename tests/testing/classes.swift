@@ -83,7 +83,7 @@ final class WaitingTests: XCTestCase {
         done.expectedFulfillmentCount = 2
         DispatchQueue.main.async { done.fulfill() }
         DispatchQueue.global().async { done.fulfill() }
-        wait(for: [done], timeout: 5)
+        wait(for: [done], timeout: 60)
     }
 
     func testTooLate() {

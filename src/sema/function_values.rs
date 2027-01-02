@@ -57,4 +57,36 @@ impl Checker {
         *e = made;
         Ok(())
     }
+
+    /// Whether a tuple of type `have` can be taken apart to make a `want`,
+    /// some of whose parts have other, but fitting, types.
+    pub(super) fn fitting_tuple(&mut self, have: Type, want: Type) -> bool {
+        let (Some(xs), Some(ys)) = (have.tuple_elems(), want.tuple_elems()) else { return false };
+        xs.len() == ys.len()
+            && xs.iter().zip(&ys).any(|(x, y)| x.1 != y.1)
+            && xs.iter().zip(&ys).all(|(x, y)| x.0 == y.0 || x.0.is_none() || y.0.is_none())
+            && xs.iter().zip(&ys).all(|(x, y)| x.1 == y.1 || self.convertible(x.1, y.1))
+    }
+
+    /// Makes that tuple of `e`, which is checked:
+    /// `{ $tuple in ($tuple.0, $tuple.1) }(e)`.
+    pub(super) fn fit_tuple(&mut self, e: &mut Expr, want: Type) -> Result<()> {
+        let (have, span) = (e.ty, e.span);
+        let new = |kind| Expr::new(kind, span);
+        let mut checked = new(ExprKind::Checked(Box::new(e.clone())));
+        checked.ty = have;
+        let whole = || Box::new(new(ExprKind::Name("$tuple".into())));
+        let parts = want.tuple_elems().unwrap_or_default().into_iter().enumerate();
+        let parts = parts.map(|(i, (label, _))| (label, new(ExprKind::TupleField(whole(), i)))).collect();
+        let mut c = Closure::of(new(ExprKind::Tuple(parts)));
+        c.implicit_params = false;
+        c.ret = Some(self.written(want, span));
+        c.params = vec![("$tuple".into(), Some(self.written(have, span)), span)];
+        let callee = Callee::Value(Box::new(new(ExprKind::Closure(Box::new(c)))));
+        let args = vec![Arg { label: None, value: checked }];
+        let mut made = new(ExprKind::Call { callee, args, target: CallTarget::Unresolved });
+        self.expr(&mut made, Some(want))?;
+        *e = made;
+        Ok(())
+    }
 }

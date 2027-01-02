@@ -36,8 +36,8 @@ fn is_family(name: &str) -> bool {
     [READ, WRITE, REFERENCE, PARTIAL].contains(&name)
 }
 
-/// The names of the functions of `items` that take key paths (that of the
-/// type, for an initializer).
+/// The names of the functions and cases of `items` that take key paths (that
+/// of the type, for an initializer, and `init` for a `.init(...)`).
 pub(super) fn takers(items: &[Item]) -> HashSet<String> {
     fn is_path(t: &TypeRef) -> bool {
         match &t.kind {
@@ -51,7 +51,10 @@ pub(super) fn takers(items: &[Item]) -> HashSet<String> {
     let mut names = HashSet::new();
     let mut add = |f: &FuncDecl, owner: &str| {
         if f.params.iter().any(|p| is_path(&p.ty)) {
-            names.insert(if f.kind == FuncKind::Init { owner.to_string() } else { f.name.clone() });
+            if f.kind == FuncKind::Init || f.name == crate::parser::FAILABLE {
+                names.extend([owner.to_string(), "init".into()]);
+            }
+            names.insert(f.name.clone());
         }
     };
     for item in items {
@@ -68,7 +71,11 @@ pub(super) fn takers(items: &[Item]) -> HashSet<String> {
         if let Item::Struct(s) = item
             && s.fields.iter().any(|f| f.ty.as_ref().is_some_and(is_path))
         {
-            names.insert(s.name.clone());
+            names.extend([s.name.clone(), "init".into()]);
+        }
+        if let Item::Enum(e) = item {
+            let cases = e.cases.iter().filter(|c| c.payload.iter().any(|(_, t)| is_path(t)));
+            names.extend(cases.map(|c| c.name.clone()));
         }
     }
     names
@@ -88,6 +95,18 @@ fn literal(e: &Expr) -> Option<&Closure> {
 
 pub(super) fn is_key_path(e: &Expr) -> bool {
     literal(e).is_some()
+}
+
+/// Whether one of the arguments `args` is a key path to a value of type `t`,
+/// a generic parameter.
+pub(super) fn gives_value(t: &TypeRef, args: &[Arg], params: &[Param]) -> bool {
+    let TypeRefKind::Name(n) = &t.kind else { return false };
+    args.iter().zip(params).any(|(a, p)| match &p.ty.kind {
+        TypeRefKind::Generic(_, of) if is_key_path(&a.value) => {
+            matches!(of.last().map(|v| &v.kind), Some(TypeRefKind::Name(v)) if v == n)
+        }
+        _ => false,
+    })
 }
 
 /// Whether the key path `e` says what it starts from: `\Person.name`.

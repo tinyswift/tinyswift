@@ -898,6 +898,10 @@ func __UInt_init() -> UInt {
 func __UInt8_init() -> UInt8 {
     return 0
 }
+func __UInt8_init(ascii v: Unicode.Scalar) -> UInt8 {
+    precondition(v.value < 128, "Code point value does not fit into ASCII")
+    return UInt8(v.value)
+}
 func __UInt16_init() -> UInt16 {
     return 0
 }
@@ -1139,10 +1143,15 @@ func __String_lexicographicallyPrecedes(
 func __String_elementsEqual(_ s: String, _ other: String) -> Bool {
     return s == other
 }
-func swap<T>(_ a: inout T, _ b: inout T) {
-    let x = a
-    a = b
-    b = x
+func swap<T: ~Copyable>(_ a: inout T, _ b: inout T) {
+    let x = consume a
+    a = consume b
+    b = consume x
+}
+func exchange<T: ~Copyable>(_ item: inout T, with newValue: consuming T) -> T {
+    let old = consume item
+    item = newValue
+    return old
 }
 func assert(_ condition: @autoclosure () -> Bool, _ message: @autoclosure () -> String = "") {
     precondition(condition(), message())
@@ -1419,4 +1428,10 @@ func __Bool_init(_ text: String) -> Bool? {
 }
 func __Bool_init(_ x: Bool) -> Bool {
     return x
+}
+func __Character_get_utf8(_ c: Character) -> [UInt8] {
+    return String(c).utf8
+}
+func __Character_get_utf16(_ c: Character) -> [UInt16] {
+    return __String_get_utf16(String(c))
 }

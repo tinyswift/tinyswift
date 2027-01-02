@@ -20,10 +20,16 @@ extension Checker {
         var value: Expr
         switch callee {
         case .name(let n):
-            if case .none = lookup(n) {
-                return e
-            }
             value = Expr.name(n).placed(like: e)
+            if case .none = lookup(n) {
+                // (One that a getter gives which is a method.)
+                if !getterMethods {
+                    return e
+                }
+                if case .name = calledGetter(withDynamicMember(value)).kind {
+                    return e
+                }
+            }
         case .method(let recv, let n):
             if n == callAsFunction || n == dynamicallyCall || n == "init" {
                 return e

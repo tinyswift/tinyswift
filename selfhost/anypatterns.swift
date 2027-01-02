@@ -131,8 +131,19 @@ let libraryAliases = [
 
 // Whether `files` have the word `word`; after one of `before`, if there are
 // any.
+// (Also in interpolations.)
 func hasWord(_ files: [[Token]], _ word: String, _ before: [String]) -> Bool {
     for tokens in files {
+        for t in tokens {
+            guard case .str(let parts) = t.tok else {
+                continue
+            }
+            for p in parts {
+                if case .interp(let inner) = p, hasWord([inner], word, before) {
+                    return true
+                }
+            }
+        }
         for i in tokens.indices where identText(tokens[i]) == word {
             if before.isEmpty {
                 return true
@@ -190,31 +201,9 @@ func expandIterators(_ tokens: inout [Token]) {
     }
 }
 
-// `String.UnicodeScalarView` is an array here: `[Unicode.Scalar]`.
-func expandScalarViews(_ tokens: inout [Token]) {
-    var i = 2
-    while i < tokens.count {
-        if identText(tokens[i]) == "UnicodeScalarView" && isPunctToken(tokens[i - 1], ".")
-            && identText(tokens[i - 2]) == "String" && (i == 2 || !isPunctToken(tokens[i - 3], "."))
-        {
-            let t = tokens[i - 2]
-            var new = quotedTokens("[Unicode.Scalar]", t.at, t.end)
-            new[0] = Token(
-                tok: new[0].tok, newlineBefore: t.newlineBefore, spaceBefore: t.spaceBefore, at: t.at, end: t.end)
-            tokens.replaceSubrange((i - 2)...i, with: new)
-        }
-        i += 1
-    }
-}
-
 // `TimeInterval(5)`, `IntegerLiteralType.max`: these names become those of
 // the types. As src/library_aliases.rs.
 func expandLibraryAliases(_ files: inout [[Token]]) {
-    if hasWord(files, "UnicodeScalarView", []) {
-        for f in files.indices {
-            expandScalarViews(&files[f])
-        }
-    }
     let declaring = ["struct", "enum", "func", "class", "actor", "protocol", "typealias", "associatedtype"]
     if hasWord(files, "IndexingIterator", []) && !hasWord(files, "IndexingIterator", declaring) {
         for f in files.indices {

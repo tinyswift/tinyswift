@@ -1,0 +1,5 @@
+{"below":[5],"from":[2],"full":[1,2],"half":[1,4],"items":[1,2],"spans":[[0.5,1],[2,3]],"upTo":[6.5]}
+1..<4 1...2 2 5 6.5
+[1, 2] [ClosedRange(0.5...1.0), ClosedRange(2.0...3.0)]
+Cannot initialize Range<Int> with a lowerBound (3) greater than upperBound (1)
+{"all":["b","c"]}

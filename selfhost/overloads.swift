@@ -279,7 +279,7 @@ extension Checker {
     ) throws -> ([Arg], [String]) {
         let first = owner == nil ? withDefaults(cands, args, labels) : withMemberDefaults(cands, args, labels)
         var ways = [first]
-        for c in owner == nil ? cands : usable(cands) where takesClosure(c, args) {
+        for c in closureCandidates(owner == nil ? cands : usable(cands), args) {
             if !ways.contains(where: { $0.1 == c.labels }), let all = filledArgs(c, args) {
                 ways.append((all, c.labels))
             }

@@ -33,6 +33,7 @@ func _tsGraphemeEnd(_ s: String, _ i: Int) -> Int { fatalError() }
 func _tsLastGrapheme(_ s: String) -> Int { fatalError() }
 func _tsSubstring(_ s: String, _ i: Int, _ j: Int) -> String { fatalError() }
 func _tsStrMoveEnd(_ s: String, _ i: Int, _ new: String) { fatalError() }
+func _tsStrByteAt(_ s: String, _ i: Int) -> UInt8 { fatalError() }
 func _tsScalarStart(_ s: String, _ i: Int) -> Int { fatalError() }
 func _tsGraphemeStart(_ s: String, _ end: Int) -> Int { fatalError() }
 func _tsCharacterAt(_ s: String, _ i: Int) -> Character { fatalError() }
@@ -197,6 +198,18 @@ func __strToCharacter(_ s: String) -> Character {
 // Where an object is.
 func __tsObjectBits<T>(_ x: T) -> Int {
     return __irCast(x)
+}
+
+// Where an object is, that one more reference keeps, and the object there with
+// that reference.
+func __tsKept<T>(_ x: T) -> Int {
+    var y = x
+    return __irTake(&y)
+}
+
+func __tsTaken<T>(_ bits: Int) -> T {
+    var b = bits
+    return __irTake(&b)
 }
 
 // How many references there are to the object at `bits`.

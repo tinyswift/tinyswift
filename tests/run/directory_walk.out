@@ -1,0 +1,7 @@
+[".hidden", "a", "a/deep", "a/deep/three.txt", "a/two.txt", "b", "b/four.txt", "one.txt"]
+[".hidden 1", "a 1", "b 1", "b/four.txt 2", "one.txt 1"]
+["a", "b", "deep"]
+four.txt 18
+one.txt 15
+three.txt 24
+two.txt 17

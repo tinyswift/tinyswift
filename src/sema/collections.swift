@@ -266,10 +266,10 @@ extension BidirectionalCollection {
 // Integers can be counted: such a collection only needs its bounds.
 extension RandomAccessCollection where Index == Int {
     func index(after i: Int) -> Int {
-        return i + 1
+        return i.advanced(by: 1)
     }
     func index(before i: Int) -> Int {
-        return i - 1
+        return i.advanced(by: -1)
     }
     func index(_ i: Int, offsetBy distance: Int) -> Int {
         return i + distance
@@ -432,19 +432,6 @@ func __tsPart<C: Collection>(_ c: C) -> C.SubSequence {
 extension Range: Collection, BidirectionalCollection, RandomAccessCollection where Bound: __Integer {
     typealias SubSequence = Range<Bound>
     typealias Indices = Range<Bound>
-    subscript(position: Bound) -> Bound {
-        precondition(contains(position), "Index out of range")
-        return position
-    }
-    subscript(bounds: Range<Bound>) -> Range<Bound> {
-        return bounds
-    }
-    func index(after i: Bound) -> Bound {
-        return i + 1
-    }
-    func index(before i: Bound) -> Bound {
-        return i - 1
-    }
 }
 extension ClosedRange: Collection, BidirectionalCollection, RandomAccessCollection where Bound: __Integer {
     typealias SubSequence = Range<Bound>
@@ -457,10 +444,10 @@ extension ClosedRange: Collection, BidirectionalCollection, RandomAccessCollecti
         return bounds
     }
     func index(after i: Bound) -> Bound {
-        return i + 1
+        return i.advanced(by: 1)
     }
     func index(before i: Bound) -> Bound {
-        return i - 1
+        return i.advanced(by: -1)
     }
 }
 extension ArraySlice: RandomAccessCollection {
@@ -581,5 +568,53 @@ extension Dictionary: Collection {
 extension RangeExpression {
     func relative<C: Collection>(to collection: C) -> Range<Bound> where C.Index == Bound {
         return __within(collection.startIndex, collection.endIndex) { collection.index(after: $0) }
+    }
+}
+extension Collection {
+    func prefix(while test: (Element) throws -> Bool) rethrows -> SubSequence {
+        var i = startIndex
+        while i != endIndex, try test(self[i]) {
+            i = index(after: i)
+        }
+        return self[startIndex..<i]
+    }
+    func drop(while test: (Element) throws -> Bool) rethrows -> SubSequence {
+        var i = startIndex
+        while i != endIndex, try test(self[i]) {
+            i = index(after: i)
+        }
+        return self[i..<endIndex]
+    }
+    func split(
+        maxSplits: Int = Int.max, omittingEmptySubsequences: Bool = true,
+        whereSeparator isSeparator: (Element) throws -> Bool
+    ) rethrows -> [SubSequence] {
+        precondition(maxSplits >= 0, "Must take zero or more splits")
+        var out: [SubSequence] = []
+        var start = startIndex
+        var i = startIndex
+        while i != endIndex && out.count < maxSplits {
+            let after = index(after: i)
+            if try isSeparator(self[i]) {
+                if i != start || !omittingEmptySubsequences {
+                    out.append(self[start..<i])
+                }
+                start = after
+            }
+            i = after
+        }
+        if start != endIndex || !omittingEmptySubsequences {
+            out.append(self[start..<endIndex])
+        }
+        return out
+    }
+}
+extension Collection where Element: Equatable {
+    func split(
+        separator: Element, maxSplits: Int = Int.max, omittingEmptySubsequences: Bool = true
+    ) -> [SubSequence] {
+        return split(
+            maxSplits: maxSplits, omittingEmptySubsequences: omittingEmptySubsequences,
+            whereSeparator: { (x: Element) -> Bool in x == separator })
     }
 }

@@ -23,9 +23,51 @@ impl Work {
     }
 }
 
-/// True if `f` returns `some P`.
+/// True if `f` returns `some P`, or a tuple, array or the like of them.
 pub(super) fn is_opaque(f: &FuncDecl) -> bool {
-    matches!(&f.ret, Some(TypeRef { kind: TypeRefKind::Opaque(..), .. }))
+    f.ret.as_ref().is_some_and(|t| first_opaque(t).is_some())
+}
+
+/// The types that `t` has in it, if results may have `some P` there.
+fn parts(t: &TypeRef) -> Vec<&TypeRef> {
+    match &t.kind {
+        TypeRefKind::Optional(x, _) | TypeRefKind::Array(x) => vec![x],
+        TypeRefKind::Dict(k, v) => vec![k, v],
+        TypeRefKind::Tuple(ts) => ts.iter().map(|(_, t)| t).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The first `some P` in `t`.
+pub(super) fn first_opaque(t: &TypeRef) -> Option<&TypeRef> {
+    match &t.kind {
+        TypeRefKind::Opaque(..) => Some(t),
+        _ => parts(t).into_iter().find_map(first_opaque),
+    }
+}
+
+/// The protocols of each `some P` in `t`.
+pub(super) fn protocols(t: &TypeRef) -> Vec<&(String, Span)> {
+    match &t.kind {
+        TypeRefKind::Opaque(protos, _) => protos.iter().collect(),
+        _ => parts(t).into_iter().flat_map(protocols).collect(),
+    }
+}
+
+/// The type of a result that is written `r` if a value of type `t` is
+/// returned: for `(some P)?` an optional one.
+pub(super) fn shaped(r: &TypeRef, t: Type) -> Type {
+    match &r.kind {
+        TypeRefKind::Optional(..) if t == Type::Nil => t,
+        TypeRefKind::Optional(x, _) => Type::optional(shaped(x, t.optional_inner().unwrap_or(t))),
+        TypeRefKind::Tuple(rs) => match t.tuple_elems() {
+            Some(ts) if ts.len() == rs.len() => {
+                Type::tuple(rs.iter().zip(ts).map(|((n, r), (m, t))| (n.clone().or(m), shaped(r, t))).collect())
+            }
+            _ => t,
+        },
+        _ => t,
+    }
 }
 
 impl Checker {
@@ -245,6 +287,7 @@ impl Checker {
         let filling = std::mem::replace(&mut self.filling, false);
         let open = self.opaque_open.len();
         let saved_ret = self.infer_ret.replace(None);
+        let saved_shape = std::mem::replace(&mut self.infer_shape, f.ret.clone());
         // (`signature` finds it open.)
         self.opaque_open.push(String::new());
         let mut r = self.open_body(&mut body, *owner);
@@ -254,6 +297,7 @@ impl Checker {
             d.span = f.name_span;
         }
         let found = std::mem::replace(&mut self.infer_ret, saved_ret).flatten();
+        self.infer_shape = saved_shape;
         let key = std::mem::take(&mut self.opaque_open[open]);
         self.opaque_open.truncate(open);
         self.scopes.truncate(1);
@@ -263,8 +307,13 @@ impl Checker {
         self.filling = filling;
         let span = f.ret.as_ref().map(|r| r.span).unwrap_or(f.name_span);
         let r = match (r, found) {
-            (Ok(()), Some((t, tspan))) if t != Type::Unknown => {
-                self.check_opaque(&f.name, f.ret.as_ref().unwrap(), t, tspan).map(|()| {
+            (Ok(()), Some((t, tspan))) if t != Type::Unknown && t != Type::Nil => {
+                // (`some P<Output>` names the associated types of the owner.)
+                let around = self.sig_owner;
+                self.sig_owner = owner.map(|(id, _)| id).or(around);
+                let checked = self.check_opaque(&f.name, f.ret.as_ref().unwrap(), t, tspan);
+                self.sig_owner = around;
+                checked.map(|()| {
                     self.opaque.insert(key, t);
                     Ok(t)
                 })
@@ -294,7 +343,22 @@ impl Checker {
     /// Checks that `t`, what `name` returns or is, is what its `some P`,
     /// `ret`, says.
     pub(super) fn check_opaque(&mut self, name: &str, ret: &TypeRef, t: Type, span: Span) -> Result<()> {
-        let TypeRefKind::Opaque(protos, same) = &ret.kind else { unreachable!() };
+        let TypeRefKind::Opaque(protos, same) = &ret.kind else {
+            let inner: Vec<Type> = match t {
+                _ if first_opaque(ret).is_none() => return Ok(()),
+                Type::Dict(_) => t.dict_types().map(|(k, v)| vec![k, v]).unwrap_or_default(),
+                _ => match t.tuple_elems() {
+                    Some(ts) => ts.into_iter().map(|(_, t)| t).collect(),
+                    None => t.optional_inner().or(t.array_elem()).into_iter().collect(),
+                },
+            };
+            let parts = parts(ret);
+            if parts.len() != inner.len() {
+                let message = format!("cannot convert return expression of type '{t}' to the result type of '{name}'");
+                return Err(Diagnostic::error(span, message));
+            }
+            return parts.into_iter().zip(inner).try_for_each(|(r, t)| self.check_opaque(name, r, t, span));
+        };
         for (p, _) in protos {
             if !self.conforms_to(t, p) {
                 return Err(Diagnostic::error(span, format!("return type '{t}' does not conform to protocol '{p}'"))

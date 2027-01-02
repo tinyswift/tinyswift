@@ -265,7 +265,7 @@ impl Checker {
         let plain = |t: &TypeRef| standins::replaced(t, &aliases);
         let mut found: Option<TypeRef> = None;
         // `let id = 5`, whose type is that of its value.
-        let mut valued: Option<(String, Expr)> = None;
+        let mut valued: Option<(String, Expr, TypeRef)> = None;
         // The member whose `some P` it is.
         let mut opaque = None;
         // What Swift's own protocols say: the types of `next()` and
@@ -342,9 +342,9 @@ impl Checker {
                     .find(|f| f.name == pr.name)
                     .and_then(|f| f.ty.as_ref())
                     .or_else(|| getter.and_then(|m| m.ret.as_ref()));
-                if have.is_none() && matches!(&pr.ty.kind, TypeRefKind::Name(n) if n == member) {
+                if have.is_none() && standins::mentions(&pr.ty, member) {
                     let field = decls.fields.iter().find(|f| f.name == pr.name);
-                    valued = valued.or(field.and_then(|f| Some((f.name.clone(), f.default.clone()?))));
+                    valued = valued.or(field.and_then(|f| Some((f.name.clone(), f.default.clone()?, plain(&pr.ty)))));
                 }
                 if let Some(t) = have.and_then(|h| match_refs(&plain(&pr.ty), h, member)) {
                     found = Some(t.clone());
@@ -371,9 +371,16 @@ impl Checker {
             }
             return self.member_type(t, "Element", Span::default()).map(Some);
         }
-        if let (None, Some((name, mut value))) = (&found, valued) {
+        if let (None, Some((name, mut value, written))) = (&found, valued) {
+            // (`var all: [Item] { get }`)
+            let names = [member.to_string()];
+            let part = |cx: &Self, t: Type| {
+                let mut bound = HashMap::new();
+                _ = unify(&written, t, &names, &mut bound, written.span, &cx.instance_args);
+                bound.remove(member)
+            };
             let known = self.struct_info(id).fields.iter().find(|f| f.name == name).map(|f| f.ty);
-            if let Some(t) = known.filter(|t| *t != Type::Unknown) {
+            if let Some(t) = known.filter(|t| *t != Type::Unknown).and_then(|t| part(self, t)) {
                 return Ok(Some(t));
             }
             let owner = self.sig_owner.replace(id);
@@ -382,6 +389,7 @@ impl Checker {
             if let Ok(t) = t
                 && !has_unknown(t)
                 && t != Type::Nil
+                && let Some(t) = part(self, t)
             {
                 return Ok(Some(t));
             }
@@ -390,7 +398,7 @@ impl Checker {
         let params = self.type_decls[&id].params.clone();
         let saved = std::mem::replace(&mut self.type_params, params);
         let saved_owner = self.sig_owner.replace(id);
-        let r = match opaque.filter(|_| matches!(tr.kind, TypeRefKind::Opaque(..))) {
+        let r = match opaque.filter(|_| opaque::first_opaque(&tr).is_some()) {
             Some(m) => self.member_result(&m, id),
             None => self.resolve_type(&tr),
         };
@@ -485,7 +493,7 @@ impl Checker {
                         let other = self.resolve_type(tr);
                         self.type_params = saved;
                         let other = other?;
-                        if t != other {
+                        if t.as_value() != other.as_value() {
                             return Err(Diagnostic::error(
                                 span,
                                 format!("{what} requires the types '{t}' and '{other}' be equivalent"),

@@ -79,6 +79,10 @@ extension Checker {
             if depends || makesOpen(x) {
                 return Operand(ty: nil, value: e, source: e)
             }
+            // `<|> text.map { .null }`: the other operand may say of what.
+            if error.message.hasPrefix("cannot infer contextual base"), callsWithClosure(x) {
+                return Operand(ty: nil, value: e, source: e)
+            }
             // A name or a value that is wrong whatever the operator is.
             throw error.within(expr: e)
         }
@@ -106,6 +110,24 @@ extension Checker {
             }
         }
         return out
+    }
+
+    // Whether Swift's own operator `name` takes `operands`: a number and a
+    // literal that can be one of its type.
+    func isPlain(_ name: String, _ operands: [Operand]) -> Bool {
+        if operands.count != 2 || !["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!="].contains(name) {
+            return false
+        }
+        func fits(_ x: Operand, _ n: Operand) -> Bool {
+            guard let t = x.ty, isNumeric(t), !isLiteral(x.value), isLiteral(n.value) else {
+                return false
+            }
+            if isFloat(t) {
+                return true
+            }
+            return n.ty != nil && !isFloat(n.ty!)
+        }
+        return fits(operands[0], operands[1]) || fits(operands[1], operands[0])
     }
 
     // The function for the operator `name` that suits the operands, if the
@@ -185,6 +207,11 @@ extension Checker {
                     best.append(sig)
                 }
             }
+        }
+        // `x * 2` is a `Double` for such an `x`, also where the program can
+        // multiply one by what a number may stand for, too.
+        if expected == nil && !best.isEmpty && bestScore < 2 * operands.count && isPlain(operatorSymbol(name), operands) {
+            return nil
         }
         if best.count > 1 {
             throw CheckError(message: "ambiguous use of operator '\(operatorSymbol(name))'")
@@ -434,7 +461,7 @@ extension Checker {
         // (The library's generic ones are those of `RangeReplaceableCollection`,
         // and those that it gives a type of the program are of `Numeric`.
         // Times also take seconds and intervals, and measurements numbers.)
-        let isTime = owner == "DispatchTime" || owner == "DispatchWallTime" || owner?.hasPrefix("Measurement<") == true
+        let isTime = owner == "DispatchTime" || owner == "DispatchWallTime" || owner == "Int128" || owner == "UInt128" || owner?.hasPrefix("Measurement<") == true
         let isGiven = f.nameAt == noPlace
             && (isTime || owner.map({ conforms(selfTypeOf($0), "AdditiveArithmetic") }) == true)
         if !isOperator(f.name) || (f.nameAt == noPlace && f.generics.isEmpty && !isGiven) {
@@ -486,4 +513,24 @@ func isCustomOperator(_ name: String) -> Bool {
         "prefix -", "prefix !", "prefix ~",
     ]
     return !own.contains(name) && !name.hasSuffix("=")
+}
+
+// Whether `e` is a call with a closure, or a member of one.
+func callsWithClosure(_ e: Expr) -> Bool {
+    switch e.kind {
+    case .call(let callee, let args):
+        for a in args {
+            if case .closure = a.value.kind {
+                return true
+            }
+        }
+        if case .method(let base, _) = callee {
+            return callsWithClosure(base)
+        }
+        return false
+    case .member(let base, _):
+        return callsWithClosure(base)
+    default:
+        return false
+    }
 }

@@ -14,6 +14,8 @@
 // those of closures that are arguments of `@Lines` parameters; the parser
 // makes the statements (`builtBody`). As src/parser/builders.rs.
 
+let callAsFunctionName = "callAsFunction"
+
 // A type marked `@resultBuilder`.
 struct ResultBuilder {
     // `Page.Lines`: with the types that it is in.
@@ -263,6 +265,7 @@ func findBuilders(in files: inout [[Token]]) throws -> BuilderTable {
     try finder.attributes()
     try finder.takers()
     finder.memberwise()
+    finder.callableValues()
     finder.calls()
     // The marks are done with.
     for f in 0..<files.count where finder.marks[f].contains(true) {
@@ -500,10 +503,103 @@ struct BuilderFinder {
                     params.append(made)
                 }
                 if some {
+                    // (Under the name of the type, which no function has.)
+                    if name == callAsFunctionName, let b = within(f, i) {
+                        functions["\(name) \(b.name)", default: []].append(params)
+                    }
                     functions[name, default: []].append(params)
                 }
             }
         }
+    }
+
+    // The type that the variable or parameter named at `i` has, as far as it
+    // is written there: `let div = Tag("div")`, `div: Tag`.
+    func writtenType(_ tokens: [Token], _ i: Int) -> String {
+        if isPunctIn(tokens, i + 1, ":") {
+            return wordText(tokens, i + 2)
+        }
+        let declared = isPunctIn(tokens, i - 1, "let") || isPunctIn(tokens, i - 1, "var") || isPunctIn(tokens, i - 1, ",")
+        let made = isPunctIn(tokens, i + 3, "(") || isPunctIn(tokens, i + 3, ".") || isPunctIn(tokens, i + 3, "<")
+        return declared && made && isPunctIn(tokens, i + 1, "=") ? wordText(tokens, i + 2) : ""
+    }
+
+    // The values that are called as functions with builders: the variables of
+    // such types, added to `functions`, and the types.
+    mutating func callableValues() {
+        if functions[callAsFunctionName] == nil {
+            return
+        }
+        for tokens in files {
+            for i in 0..<max(tokens.count - 3, 0) {
+                let n = identText(tokens[i])
+                if n.isEmpty || functions[n] != nil {
+                    continue
+                }
+                let t = writtenType(tokens, i)
+                if !t.isEmpty, let params = functions["\(callAsFunctionName) \(t)"] {
+                    functions[n] = params
+                }
+            }
+        }
+    }
+
+    // What the value in the parentheses that end at `end` takes when it is
+    // called: `(div.id("a")) { ... }`.
+    func calledValue(_ tokens: [Token], _ end: Int) -> [[BuilderParam]]? {
+        if !isPunctToken(tokens[end], ")") || !isPunctIn(tokens, end + 1, "{") || functions[callAsFunctionName] == nil {
+            return nil
+        }
+        var depth = 0
+        var open = end
+        while true {
+            if isPunctToken(tokens[open], ")") {
+                depth += 1
+            } else if isPunctToken(tokens[open], "(") {
+                depth -= 1
+            }
+            if depth == 0 {
+                break
+            }
+            if open == 0 {
+                return nil
+            }
+            open -= 1
+        }
+        if open == 0 {
+            return nil
+        }
+        // (Not a call `f(x) { ... }`, and not the condition of `if (x) { ... }`.)
+        let afterValue =
+            !identText(tokens[open - 1]).isEmpty || isPunctToken(tokens[open - 1], ")") || isPunctToken(tokens[open - 1], "]")
+        if afterValue && !tokens[open].newlineBefore {
+            return nil
+        }
+        depth = 0
+        var k = open
+        while k >= 0 {
+            let t = tokens[k]
+            let opens = k < open && (isPunctToken(t, "(") || isPunctToken(t, "["))
+            if depth == 0 {
+                if ["if", "while", "guard", "switch", "for"].contains(where: { isPunctToken(t, $0) }) {
+                    return nil
+                }
+                if opens || isPunctToken(t, "{") || isPunctToken(t, "}") || isPunctToken(t, ";") {
+                    break
+                }
+            }
+            if opens {
+                depth -= 1
+            } else if isPunctToken(t, ")") || isPunctToken(t, "]") {
+                depth += 1
+            }
+            if depth == 0 && t.newlineBefore {
+                break
+            }
+            k -= 1
+        }
+        let first = wordText(tokens, open + 1)
+        return functions["\(callAsFunctionName) \(first)"] ?? functions[first]
     }
 
     func param(_ p: [Token], _ builder: BuilderUse?) throws -> BuilderParam {
@@ -566,6 +662,17 @@ struct BuilderFinder {
         }
     }
 
+    // Whether the name at `i` is that of a type, which a body can follow:
+    // `-> Page {`, `var all: Page {`, `extension Page {`.
+    func namesType(_ tokens: [Token], _ i: Int) -> Bool {
+        if i > 0 && (isPunctToken(tokens[i - 1], "->") || identText(tokens[i - 1]) == "extension") {
+            return true
+        }
+        return i > 2 && isPunctToken(tokens[i - 1], ":")
+            && (isPunctToken(tokens[i - 3], "var") || isPunctToken(tokens[i - 3], "struct")
+                || isPunctToken(tokens[i - 3], "enum") || identText(tokens[i - 3]) == "class")
+    }
+
     // Finds the closures that the calls of `functions` give them.
     mutating func calls() {
         if functions.isEmpty {
@@ -575,7 +682,13 @@ struct BuilderFinder {
             let tokens = files[f]
             for i in 0..<tokens.count {
                 let n = identText(tokens[i])
-                if n.isEmpty || isPunctIn(tokens, i - 1, "func") {
+                if n.isEmpty {
+                    if let overloads = calledValue(tokens, i) {
+                        call(tokens, i, overloads)
+                    }
+                    continue
+                }
+                if isPunctIn(tokens, i - 1, "func") || namesType(tokens, i) {
                     continue
                 }
                 if let overloads = functions[n] {

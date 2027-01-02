@@ -125,6 +125,20 @@ fn after(tokens: &[Token], i: usize, newline: bool, out: &mut Vec<Token>) -> usi
     }
 }
 
+/// The name of the enum that `tokens` end in.
+fn enum_around(tokens: &[Token]) -> &str {
+    let mut depth = 0;
+    for (i, t) in tokens.iter().enumerate().rev() {
+        match t.tok {
+            Tok::RBrace => depth += 1,
+            Tok::LBrace => depth -= 1,
+            Tok::Enum if depth < 0 => return word(tokens.get(i + 1)),
+            _ => {}
+        }
+    }
+    ""
+}
+
 /// Drops the unavailable declarations from `tokens`.
 pub fn drop(tokens: Vec<Token>) -> (Vec<Token>, Names) {
     let mut names = Names::new();
@@ -156,6 +170,9 @@ pub fn drop(tokens: Vec<Token>) -> (Vec<Token>, Names) {
         };
         if !name.is_empty() {
             names.insert(name.to_string(), message);
+        }
+        if tokens[at].tok == Tok::Case {
+            names.insert(format!("case {}", enum_around(&out)), None);
         }
         i = declaration(&tokens, at);
         if is(&tokens, i, &Tok::Semi) {

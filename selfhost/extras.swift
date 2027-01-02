@@ -9,6 +9,13 @@ struct Extra {
     let names: [String]
 }
 
+// The encodings of strings other than UTF-8.
+let encodingNames = [
+    "ascii", "isoLatin1", "windowsCP1252", "utf16", "unicode", "utf16BigEndian",
+    "utf16LittleEndian", "utf32", "utf32BigEndian", "utf32LittleEndian",
+    "allowLossyConversion", "lengthOfBytes", "canBeConverted",
+]
+
 let libraryExtras = [
     Extra(
         section: "units", foundation: true,
@@ -55,12 +62,39 @@ let libraryExtras = [
         names: ["NSError", "CustomNSError", "CocoaError", "NSLocalizedDescriptionKey", "NSLocalizedFailureReasonErrorKey", "NSLocalizedRecoverySuggestionErrorKey", "NSUnderlyingErrorKey", "NSCocoaErrorDomain", "NSPOSIXErrorDomain", "NSURLErrorDomain"]),
     Extra(section: "anySequences", foundation: false, names: ["Sequence", "IteratorProtocol", "Collection", "BidirectionalCollection", "RandomAccessCollection"]),
     Extra(section: "anyCollections", foundation: false, names: ["Collection", "BidirectionalCollection", "RandomAccessCollection"]),
-    Extra(section: "slots", foundation: false, names: ["UnsafePointer", "UnsafeMutablePointer", "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "withUnsafeBufferPointer", "withUnsafeMutableBufferPointer", "withUnsafePointer", "withUnsafeMutablePointer", "withUnsafeTemporaryAllocation", "withContiguousStorageIfAvailable", "unsafeUninitializedCapacity"]),
+    Extra(section: "slots", foundation: false, names: ["UnsafePointer", "UnsafeMutablePointer", "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "withUnsafeBufferPointer", "withUnsafeMutableBufferPointer", "withUnsafePointer", "withUnsafeMutablePointer", "withUnsafeTemporaryAllocation", "withUTF8", "withContiguousStorageIfAvailable", "unsafeUninitializedCapacity"]),
     Extra(section: "cLibrary", foundation: true, names: ["malloc", "free", "realloc", "calloc", "memcpy", "memmove", "memset", "memcmp", "strlen", "strncmp", "strcmp", "strdup", "strncpy", "strcpy", "strcat", "atof", "atol", "atoi", "isupper", "islower", "isalpha", "isdigit", "isalnum", "isspace", "ispunct", "isxdigit", "toupper", "tolower", "qsort"]),
     Extra(section: "cTimes", foundation: true, names: ["time", "difftime", "CLOCKS_PER_SEC"]),
     Extra(section: "cNumbers", foundation: true, names: ["INT8_MAX", "INT8_MIN", "UINT8_MAX", "INT16_MAX", "INT16_MIN", "UINT16_MAX", "INT32_MAX", "INT32_MIN", "UINT32_MAX", "INT64_MAX", "INT64_MIN", "UINT64_MAX", "INT_MAX", "INT_MIN", "UINT_MAX", "LONG_MAX", "LONG_MIN", "DBL_MAX", "DBL_MIN", "DBL_EPSILON", "FLT_MAX", "FLT_MIN", "FLT_EPSILON"]),
     Extra(
         section: "contiguousBuffers", foundation: false, names: ["withUnsafeBufferPointer", "withUnsafeMutableBufferPointer"]),
+    Extra(section: "timers", foundation: true, names: ["Timer"]),
+    Extra(section: "logs", foundation: true, names: ["NSLog"]),
+    Extra(section: "caches", foundation: true, names: ["NSCache"]),
+    Extra(section: "int128", foundation: false, names: ["Int128", "UInt128"]),
+    Extra(section: "rangeSets", foundation: false, names: ["RangeSet", "DiscontiguousSlice", "removeSubranges", "removingSubranges", "moveSubranges"]),
+    Extra(section: "encodings", foundation: true, names: encodingNames),
+    Extra(section: "numberLocales", foundation: true, names: []),
+    Extra(section: "listStyles", foundation: true, names: ["list"]),
+    Extra(section: "byteStyles", foundation: true, names: ["byteCount"]),
+    Extra(section: "textSearches", foundation: true, names: ["rangeOfCharacter", "enumerateSubstrings"]),
+    Extra(section: "isoDates", foundation: true, names: ["ISO8601DateFormatter"]),
+    Extra(section: "objects", foundation: true, names: ["NSObject"]),
+    Extra(
+        section: "erasedCollections", foundation: false,
+        names: ["AnyCollection", "AnyBidirectionalCollection", "AnyRandomAccessCollection", "AnyIndex"]),
+    Extra(section: "setAlgebra", foundation: false, names: ["SetAlgebra"]),
+    Extra(section: "unsafelyUnwrapped", foundation: false, names: ["unsafelyUnwrapped"]),
+    Extra(
+        section: "calendarSearches", foundation: true,
+        names: ["nextDate", "enumerateDates", "bySetting", "matchesComponents"]),
+    Extra(
+        section: "stringViews", foundation: false,
+        names: [
+            "__utf8View", "__utf16View", "__scalarView", "__UTF8View", "__UTF8Part", "__UTF16View", "__ScalarView",
+            "__ScalarPart", "samePosition", "within",
+    ]),
+    Extra(section: "indexPaths", foundation: true, names: ["IndexPath"]),
 ]
 
 // What programs that need normal forms and text without accents name.
@@ -72,12 +106,13 @@ let normalFormNames = [
 // C's functions on numbers that are always there, and those that few programs
 // need. (A program that declares some of them itself still gets the others.)
 let commonMath = ["floor", "ceil", "round", "trunc", "sqrt", "exp", "log", "log2", "log10", "sin", "cos", "tan", "pow", "atan2", "hypot", "fmod"]
-let moreMath = ["asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp2", "expm1", "log1p", "cbrt", "fabs", "rint", "nearbyint", "fmin", "fmax", "fdim", "copysign", "remainder", "scalbn", "ldexp", "logb", "ilogb", "modf", "frexp", "M_E", "M_LOG2E", "M_LOG10E", "M_LN2", "M_LN10", "M_PI", "M_PI_2", "M_PI_4", "M_1_PI", "M_2_PI", "M_2_SQRTPI", "M_SQRT2", "M_SQRT1_2"]
+let moreMath = ["asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp2", "expm1", "log1p", "cbrt", "fabs", "lround", "llround", "lrint", "llrint", "rint", "nearbyint", "fmin", "fmax", "fdim", "copysign", "remainder", "scalbn", "ldexp", "logb", "ilogb", "modf", "frexp", "M_E", "M_LOG2E", "M_LOG10E", "M_LN2", "M_LN10", "M_PI", "M_PI_2", "M_PI_4", "M_1_PI", "M_2_PI", "M_2_SQRTPI", "M_SQRT2", "M_SQRT1_2"]
 
 // What programs that ask for the properties of a scalar name.
 let scalarNames = ["unicodeScalars", "Unicode", "UnicodeScalar"]
 
-// What programs that format a `Duration` name.
+// What programs that format a `Date` or a `Duration` name.
+let datedNames = ["Date", "Calendar", "DateFormatter", "ISO8601DateFormatter"]
 let durationNames = ["Duration", "ContinuousClock", "SuspendingClock", "measure", "minuteSecond", "hourMinuteSecond"]
 
 // The sections that `tokens` need.
@@ -103,8 +138,9 @@ func extraSections(_ tokens: [Token]) -> [String] {
         }
         if x.section == "durations" || x.section == "dateFormats" || x.section == "scalarProperties" {
             let scalars = x.section == "scalarProperties"
-            let types = scalars ? scalarNames : x.section == "durations" ? durationNames : ["Date"]
-            if members.contains(scalars ? "properties" : "formatted") && types.contains(where: { words.contains($0) }) {
+            let types = scalars ? scalarNames : x.section == "durations" ? durationNames : datedNames
+            let parses = x.section == "dateFormats" && words.contains("strategy")
+            if (parses || members.contains(scalars ? "properties" : "formatted")) && types.contains(where: { words.contains($0) }) {
                 out.append(x.section)
             }
             continue
@@ -117,7 +153,7 @@ func extraSections(_ tokens: [Token]) -> [String] {
         }
         if x.section == "cVarArgs" || x.section == "nsStringArgs" {
             // (`String(format: f, arguments: xs)`)
-            let arguments = words.contains("CVarArg") || (words.contains("format") && words.contains("arguments"))
+            let arguments = words.contains("CVarArg") || words.contains("NSLog") || (words.contains("format") && words.contains("arguments"))
             if arguments && (x.section == "cVarArgs" || out.contains("nsStrings")) {
                 out.append(x.section)
             }
@@ -152,6 +188,33 @@ func extraSections(_ tokens: [Token]) -> [String] {
             out.append(x.section)
             continue
         }
+        if x.section == "rangeSets" {
+            // (`indices(` is a call of `indices`.)
+            if words.contains("RangeSet") || words.contains("indices(") || x.names.contains(where: { members.contains($0) }) {
+                out.append(x.section)
+            }
+            continue
+        }
+        if x.section == "isoDates" && out.contains("dateFormats") {
+            // (What dates are read with.)
+            out.append(x.section)
+            continue
+        }
+        if x.section == "encodings" {
+            let types = words.contains("Encoding") || words.contains("__StringEncoding") || (words.contains("bytes") && words.contains("encoding"))
+            if types || words.contains("allowLossyConversion") || x.names.contains(where: { members.contains($0) }) {
+                out.append(x.section)
+            }
+            continue
+        }
+        if x.section == "numberLocales" || x.section == "listStyles" {
+            // (`.number.locale(.init(identifier: "de_DE"))`)
+            let locales = x.section == "numberLocales"
+            if locales ? members.contains("locale") && (members.contains("formatted") || members.contains("number")) : words.contains("formatted") && members.contains("list") {
+                out.append(x.section)
+            }
+            continue
+        }
         let searching = x.section == "searching"
         if x.names.contains(where: { (searching ? members : words).contains($0) }) || (searching && searches(tokens)) {
             out.append(x.section)
@@ -174,6 +237,9 @@ func collectWords(_ tokens: [Token], _ words: inout Set<String>, _ members: inou
             let word = identText(t)
             if !word.isEmpty {
                 words.insert(word)
+                if word == "indices" && i + 1 < tokens.count && isPunctToken(tokens[i + 1], "(") {
+                    words.insert("indices(")
+                }
                 if i > 0 && isPunctToken(tokens[i - 1], ".") {
                     members.insert(word)
                 }

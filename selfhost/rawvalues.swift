@@ -31,7 +31,7 @@ struct RawCase {
         for t in value {
             switch t.tok {
             case .int(let v):
-                out += "\(integerLiteral(v) ?? 0)"
+                out += literalDecimal(v)
             case .float(let v):
                 out += plainDecimal(v)
             case .str(let parts):
@@ -273,7 +273,7 @@ func fillRawValues(_ raw: String, _ cases: inout [RawCase]) throws {
             }
         } else if let t = cases[k].value.last, case .int(let v) = t.tok {
             let isNegative = cases[k].value.count > 1
-            next = CaseNumber(isNegative: isNegative, magnitude: integerLiteral(v) ?? 0).next()
+            next = CaseNumber(isNegative: isNegative, magnitude: integerLiteral(v) ?? UInt64.max).next()
         } else {
             next = nil
         }

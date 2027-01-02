@@ -53,29 +53,8 @@ fn iterators(tokens: &mut Vec<Token>) {
     }
 }
 
-/// `String.UnicodeScalarView` is an array here: `[Unicode.Scalar]`.
-fn scalar_views(tokens: &mut Vec<Token>) {
-    let mut i = 2;
-    while i < tokens.len() {
-        if is_word(&tokens[i], "UnicodeScalarView")
-            && tokens[i - 1].tok == Tok::Dot
-            && is_word(&tokens[i - 2], "String")
-            && (i == 2 || tokens[i - 3].tok != Tok::Dot)
-        {
-            let first = tokens[i - 2].clone();
-            let plain = |tok| Token { tok, newline_before: false, space_before: false, ..first.clone() };
-            let scalar =
-                [Tok::Ident("Unicode".into()), Tok::Dot, Tok::Ident("Scalar".into()), Tok::RBracket].map(plain);
-            tokens[i - 2].tok = Tok::LBracket;
-            tokens.splice(i - 1..=i, scalar);
-        }
-        i += 1;
-    }
-}
-
 /// Replaces them in `tokens`, unless the program declares such a name.
 pub fn expand(tokens: &mut Vec<Token>) {
-    scalar_views(tokens);
     if !tokens.windows(2).any(|w| {
         is_word(&w[1], "IndexingIterator")
             && (matches!(w[0].tok, Tok::Struct | Tok::Enum)

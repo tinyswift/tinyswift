@@ -86,6 +86,25 @@ extension Checker {
         return try existentialType([metatypeProtocol(c)], [])
     }
 
+    // The type of `[Animal.self, Dog.self]`'s elements: `C.Type` for the class
+    // that all inherit from, if `types` are types of several classes.
+    mutating func commonClassType(_ types: [Ty]) throws -> Ty? {
+        var all: [Ty] = []
+        for t in types {
+            guard let c = metatypeOf(t), isClass(c) else {
+                return nil
+            }
+            all.append(c)
+        }
+        guard let first = all.first, !all.allSatisfy({ same($0, first) }) else {
+            return nil
+        }
+        for name in ancestors(first) where all.allSatisfy({ ancestors($0).contains(name) }) {
+            return try classMetatype(.named(name))
+        }
+        return nil
+    }
+
     // The class `C` if `any` is what `C.Type` holds the types of.
     func classHeld(_ any: [String]) -> Ty? {
         return any.count == 1 && constraints.userClasses[any[0]] != nil ? .named(any[0]) : nil
@@ -365,6 +384,60 @@ extension Checker {
         }
     }
 
+    // The chain `e` with the `Int?` that it starts with as a type, and
+    // whether it has another `?`.
+    func optionalBase(_ e: Expr) -> (Expr, Bool)? {
+        let kind: ExprKind
+        let more: Bool
+        switch e.kind {
+        case .bind(let x):
+            if mayNameType(e) {
+                guard let t = namedType(e) else {
+                    return nil
+                }
+                return (Expr(kind: .typeExpr(t), at: e.at, nameAt: e.nameAt, end: e.end), false)
+            }
+            guard let (chain, _) = optionalBase(x) else {
+                return nil
+            }
+            kind = .bind(chain)
+            more = true
+        case .member(let x, let m):
+            guard let (chain, rest) = optionalBase(x) else {
+                return nil
+            }
+            kind = .member(chain, m)
+            more = rest
+        case .field(let x, let i):
+            guard let (chain, rest) = optionalBase(x) else {
+                return nil
+            }
+            kind = .field(chain, i)
+            more = rest
+        case .force(let x):
+            guard let (chain, rest) = optionalBase(x) else {
+                return nil
+            }
+            kind = .force(chain)
+            more = rest
+        case .subscriptExpr(let x, let i):
+            guard let (chain, rest) = optionalBase(x) else {
+                return nil
+            }
+            kind = .subscriptExpr(chain, i)
+            more = rest
+        case .call(.method(let x, let m), let args):
+            guard let (chain, rest) = optionalBase(x) else {
+                return nil
+            }
+            kind = .call(.method(chain, m), args)
+            more = rest
+        default:
+            return nil
+        }
+        return (Expr(kind: kind, at: e.at, nameAt: e.nameAt, end: e.end), more)
+    }
+
     // The type that `e` names.
     func namedType(_ e: Expr) -> TypeRef? {
         namedTypeOf(e)
@@ -381,6 +454,10 @@ extension Checker {
             // `Int?.self`
             if case .member(let b, "self") = x.kind, case .bind = b.kind, mayNameType(b) {
                 return try withTypes(x)
+            }
+            // `Int?.parse("7")`
+            if let (chain, more) = optionalBase(x) {
+                return more ? Expr(kind: .optional(chain), at: e.at, nameAt: e.nameAt, end: e.end) : chain
             }
         case .member(let base, "self"):
             guard mayNameType(base), let r = namedType(base) else {
@@ -439,7 +516,9 @@ extension Checker {
                     return Expr(kind: .cast(made, "as!", type)).placed(like: e)
                 }
                 (typeAt, typeEnd) = (e.at, e.end)
-                return metatypeCall(try genericType(metatypeName, [t]), args).placed(like: e)
+                let meta = try genericType(metatypeName, [t])
+                // (The type of such a type is taken to be itself.)
+                return metatypeCall(meta, same(meta, t) ? [] : args).placed(like: e)
             case .name(mirrorOf) where args.count == 1:
                 return try mirror(args[0].value, e)
             case .name(typeOfName):

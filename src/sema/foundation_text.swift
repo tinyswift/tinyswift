@@ -6,6 +6,10 @@ protocol LocalizedError: Error {
     var recoverySuggestion: String? { get }
     var helpAnchor: String? { get }
 }
+// (There are no tables of translations.)
+func NSLocalizedString(_ key: String, tableName: String? = nil, value: String = "", comment: String) -> String {
+    return value.isEmpty ? key : value
+}
 extension LocalizedError {
     var errorDescription: String? { return nil }
     var failureReason: String? { return nil }
@@ -313,20 +317,147 @@ func __tsHexDigit(_ b: UInt8) -> UInt8? {
         return nil
     }
 }
+// How numbers are written in a language: what stands between groups of
+// digits and before the fraction, and where signs of money and `%` go.
+struct __LocaleNumbers {
+    var group = ","
+    var point = "."
+    // How many digits have to stand before the first group of three.
+    var least = 1
+    // Whether the groups after the first have two digits, as in India.
+    var pairs = false
+    var percent = "%"
+    var moneyLast = false
+    var moneySpace = ""
+    var region = "US"
+}
+func __Locale_numbers(_ identifier: String) -> __LocaleNumbers {
+    let parts = identifier.split { $0 == "_" || $0 == "-" || $0 == "@" }.map { String($0) }
+    let language = parts.first ?? "en"
+    let region = parts.dropFirst().first { $0.count == 2 } ?? ""
+    let space = "\u{a0}"
+    switch language {
+    case "en":
+        return __LocaleNumbers(pairs: region == "IN", region: region.isEmpty ? "US" : region)
+    case "hi":
+        return __LocaleNumbers(pairs: true, region: "IN")
+    case "ja", "ko", "zh":
+        return __LocaleNumbers(region: region.isEmpty ? (language == "ja" ? "JP" : language == "ko" ? "KR" : "CN") : region)
+    case "de":
+        if region == "CH" {
+            return __LocaleNumbers(group: "’", moneySpace: space, region: region)
+        }
+        return __LocaleNumbers(group: ".", point: ",", percent: space + "%", moneyLast: true, moneySpace: space, region: "DE")
+    case "fr":
+        let group = region == "CA" ? space : "\u{202f}"
+        return __LocaleNumbers(
+            group: group, point: ",", percent: group + "%", moneyLast: true, moneySpace: space,
+            region: region.isEmpty ? "FR" : region)
+    case "es":
+        if region == "MX" || region == "US" {
+            return __LocaleNumbers(region: region)
+        }
+        return __LocaleNumbers(
+            group: ".", point: ",", least: 2, percent: space + "%", moneyLast: true, moneySpace: space, region: "ES")
+    case "it":
+        return __LocaleNumbers(group: ".", point: ",", moneyLast: true, moneySpace: space, region: "IT")
+    case "nl", "id", "tr":
+        let turkish = language == "tr"
+        return __LocaleNumbers(
+            group: ".", point: ",", moneySpace: turkish ? "" : space, region: turkish ? "TR" : language == "nl" ? "NL" : "ID")
+    case "pt":
+        if region == "PT" {
+            return __LocaleNumbers(group: space, point: ",", least: 2, moneyLast: true, moneySpace: space, region: region)
+        }
+        return __LocaleNumbers(group: ".", point: ",", moneySpace: space, region: "BR")
+    case "ru", "sv", "nb", "da", "fi", "cs", "uk", "pl":
+        return __LocaleNumbers(
+            group: language == "da" ? "." : space, point: ",", least: language == "pl" ? 2 : 1,
+            percent: language == "pl" ? "%" : space + "%", moneyLast: true, moneySpace: space,
+            region: ["ru": "RU", "sv": "SE", "nb": "NO", "da": "DK", "fi": "FI", "cs": "CZ", "uk": "UA"][language] ?? "PL")
+    default:
+        return __LocaleNumbers()
+    }
+}
+// The sign for money, where `region` is the reader's country.
+func __Locale_money(_ code: String, _ region: String) -> String {
+    if region != "US" {
+        switch (region, code) {
+        case ("CA", "CAD"), ("AU", "AUD"), ("NZ", "NZD"), ("MX", "MXN"), ("HK", "HKD"), ("SG", "SGD"): return "$"
+        case ("CA", "USD"), ("GB", "USD"), ("BR", "USD"): return "US$"
+        case ("FR", "USD"): return "$US"
+        case ("CN", "CNY"): return "¥"
+        case ("JP", "JPY"): return "￥"
+        case ("PL", "PLN"): return "zł"
+        case ("SE", "SEK"), ("NO", "NOK"), ("DK", "DKK"): return region == "DK" ? "kr." : "kr"
+        case ("CZ", "CZK"): return "Kč"
+        case ("RU", "RUB"): return "₽"
+        case ("UA", "UAH"): return "₴"
+        case ("TR", "TRY"): return "₺"
+        case ("ID", "IDR"): return "Rp"
+        default: break
+        }
+    }
+    let signs = [
+        "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "INR": "₹", "CAD": "CA$", "AUD": "A$", "NZD": "NZ$",
+        "MXN": "MX$", "BRL": "R$", "HKD": "HK$", "CNY": "CN¥", "KRW": "₩", "ILS": "₪", "VND": "₫", "TWD": "NT$",
+        "PHP": "₱",
+    ]
+    return signs[code] ?? code
+}
+// The money of the country `region`.
+func __Locale_currency(_ region: String) -> String {
+    switch region {
+    case "US": return "USD"
+    case "IN": return "INR"
+    case "GB": return "GBP"
+    case "CA": return "CAD"
+    case "AU": return "AUD"
+    case "NZ": return "NZD"
+    case "MX": return "MXN"
+    case "BR": return "BRL"
+    case "JP": return "JPY"
+    case "CN": return "CNY"
+    case "KR": return "KRW"
+    case "HK": return "HKD"
+    case "SG": return "SGD"
+    case "CH": return "CHF"
+    case "RU": return "RUB"
+    case "SE": return "SEK"
+    case "NO": return "NOK"
+    case "DK": return "DKK"
+    case "CZ": return "CZK"
+    case "UA": return "UAH"
+    case "PL": return "PLN"
+    case "TR": return "TRY"
+    case "ID": return "IDR"
+    default: return "EUR"
+    }
+}
+// Money, where a code that has no sign stands apart.
+func __Locale_price(_ number: String, _ sign: String, _ places: __LocaleNumbers) -> String {
+    if places.moneyLast {
+        return number + places.moneySpace + sign
+    }
+    return sign + (sign.last!.isLetter && places.moneySpace.isEmpty ? "\u{a0}" : places.moneySpace) + number
+}
 // `1,234,567` for `1234567`.
-func __tsGrouped(_ digits: String) -> String {
+func __tsGrouped(_ digits: String, _ places: __LocaleNumbers = __LocaleNumbers()) -> String {
     var out = ""
     var left = digits.count
+    if left < 3 + places.least {
+        return digits
+    }
     for c in digits {
         out.append(c)
         left -= 1
-        if left > 0 && left % 3 == 0 {
-            out.append(",")
+        if left > 0 && (left % 3 == 0 && (!places.pairs || left == 3) || places.pairs && left > 3 && left % 2 == 1) {
+            out += places.group
         }
     }
     return out
 }
-func __Int_formatted(_ x: Int) -> String {
+func __Integer_formatted<T: BinaryInteger>(_ x: T) -> String {
     return (x < 0 ? "-" : "") + __tsGrouped("\(x.magnitude)")
 }
 func __Double_formatted(_ x: Double) -> String {
@@ -357,12 +488,37 @@ struct __NumberStyle {
         let __low: Int
         let __high: Int
         var __significant = false
+        // How many digits there are before the point.
+        var __least = 1
+        var __most = Int.max
         static func fractionLength(_ n: Int) -> Precision { return Precision(__low: n, __high: n) }
         static func fractionLength(_ r: ClosedRange<Int>) -> Precision {
             return Precision(__low: r.lowerBound, __high: r.upperBound)
         }
         static func fractionLength(_ r: PartialRangeThrough<Int>) -> Precision {
             return Precision(__low: 0, __high: r.upperBound)
+        }
+        static func integerLength(_ n: Int) -> Precision {
+            return Precision(__low: 0, __high: 6, __least: n, __most: n)
+        }
+        static func integerLength(_ r: ClosedRange<Int>) -> Precision {
+            return Precision(__low: 0, __high: 6, __least: r.lowerBound, __most: r.upperBound)
+        }
+        static func integerLength(_ r: PartialRangeFrom<Int>) -> Precision {
+            return Precision(__low: 0, __high: 6, __least: r.lowerBound)
+        }
+        static func integerAndFractionLength(integer: Int, fraction: Int) -> Precision {
+            return Precision(__low: fraction, __high: fraction, __least: integer, __most: integer)
+        }
+        static func integerAndFractionLength(
+            integerLimits: ClosedRange<Int>, fractionLimits: ClosedRange<Int>
+        ) -> Precision {
+            return Precision(
+                __low: fractionLimits.lowerBound, __high: fractionLimits.upperBound, __least: integerLimits.lowerBound,
+                __most: integerLimits.upperBound)
+        }
+        static func fractionLength(_ r: PartialRangeFrom<Int>) -> Precision {
+            return Precision(__low: r.lowerBound, __high: 15)
         }
         static func significantDigits(_ n: Int) -> Precision {
             return Precision(__low: n, __high: n, __significant: true)
@@ -395,20 +551,43 @@ struct __NumberStyle {
         static let compactName = Notation(__kind: 1)
         static let scientific = Notation(__kind: 2)
     }
-    var __before = ""
-    var __after = ""
+    struct DecimalSeparator {
+        let __always: Bool
+        static let automatic = DecimalSeparator(__always: false)
+        static let always = DecimalSeparator(__always: true)
+    }
+    // 0: a number, 1: `%`, 2: money.
+    var __kind = 0
+    var __code = ""
+    var __places = __LocaleNumbers()
     var __times = 1.0
     var __precision: Precision? = nil
     var __groups = true
     var __sign = 0
     var __notation = 0
+    var __point = false
+    var __step: Double? = nil
+    var __rule = FloatingPointRoundingRule.toNearestOrEven
+    // For what is no number in the end, such as `1.5 MB`.
+    var __other: ((Double) -> String)? = nil
     static var number: __NumberStyle { return __NumberStyle() }
-    static var percent: __NumberStyle { return __NumberStyle(__after: "%", __times: 100) }
+    static var percent: __NumberStyle { return __NumberStyle(__kind: 1, __times: 100) }
     static func currency(code: String) -> __NumberStyle {
-        let signs = ["USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "INR": "₹"]
-        let digits = code == "JPY" ? 0 : 2
-        return __NumberStyle(
-            __before: signs[code] ?? code + "\u{a0}", __precision: Precision(__low: digits, __high: digits))
+        let digits = ["JPY", "KRW", "VND"].contains(code) ? 0 : 2
+        return __NumberStyle(__kind: 2, __code: code, __precision: Precision(__low: digits, __high: digits))
+    }
+    func rounded(
+        rule: FloatingPointRoundingRule = .toNearestOrEven, increment: Double? = nil
+    ) -> __NumberStyle {
+        var s = self
+        s.__rule = rule
+        s.__step = increment
+        return s
+    }
+    func decimalSeparator(strategy: DecimalSeparator) -> __NumberStyle {
+        var s = self
+        s.__point = strategy.__always
+        return s
     }
     func precision(_ p: Precision) -> __NumberStyle {
         var s = self
@@ -444,7 +623,23 @@ struct __NumberStyle {
         let zero = digits.allSatisfy { $0 == "0" } && f.allSatisfy { $0 == "0" }
         let plus = !negative && (__sign == 1 || (__sign == 2 && !zero))
         let sign = negative && __sign != 3 ? "-" : plus ? "+" : ""
-        return sign + __before + (__groups ? __tsGrouped(digits) : digits) + (f.isEmpty ? "" : "." + f) + end + __after
+        let whole = __padded(digits)
+        let point = f.isEmpty && !__point ? "" : __places.point
+        let text = (__groups ? __tsGrouped(whole, __places) : whole) + point + f + end
+        switch __kind {
+        case 1: return sign + text + __places.percent
+        case 2: return sign + __Locale_price(text, __Locale_money(__code, __places.region), __places)
+        default: return sign + text
+        }
+    }
+    // As many digits before the point as are wanted.
+    func __padded(_ digits: String) -> String {
+        guard let p = __precision else {
+            return digits
+        }
+        let short = p.__least - digits.count
+        let whole = short > 0 ? String(repeating: "0", count: short) + digits : digits
+        return p.__most < whole.count ? String(whole.suffix(p.__most)) : p.__least == 0 && whole == "0" ? "" : whole
     }
     // With `high` digits that matter, and at least `low`.
     func __significant(_ negative: Bool, _ x: Double, _ low: Int, _ high: Int, _ end: String = "") -> String {
@@ -459,8 +654,25 @@ struct __NumberStyle {
         }
         return __text(negative, String(digits.prefix(point)), String(digits.dropFirst(point)), max(low - point, 0), end)
     }
+    // The rule for a number without its sign.
+    func __ruled(_ negative: Bool) -> FloatingPointRoundingRule {
+        switch __rule {
+        case .up: return negative ? .towardZero : .up
+        case .down: return negative ? .awayFromZero : .down
+        default: return __rule
+        }
+    }
     func __format(_ negative: Bool, _ value: Double) -> String {
         var x = value * __times
+        if let step = __step, step != 0 {
+            x = (x / step).rounded(__ruled(negative)) * step
+        } else if __rule != .toNearestOrEven && __notation == 0 {
+            let p = __precision ?? Precision(__low: 0, __high: 6)
+            if !p.__significant {
+                let scale = (0..<p.__high).reduce(1.0) { r, _ in r * 10 }
+                x = (x * scale).rounded(__ruled(negative)) / scale
+            }
+        }
         if __notation == 2 {
             let p = __precision ?? Precision(__low: 0, __high: 6)
             let parts = String(format: "%.\(max(p.__significant ? p.__high - 1 : p.__high, 0))e", x).split(separator: "e")
@@ -492,14 +704,17 @@ struct __NumberStyle {
         return __text(negative, String(parts[0]), parts.count > 1 ? String(parts[1]) : "", p.__low, end)
     }
 }
-func __Int_formatted(_ x: Int, _ style: __NumberStyle) -> String {
+func __Integer_formatted<T: BinaryInteger>(_ x: T, _ style: __NumberStyle) -> String {
     let p = style.__precision
     var style = style
-    if style.__after == "%" {
+    if let other = style.__other {
+        return other(Double(x))
+    }
+    if style.__kind == 1 {
         // (25 is 25%.)
         style.__times = style.__times / 100
     }
-    if style.__notation != 0 || style.__times != 1 || (p != nil && p!.__significant) {
+    if style.__notation != 0 || style.__times != 1 || style.__step != nil || (p != nil && p!.__significant) {
         return style.__format(x < 0, Double(x.magnitude))
     }
     let low = p == nil ? 0 : p!.__low
@@ -511,3 +726,5 @@ func __Double_formatted(_ x: Double, _ style: __NumberStyle) -> String {
     }
     return style.__format(x < 0 || (x == 0 && 1 / x < 0), abs(x))
 }
+func __Float_formatted(_ x: Float) -> String { return __Double_formatted(Double(x)) }
+func __Float_formatted(_ x: Float, _ style: __NumberStyle) -> String { return __Double_formatted(Double(x), style) }

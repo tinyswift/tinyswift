@@ -1,8 +1,77 @@
 // Foundation's `formatted()` of a `Date`, as in American English.
 extension Date {
     struct ISO8601FormatStyle: Sendable {
+        enum DateSeparator: Sendable { case dash, omitted }
+        enum DateTimeSeparator: Sendable { case space, standard }
+        enum TimeSeparator: Sendable { case colon, omitted }
+        enum TimeZoneSeparator: Sendable { case colon, omitted }
+        var timeZone = TimeZone(secondsFromGMT: 0)!
+        var __fields = 0
+        var __fraction = false
+        var __dash = "-"
+        var __between = "T"
+        var __colon = ":"
+        var __zoneColon = ""
+        init() {}
         static var iso8601: ISO8601FormatStyle { return ISO8601FormatStyle() }
-        func format(_ value: Date) -> String { return ISO8601DateFormatter().string(from: value) }
+        func __with(_ field: Int) -> ISO8601FormatStyle { var s = self; s.__fields |= field; return s }
+        func year() -> ISO8601FormatStyle { return __with(1) }
+        func month() -> ISO8601FormatStyle { return __with(2) }
+        func day() -> ISO8601FormatStyle { return __with(4) }
+        func time(includingFractionalSeconds: Bool) -> ISO8601FormatStyle {
+            var s = __with(8)
+            s.__fraction = includingFractionalSeconds
+            return s
+        }
+        func timeZone(separator: TimeZoneSeparator) -> ISO8601FormatStyle {
+            var s = __with(16)
+            s.__zoneColon = separator == .colon ? ":" : ""
+            return s
+        }
+        func dateSeparator(_ separator: DateSeparator) -> ISO8601FormatStyle {
+            var s = self
+            s.__dash = separator == .dash ? "-" : ""
+            return s
+        }
+        func dateTimeSeparator(_ separator: DateTimeSeparator) -> ISO8601FormatStyle {
+            var s = self
+            s.__between = separator == .space ? " " : "T"
+            return s
+        }
+        func timeSeparator(_ separator: TimeSeparator) -> ISO8601FormatStyle {
+            var s = self
+            s.__colon = separator == .colon ? ":" : ""
+            return s
+        }
+        func format(_ value: Date) -> String {
+            let shown = __fields == 0 ? 31 : __fields
+            let offset = timeZone.secondsFromGMT(for: value)
+            let all = (value + Double(offset)).ISO8601Format().dropLast().split(separator: "T").map { String($0) }
+            let parts = all[0].split(separator: "-").map { String($0) }
+            var date: [String] = []
+            for k in 0..<3 where shown & (1 << k) != 0 {
+                date.append(parts[k])
+            }
+            var text = date.joined(separator: __dash)
+            if shown & 8 != 0 {
+                text += text.isEmpty ? "" : __between
+                text += all[1].split(separator: ":").map { String($0) }.joined(separator: __colon)
+                if __fraction {
+                    let seconds = value.timeIntervalSince1970
+                    let part = Int((seconds - seconds.rounded(.down)) * 1000)
+                    text += "." + String(String(1000 + part).dropFirst())
+                }
+            }
+            if shown & 16 != 0 {
+                if offset == 0 {
+                    return text + "Z"
+                }
+                let minutes = abs(offset) / 60
+                text += (offset < 0 ? "-" : "+") + String(String(100 + minutes / 60).dropFirst()) + __zoneColon
+                text += String(String(100 + minutes % 60).dropFirst())
+            }
+            return text
+        }
     }
     struct FormatStyle: Sendable {
         enum DateStyle: Int, Sendable { case omitted, numeric, abbreviated, long, complete }
@@ -107,4 +176,21 @@ extension Date {
     }
     func formatted(_ style: FormatStyle) -> String { return style.format(self) }
     func formatted(_ style: ISO8601FormatStyle) -> String { return style.format(self) }
+}
+extension Date {
+    init(_ value: String, strategy: ISO8601FormatStyle) throws {
+        self = try strategy.parse(value)
+    }
+}
+extension Date.ISO8601FormatStyle {
+    func parse(_ value: String) throws -> Date {
+        let f = ISO8601DateFormatter()
+        if __fraction {
+            f.formatOptions.insert(.withFractionalSeconds)
+        }
+        guard let d = f.date(from: value) else {
+            throw __FoundationError(path: value)
+        }
+        return d
+    }
 }

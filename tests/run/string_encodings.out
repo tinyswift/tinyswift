@@ -1,0 +1,15 @@
+utf8 c3 85 73 65 20 e2 82 ac Åse €
+utf16le c5 0 73 0 65 0 20 0 ac 20 Åse €
+utf16be 0 c5 0 73 0 65 0 20 20 ac Åse €
+latin1 nil -
+windows c5 73 65 20 80 Åse €
+ascii nil -
+utf32le c5 0 0 0 73 0 0 0 65 0 0 0 20 0 0 0 ac 20 0 0 Åse €
+61 62 63 e9
+hi true
+éA true
+6 10 false
+ünï true
+5
+naïve
+not UTF-8

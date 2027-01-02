@@ -192,7 +192,7 @@ extension Lower {
         case .closure:
             c.nonescapingArg = true
         case .name(let n):
-            if localNamed(n) == nil && !c.localFuncs(n).isEmpty {
+            if c.isLocalFunction(n) || localNamed(n) == nil && !c.localFuncs(n).isEmpty {
                 c.nonescapingArg = true
             }
         default:
@@ -364,7 +364,7 @@ extension Lower {
 
     func string(_ pieces: [Piece], _ t: Ty) throws -> Val {
         if case .named = t, case .lit(let s) = pieces[0] {
-            let scalar = op("UInt32", "const \(s.unicodeScalars[0].value)")
+            let scalar = op("UInt32", "const \(s.unicodeScalars.first!.value)")
             return Val(id: make(t, [scalar]), ty: t, owned: true)
         }
         var plain = true
@@ -469,7 +469,7 @@ extension Lower {
             // Waits for the task.
             return try lower(.tryExpr("plain", .call(.method(.name("task of " + n), "__value"), [])), nil)
         }
-        if let uid = localNamed(n) {
+        if !c.isLocalFunction(n), let uid = localNamed(n) {
             let s = localStorage(uid)
             used(s)
             var v = read(uid)
@@ -1078,7 +1078,7 @@ extension Lower {
     // A value's hash.
     func hash(_ v: Val) throws -> Int {
         switch v.ty {
-        case .int:
+        case .int, .pointer:
             return callRaw("rt:_tsMix", [v.id], ["Int"])[0]
         case .bool, .sized("Float"), .double:
             return callRaw(helper("hash", v.ty), [v.id], ["Int"])[0]

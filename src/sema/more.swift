@@ -225,6 +225,40 @@ func sequence<T>(first: T, next: @escaping (T) -> T?) -> UnfoldSequence<T, (T?, 
 func sequence<T, State>(state: State, next: @escaping (inout State) -> T?) -> UnfoldSequence<T, State> {
     return UnfoldSequence(__state: state, __step: next)
 }
+struct Unmanaged<Instance: AnyObject> {
+    let __bits: Int
+    static func passRetained(_ value: Instance) -> Unmanaged<Instance> {
+        return Unmanaged(__bits: __tsKept(value))
+    }
+    static func passUnretained(_ value: Instance) -> Unmanaged<Instance> {
+        return Unmanaged(__bits: __tsObjectBits(value))
+    }
+    static func fromOpaque(_ value: UnsafeRawPointer) -> Unmanaged<Instance> {
+        return Unmanaged(__bits: Int(bitPattern: value))
+    }
+    func toOpaque() -> UnsafeMutableRawPointer {
+        return UnsafeMutableRawPointer(bitPattern: __bits)!
+    }
+    func takeRetainedValue() -> Instance {
+        let value: Instance = __tsTaken(__bits)
+        return value
+    }
+    func takeUnretainedValue() -> Instance {
+        let value: Instance = __tsTaken(__bits)
+        _ = __tsKept(value)
+        return value
+    }
+    func _withUnsafeGuaranteedRef<R>(_ body: (Instance) throws -> R) rethrows -> R {
+        return try body(takeUnretainedValue())
+    }
+    func retain() -> Unmanaged<Instance> {
+        _ = __tsKept(takeUnretainedValue())
+        return self
+    }
+    func release() {
+        _ = takeRetainedValue()
+    }
+}
 func numericCast<T: BinaryInteger, U: BinaryInteger>(_ x: T) -> U {
     return U(x)
 }
@@ -670,6 +704,18 @@ func __String_init(cString p: UnsafePointer<UInt8>) -> String {
         i += 1
     }
     return String(decoding: bytes, as: UTF8.self)
+}
+func __String_init(validatingCString xs: [Int8]) -> String? {
+    guard let end = xs.firstIndex(of: 0) else {
+        fatalError("input of String.init(validatingCString:) must be null-terminated")
+    }
+    return __tsValidUTF8(xs[..<end])
+}
+func __String_init(validatingUTF8 xs: [Int8]) -> String? {
+    return __String_init(validatingCString: xs)
+}
+func __String_init(validatingUTF8 p: UnsafePointer<Int8>) -> String? {
+    return __String_init(validatingCString: p)
 }
 func __String_init(validatingCString p: UnsafePointer<Int8>) -> String? {
     let bytes = __tsCBytes(p)

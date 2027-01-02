@@ -68,10 +68,25 @@ fn is_module(tokens: &[Token], i: usize, names: &[&str]) -> bool {
         && (i == 0 || tokens[i - 1].tok != Tok::Dot && word_of(&tokens[i - 1]) != "import")
 }
 
+/// The library's name for the type `tokens[i]` of a string:
+/// `String.Encoding`.
+fn string_type(tokens: &[Token], i: usize, names: &[&str]) -> Option<&'static str> {
+    let of_string = matches!(word_of(&tokens[i]), "String" | "NSString")
+        && names.contains(&"Foundation")
+        && tokens.get(i + 1).is_some_and(|t| t.tok == Tok::Dot)
+        && (i == 0 || tokens[i - 1].tok != Tok::Dot);
+    match word_of(tokens.get(i + 2).filter(|_| of_string)?) {
+        "Encoding" => Some("__StringEncoding"),
+        "CompareOptions" => Some("__CompareOptions"),
+        "EnumerationOptions" => Some("__EnumerationOptions"),
+        _ => None,
+    }
+}
+
 fn uses(tokens: &[Token], names: &[&str]) -> bool {
     (0..tokens.len()).any(|i| match &tokens[i].tok {
         Tok::Str(parts) => parts.iter().any(|p| matches!(p, StrPart::Interp(inner) if uses(inner, names))),
-        _ => is_module(tokens, i, names),
+        _ => is_module(tokens, i, names) || string_type(tokens, i, names).is_some(),
     })
 }
 
@@ -96,6 +111,12 @@ fn replace(tokens: &mut Vec<Token>, names: &[&str], declared: &HashSet<String>) 
                 t.span = tokens[i + 2].span;
                 i += 2;
             }
+        } else if let Some(name) = string_type(tokens, i, names)
+            && !declared.contains(word_of(&tokens[i + 2]))
+        {
+            t.tok = Tok::Ident(name.into());
+            t.span = tokens[i + 2].span;
+            i += 2;
         }
         out.push(t);
         i += 1;

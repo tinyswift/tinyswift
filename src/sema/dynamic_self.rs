@@ -232,6 +232,10 @@ pub(super) fn check_types(items: &[Item]) -> Result<()> {
             Item::Extension(e) if classes.contains(&*e.target) => (&e.target, &e.fields, &e.methods, &e.statics),
             _ => continue,
         };
+        // (Stand-ins for what conforms to a protocol.)
+        if super::standins::is_stand_in(name) {
+            continue;
+        }
         let stored = fields.iter().map(|f| (&f.ty, f.name_span)).chain(statics.iter().map(|s| (&s.ty, s.name_span)));
         for (t, at) in stored {
             if t.as_ref().is_some_and(|t| self_in(t, false).is_some()) {

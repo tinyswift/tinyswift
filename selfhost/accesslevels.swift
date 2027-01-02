@@ -792,6 +792,9 @@ extension Checker {
     // Notes the use of the member `sig` in the expression being checked, at
     // its name, or at `at`.
     func use(_ sig: Sig, _ at: Int? = nil) {
+        if !sig.symbol.isEmpty {
+            unneeded.used[sig.symbol] = true
+        }
         if !access.recording {
             return
         }

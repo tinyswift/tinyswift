@@ -539,15 +539,101 @@ extension Checker {
         return try redirectValue(callee, all, expected)
     }
 
+    // The setter that a protocol of `any` requires for the subscript with
+    // these argument labels.
+    func requiredSubscriptSetter(_ any: [String], _ labels: [String]) -> FuncDecl? {
+        return protocolMembers(any, "subscript").first {
+            $0.kind == "setter" && Array(methodLabels($0).dropLast()) == labels
+                && !$0.params.contains { isOfSelf($0.type, any) || $0.variadic }
+        }
+    }
+
+    // The type of the property `name` that a protocol of `any` or an
+    // extension of one says can be set, and whether that changes the value.
+    func settableProperty(_ any: [String], _ name: String) -> (type: TypeRef, elsewhere: Bool)? {
+        if let r = requiredProperty(any, name) {
+            return r.settable ? (r.type, r.setsElsewhere) : nil
+        }
+        let added = protocolMembers(any, name).first { $0.kind == "setter" && $0.requires.isEmpty }
+        guard let f = added, let p = f.params.first else {
+            return nil
+        }
+        return (p.type, !f.isMutating)
+    }
+
+    // The `any P` of which `e` is a property or subscript that can be set, and
+    // whether that changes it.
+    mutating func openedPlace(_ e: Expr) throws -> (base: Expr, changes: Bool)? {
+        if !erased.hasSetter {
+            return nil
+        }
+        switch e.kind {
+        case .member(let base, let name):
+            guard typeNamed(base) == nil, let t = try? expr(base, nil), case .existential(let ps) = t,
+                let r = settableProperty(ps, name), !isOfSelf(r.type, ps)
+            else {
+                return nil
+            }
+            return (base, !r.elsewhere && !holdsObjects(t))
+        case .subscriptExpr(let base, let index):
+            guard let t = try? expr(base, nil), case .existential(let ps) = t,
+                let f = requiredSubscriptSetter(ps, subscriptArgs(index).map { $0.label })
+            else {
+                return nil
+            }
+            return (base, f.isMutating && !holdsObjects(t))
+        default:
+            return nil
+        }
+    }
+
+    // `p[i] = value` where a requirement says that the subscript can be set.
+    mutating func setOpenedSubscript(_ target: Expr, _ op: String, _ value: Expr) throws -> Expr? {
+        guard case .subscriptExpr(let base, let index) = target.kind, let t = try? expr(base, nil),
+            case .existential(let ps) = t
+        else {
+            return nil
+        }
+        let args = subscriptArgs(index)
+        let labels = args.map { $0.label }
+        guard let f = requiredSubscriptSetter(ps, labels) else {
+            return nil
+        }
+        let ret = asValue(try expr(target, nil))
+        var types = [t]
+        var places = ""
+        for k in 0..<labels.count {
+            types.append(try resolveValue(f.params[k].type))
+            places += (k == 0 ? "" : ", ") + (labels[k].isEmpty ? "" : labels[k] + ": ") + "__a\(k + 1)"
+        }
+        types.append(ret)
+        var inouts = [Bool](repeating: false, count: types.count)
+        inouts[0] = f.isMutating && !holdsObjects(t)
+        let doing = Doing(params: types, inouts: inouts, ret: .void, body: "__c[\(places)] = __a\(labels.count + 1)")
+        let key = "set [\(places)] " + types.map { display($0) }.joined(separator: " ")
+        let sig = try opened(key, doing, target.at, target.end)
+        if !sig.inouts.isEmpty && sig.inouts[0] {
+            try checkAssignable(base, "assign to", whole: false)
+        }
+        var new = value
+        if op != "=" {
+            new = Expr.binary(String(op.dropLast()), target, value).placed(target.at, target.at, end: value.end)
+        }
+        return try openedCall(sig, base, args + [unlabeled(new)]).placed(target.at, target.at, end: value.end)
+    }
+
     // `p.name = value` where a requirement says that `name` can be set.
     mutating func setOpened(_ target: Expr, _ op: String, _ value: Expr) throws -> Expr? {
+        if let call = try setOpenedSubscript(target, op, value) {
+            return call
+        }
         guard case .member(let base, let name) = target.kind, typeNamed(base) == nil, let t = try? expr(base, nil),
-            case .existential(let ps) = t, let r = requiredProperty(ps, name), r.settable, !isOfSelf(r.type, ps)
+            case .existential(let ps) = t, let r = settableProperty(ps, name), !isOfSelf(r.type, ps)
         else {
             return nil
         }
         let ret = try resolveValue(r.type)
-        let doing = Doing(params: [t, ret], inouts: [!holdsObjects(t), false], ret: .void, body: "__c.__callee = __a1", callee: name)
+        let doing = Doing(params: [t, ret], inouts: [!r.elsewhere && !holdsObjects(t), false], ret: .void, body: "__c.__callee = __a1", callee: name)
         let sig = try opened("set \(name)", doing, target.nameAt, target.end)
         if !sig.inouts.isEmpty && sig.inouts[0] {
             try checkAssignable(base, "assign to", whole: false)

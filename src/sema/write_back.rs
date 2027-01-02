@@ -57,6 +57,9 @@ impl Checker {
         if let ExprKind::Call { callee: Callee::Method(recv, name, _), target: CallTarget::Witness(_), .. } = &e.kind {
             return self.sets_opened(recv.ty, name);
         }
+        if self.opened_subscript(e).is_some() {
+            return true;
+        }
         let ExprKind::Call { target: CallTarget::Method { symbol, .. } | CallTarget::Func(symbol), .. } = &e.kind
         else {
             return false;
@@ -506,7 +509,7 @@ fn calls(e: &Expr) -> bool {
     matches!(e.kind, ExprKind::Call { .. }) || definite::children(e).into_iter().any(calls)
 }
 
-fn variable(mutable: bool, name: String, init: Option<Expr>, span: Span) -> Stmt {
+pub(super) fn variable(mutable: bool, name: String, init: Option<Expr>, span: Span) -> Stmt {
     let kind = StmtKind::VarDecl { mutable, name, name_span: span, ty: None, init, resolved: Type::Unknown };
     Stmt { kind, span }
 }

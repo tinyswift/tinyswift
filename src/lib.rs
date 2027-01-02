@@ -42,6 +42,7 @@ pub mod registry;
 pub mod sema;
 pub mod semver;
 pub mod sha256;
+pub mod string_views;
 pub mod tar;
 pub mod testing;
 pub mod token_rules;

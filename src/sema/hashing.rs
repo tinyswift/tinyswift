@@ -86,7 +86,7 @@ impl Checker {
     /// are made later (see `make_hashers`).
     pub(super) fn is_hashable(&self, t: Type) -> bool {
         let ok = match t {
-            Type::Bool | Type::String | Type::Character => true,
+            Type::Bool | Type::String | Type::Character | Type::Pointer(_) => true,
             Type::Enum(_) | Type::Struct(_) | Type::Class(_) => self.conforms_to(t, "Hashable"),
             _ if t.is_numeric() => true,
             _ => match (t.optional_inner().or(t.array_elem()), t.dict_types()) {
@@ -95,7 +95,7 @@ impl Checker {
                 _ => false,
             },
         };
-        if ok && !t.is_numeric() && !matches!(t, Type::Bool | Type::String | Type::Character) {
+        if ok && !t.is_numeric() && !matches!(t, Type::Bool | Type::String | Type::Character | Type::Pointer(_)) {
             self.hash_wanted.borrow_mut().push(t);
         }
         ok

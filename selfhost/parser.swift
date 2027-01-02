@@ -584,7 +584,7 @@ let moreNames = [
     "AnyHashable", "TextOutputStream", "MemoryLayout", "Identifiable", "LosslessStringConvertible", "ObjectIdentifier", "isKnownUniquelyReferenced", "AnyIterator", "AnySequence", "IteratorSequence",
     "UnfoldSequence", "UnfoldFirstSequence", "sequence", "numericCast", "withExtendedLifetime",
     "StringInterpolation", "DefaultStringInterpolation", "StringInterpolationProtocol",
-    "RandomNumberGenerator", "SystemRandomNumberGenerator", "unsafeBitCast", "withoutActuallyEscaping",
+    "RandomNumberGenerator", "SystemRandomNumberGenerator", "unsafeBitCast", "Unmanaged", "withoutActuallyEscaping",
     "_isDebugAssertConfiguration", "withCString", "utf16Offset", "@__Weakly", "@__Unownedly", "cString", "validatingCString",
 ]
 
@@ -654,7 +654,7 @@ let bufferNames = [
     "unsafeUninitializedCapacity",
     "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "UnsafeRawBufferPointer", "UnsafeMutableRawBufferPointer",
     "withUnsafeBufferPointer", "withUnsafeMutableBufferPointer", "withUnsafeBytes", "withUnsafeMutableBytes",
-    "withUnsafeTemporaryAllocation", "withContiguousStorageIfAvailable", "withUnsafePointer",
+    "withUnsafeTemporaryAllocation", "withUTF8", "withContiguousStorageIfAvailable", "withUnsafePointer",
     "withUnsafeMutablePointer",
 ]
 // `Collection` and the library's protocols that refine it.
@@ -875,6 +875,8 @@ struct PropReq {
     let settable: Bool
     let isStatic: Bool
     var at = noPlace
+    // `{ get nonmutating set }`
+    var setsElsewhere = false
 }
 
 struct AssocType {
@@ -911,7 +913,7 @@ struct CDecl {
 
 // The names that a program with `Codable` types uses.
 let codableNames = [
-    "Codable", "Encodable", "Decodable", "CodingKey", "Encoder", "Decoder", "EncodingError", "DecodingError",
+    "Codable", "CodingKeyRepresentable", "Encodable", "Decodable", "CodingKey", "Encoder", "Decoder", "EncodingError", "DecodingError",
     "JSONEncoder", "JSONDecoder", "CodingKeys",
 ]
 
@@ -1488,7 +1490,9 @@ func parseTokens(
             if word == "Foundation" && i > 0 && identText(tokens[i - 1]) == "import" {
                 importsFoundation = true
             }
-            if word == "Data" {
+            if word == "Data" || word == "JSONEncoder"
+                || (word == "data" && i + 2 < tokens.count && isPunctToken(tokens[i + 1], "(") && identText(tokens[i + 2]) == "using")
+            {
                 namesData = true
             }
             if moreNames.contains(word) || interpolatesMore(t) || (word == "lazy" && i > 0 && isPunctToken(tokens[i - 1], "."))
@@ -1540,12 +1544,18 @@ func parseTokens(
         file.collections = file.collections || namesSet && namesIndex
         file.extras = extraSections(tokens)
         file.dates = file.dates || file.extras.contains("dateFormats") || file.extras.contains("normalForms")
-            || file.extras.contains("dateIntervals")
+            || file.extras.contains("dateIntervals") || file.extras.contains("logs") || file.extras.contains("numberLocales")
+            || file.extras.contains("isoDates")
+        file.urls = file.urls || file.extras.contains("encodings")
         file.regex = file.regex || file.extras.contains("nsRegex")
         file.codable = file.codable || file.extras.contains("jsonObjects")
         file.collections = file.collections || file.extras.contains("indexSets") || file.extras.contains("searching")
-        file.more = file.more || file.extras.contains("notifications") || file.extras.contains("nsStrings")
-        file.threads = file.threads || file.extras.contains("notifications")
+            || file.extras.contains("rangeSets") || file.extras.contains("indexPaths") || file.extras.contains("erasedCollections")
+            || file.extras.contains("stringViews")
+            || file.extras.contains("textSearches")
+        file.more = file.more || file.extras.contains("notifications") || file.extras.contains("timers") || file.extras.contains("nsStrings")
+            || file.extras.contains("objects")
+        file.threads = file.threads || file.extras.contains("notifications") || file.extras.contains("timers")
         file.decimals = file.decimals || file.extras.contains("byteCounts")
         file.taskLocals = usesTaskLocals(tokens)
         file.sendableNames = sendableNames(tokens)
@@ -1951,8 +1961,49 @@ let getterPrefix = "$get_"
 // The same for a local variable's setter.
 let localSetter = "$set_"
 
+// A local function `$put_2_x` says that the computed local variable `x`
+// stands for `_x.wrappedValue.wrappedValue`.
+let localPlace = "$put_"
+
+// How many wrappers the value `e` is in: 1 for `_name.wrappedValue`, 0 if it
+// is something else.
+func wrapperCount(_ e: Expr, _ name: String) -> Int {
+    guard case .member(let base, "wrappedValue") = e.kind else {
+        return 0
+    }
+    if case .name(let n) = base.kind {
+        return n == "_" + name ? 1 : 0
+    }
+    let inner = wrapperCount(base, name)
+    return inner == 0 ? 0 : inner + 1
+}
+
+// That function, for a variable `name` with the accessors `all`, if they only
+// read and set the value in its property wrapper.
+func wrappedPlace(_ all: [FuncDecl], _ name: String) -> FuncDecl? {
+    guard all.count == 2, all[0].body.count == 1, all[1].body.count == 1,
+        case .returnStmt(let given) = all[0].body[0].kind, let read = given,
+        case .assign(let target, "=", let value) = all[1].body[0].kind, case .name("newValue") = value.kind
+    else {
+        return nil
+    }
+    let count = wrapperCount(read, name)
+    if count == 0 || wrapperCount(target, name) != count {
+        return nil
+    }
+    var f = all[0]
+    f.name = "\(localPlace)\(count)_\(name)"
+    f.kind = "normal"
+    f.ret = nil
+    f.isMutating = false
+    f.body = []
+    return f
+}
+
 // What a getter does besides giving a value.
 struct Effects {
+    // `nonmutating set` of a requirement.
+    var setsElsewhere = false
     var throwing = false
     var throwsType: TypeRef? = nil
     var isAsync = false
@@ -2002,17 +2053,48 @@ let failableName = "$init"
 
 // The body `b` of an initializer, in which `return nil` throws if it is an
 // `init?` (which gives up `self` whatever properties it has) and is an error
-// if not. `caught`: inside a
-// `do` with `catch` clauses.
-func returningNil(_ b: [Stmt], _ failable: Bool, _ caught: Bool) throws -> [Stmt] {
+// if not.
+func returningNil(_ b: [Stmt], _ failable: Bool) throws -> [Stmt] {
     var out: [Stmt] = []
     for s in b {
-        out.append(try returningNil(s, failable, caught))
+        out.append(try returningNil(s, failable))
     }
     return out
 }
 
-func returningNil(_ s: Stmt, _ failable: Bool, _ caught: Bool) throws -> Stmt {
+// The blocks that the statement `s` is made of.
+func blocksOf(_ s: Stmt) -> [[Stmt]] {
+    switch s.kind {
+    case .ifStmt(_, let then, let els):
+        return [then, els ?? []]
+    case .guardStmt(_, let b), .repeatWhile(let b, _), .whileStmt(_, let b), .forRange(_, _, _, _, let b),
+            .forEach(_, _, _, let b), .block(let b), .deferStmt(let b):
+        return [b]
+    case .switchStmt(_, let cases):
+        return cases.map { $0.body }
+    case .doCatch(let body, let catches):
+        return [body] + catches.map { $0.body }
+    case .labeled(_, let inner):
+        return [[inner]]
+    default:
+        return []
+    }
+}
+
+// Whether there is a `return nil` in `b`.
+func returnsNil(_ b: [Stmt]) -> Bool {
+    for s in b {
+        if case .returnStmt(let e) = s.kind, let value = e, case .null = value.kind {
+            return true
+        }
+        if blocksOf(s).contains(where: { returnsNil($0) }) {
+            return true
+        }
+    }
+    return false
+}
+
+func returningNil(_ s: Stmt, _ failable: Bool) throws -> Stmt {
     var kind = s.kind
     switch s.kind {
     case .returnStmt(let e):
@@ -2022,51 +2104,55 @@ func returningNil(_ s: Stmt, _ failable: Bool, _ caught: Bool) throws -> Stmt {
         if !failable {
             throw ParseError(message: "only a failable initializer can return 'nil'", at: s.at, end: s.end)
         }
-        if caught {
-            throw ParseError(
-                message: "'return nil' inside 'do' with 'catch' in an initializer is not supported yet", at: s.at, end: s.end)
-        }
         kind = .throwStmt(Expr.call(.name(noValue), []).placed(s.at, end: s.end))
     case .ifStmt(let conds, let then, let els):
         var other: [Stmt]? = nil
         if let b = els {
-            other = try returningNil(b, failable, caught)
+            other = try returningNil(b, failable)
         }
-        kind = .ifStmt(conds, try returningNil(then, failable, caught), other)
+        kind = .ifStmt(conds, try returningNil(then, failable), other)
     case .guardStmt(let conds, let els):
-        kind = .guardStmt(conds, try returningNil(els, failable, caught))
+        kind = .guardStmt(conds, try returningNil(els, failable))
     case .switchStmt(let subject, let cases):
         var new: [SwitchCase] = []
         for c in cases {
             new.append(
                 SwitchCase(
-                    patterns: c.patterns, guardExpr: c.guardExpr, body: try returningNil(c.body, failable, caught), at: c.at,
+                    patterns: c.patterns, guardExpr: c.guardExpr, body: try returningNil(c.body, failable), at: c.at,
                     end: c.end))
         }
         kind = .switchStmt(subject, new)
     case .repeatWhile(let body, let cond):
-        kind = .repeatWhile(try returningNil(body, failable, caught), cond)
+        kind = .repeatWhile(try returningNil(body, failable), cond)
     case .whileStmt(let conds, let body):
-        kind = .whileStmt(conds, try returningNil(body, failable, caught))
+        kind = .whileStmt(conds, try returningNil(body, failable))
     case .forRange(let name, let from, let to, let closed, let body):
-        kind = .forRange(name, from, to, closed, try returningNil(body, failable, caught))
+        kind = .forRange(name, from, to, closed, try returningNil(body, failable))
     case .forEach(let names, let changes, let over, let body):
-        kind = .forEach(names, changes, over, try returningNil(body, failable, caught))
+        kind = .forEach(names, changes, over, try returningNil(body, failable))
     case .block(let body):
-        kind = .block(try returningNil(body, failable, caught))
+        kind = .block(try returningNil(body, failable))
     case .deferStmt(let body):
-        kind = .deferStmt(try returningNil(body, failable, caught))
+        kind = .deferStmt(try returningNil(body, failable))
     case .doCatch(let body, let catches):
         var new: [CatchClause] = []
+        // (None of the clauses is for that.)
+        if !catches.isEmpty && returnsNil(body) {
+            let none = Stmt.throwStmt(Expr.call(.name(noValue), []).placed(s.at, end: s.end)).placed(s.at, end: s.end)
+            let type = TypeRef.name(noValue).placed(s.at, end: s.end)
+            new.append(
+                CatchClause(
+                    type: type, pattern: nil, guardExpr: nil, body: [none], at: s.at, thrown: catches[0].thrown))
+        }
         for c in catches {
             new.append(
                 CatchClause(
-                    type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: try returningNil(c.body, failable, caught),
+                    type: c.type, pattern: c.pattern, guardExpr: c.guardExpr, body: try returningNil(c.body, failable),
                     at: c.at, thrown: c.thrown))
         }
-        kind = .doCatch(try returningNil(body, failable, true), new)
+        kind = .doCatch(try returningNil(body, failable), new)
     case .labeled(let label, let inner):
-        kind = .labeled(label, try returningNil(inner, failable, caught))
+        kind = .labeled(label, try returningNil(inner, failable))
     case .expr(let e):
         guard let other = delegation(e, failable) else {
             return s
@@ -2553,58 +2639,11 @@ func binaryPrecedence(_ op: String) -> Int {
     }
 }
 
-func withoutUnderscores(_ text: String) -> String {
-    var out = ""
-    for c in text where c != "_" {
-        out.append(c)
-    }
-    return out
-}
-
-// The decimal digits of an integer literal too big for `Int` (up to
-// 2^128), or nil.
-func bigValue(_ text: String) -> String? {
-    var chars = Array(withoutUnderscores(text))
-    var radix = 10
-    if chars.count > 2 && chars[0] == "0" && (chars[1] == "x" || chars[1] == "b" || chars[1] == "o") {
-        radix = chars[1] == "x" ? 16 : chars[1] == "b" ? 2 : 8
-        chars = Array(chars[2...])
-    }
-    // Little-endian decimal digits.
-    var dec: [Int] = [0]
-    for c in chars {
-        guard let d = Int(String(c), radix: radix) else {
-            return nil
-        }
-        var carry = d
-        for k in 0..<dec.count {
-            let v = dec[k] * radix + carry
-            dec[k] = v % 10
-            carry = v / 10
-        }
-        while carry > 0 {
-            dec.append(carry % 10)
-            carry /= 10
-        }
-    }
-    var out = ""
-    var k = dec.count - 1
-    while k >= 0 {
-        out += String(dec[k])
-        k -= 1
-    }
-    return out
-}
-
-// The decimal text of a literal above `Int.max`, which must fit in a
-// `UInt64` (the lexer's limit).
+// The decimal text of a literal above `Int.max`.
 func bigLiteral(_ text: String) throws -> String {
     let hex = text.hasPrefix("0x") || text.hasPrefix("0b") || text.hasPrefix("0o")
     let tooLarge = ParseError(message: hex ? "invalid integer literal" : "integer literal is too large")
     guard let v = bigValue(text) else {
-        throw tooLarge
-    }
-    if v.count > 20 || (v.count == 20 && v > "18446744073709551615") {
         throw tooLarge
     }
     return v
@@ -2684,6 +2723,8 @@ struct Parser {
     var toks: [Token]
     var pos: Int
     var source: SourceText? = nil
+    // Whether it is in a `mutating` method.
+    var inMutating = false
     // Where the last name read starts, and the names of the last list.
     var nameAt = noPlace
     var namesAt: [Int] = []
@@ -2868,7 +2909,7 @@ struct Parser {
         case .ident(let n):
             return "identifier '\(n)'"
         case .int(let v):
-            return "integer literal '\(integerLiteral(v) ?? 0)'"
+            return "integer literal '\(literalDecimal(v))'"
         case .float(let v):
             return "floating-point literal '\(plainDecimal(v))'"
         case .str, .regex:
@@ -3130,6 +3171,7 @@ struct Parser {
         let start = here()
         var body = Expr.name("$0")
         var usedParams = 2
+        var assignment: Stmt? = nil
         if case .custom(let fix, let op) = peek(0) {
             _ = bump()
             body = body.placed(start, end: lastEnd())
@@ -3144,6 +3186,11 @@ struct Parser {
             _ = bump()
             body = .unary(op, body)
             usedParams = 1
+        } else if punctAt(0) != "=" && assignmentMarks.contains(punctAt(0)) {
+            let op = punctAt(0)
+            // `reduce(into: 0, +=)`
+            _ = bump()
+            assignment = Stmt.assign(body, op, .name("$1")).placed(start, end: lastEnd())
         } else if let op = binaryOperator() {
             // (`-` can be of one value, too: see `negation` in checker.swift.)
             _ = bump()
@@ -3151,7 +3198,7 @@ struct Parser {
         } else {
             return nil
         }
-        let statement = Stmt.expr(body).placed(start, end: lastEnd())
+        let statement = assignment ?? Stmt.expr(body).placed(start, end: lastEnd())
         let function = Closure(params: [], implicitParams: true, ret: nil, body: [statement], usedParams: usedParams)
         return Expr.closure(function).placed(start, end: lastEnd())
     }
@@ -3218,6 +3265,8 @@ struct Parser {
             switch operand.kind {
             case .int(let v):
                 return .int(-v)
+            case .bigInt(let v):
+                return .bigInt("-" + v)
             case .float(let v):
                 return .float("-" + v)
             default:
@@ -3521,6 +3570,9 @@ struct Parser {
                     callee = .name(name)
                 case .implicitMember(let name):
                     callee = .implicit(name)
+                case .paren:
+                    // `(tag.class("x")) { ... }`: of what is in there.
+                    callee = .value(e)
                 default:
                     break
                 }
@@ -3624,6 +3676,7 @@ struct Parser {
     }
 
     mutating func primary() throws -> Expr {
+        optionalSome()
         let at = here()
         return try primaryParts().placed(at, end: lastEnd())
     }
@@ -3922,6 +3975,19 @@ struct Parser {
     // `nonisolated` or `nonisolated(unsafe)` before a declaration: "",
     // "nonisolated" or "unsafe".
     mutating func nonisolatedModifier() -> String {
+        // `static nonisolated(unsafe) var x`: the other way round.
+        if isIdent("static") && identAt(1) == "nonisolated" {
+            let n = isPunctAt(2, "(") ? 5 : 2
+            if pos + n < toks.count {
+                var first = toks[pos]
+                for i in 1..<n {
+                    toks[pos + i - 1] = toks[pos + i]
+                }
+                toks[pos].newlineBefore = first.newlineBefore
+                first.newlineBefore = false
+                toks[pos + n - 1] = first
+            }
+        }
         if !isIdent("nonisolated") {
             return ""
         }
@@ -4227,6 +4293,12 @@ struct Parser {
             _ = bump()
             var same: [AssocReq] = []
             let protocols = any ? try protocolList(&same) : try constraintList("", &same)
+            if !any && isPunct("?") {
+                // (`(some P)?` is one.)
+                throw ParseError(
+                    message: "an 'opaque' type must specify only 'Any', 'AnyObject', protocols, and/or a base class",
+                    at: start, end: start)
+            }
             t = any ? .existential(protocols) : .opaque(protocols)
             t.namesAt = namesAt
             t.primary = same
@@ -5409,7 +5481,10 @@ struct Parser {
                     try endOfStmt()
                     continue
                 }
-                props.append(PropReq(name: pname, type: ty, settable: settable, isStatic: isStatic, at: place))
+                props.append(
+                    PropReq(
+                        name: pname, type: ty, settable: settable, isStatic: isStatic, at: place,
+                        setsElsewhere: effects.setsElsewhere))
             } else if atSubscript(0) {
                 let place = here()
                 _ = bump()
@@ -5431,7 +5506,7 @@ struct Parser {
                     let value = FuncParam(
                         label: nil, name: "newValue", type: ty, defaultValue: nil, isInout: false, convention: "", at: place)
                     var f = accessorDecl("subscript", nil, params + [value], [], "setter", place, place)
-                    f.isMutating = true
+                    f.isMutating = !effects.setsElsewhere
                     funcs.append(f)
                 }
                 for k in from..<funcs.count {
@@ -5489,7 +5564,9 @@ struct Parser {
                 try getterEffects(&effects)
                 _ = eat(";")
                 continue
-            } else if w != "nonmutating" || identAt(1) != "set" {
+            } else if w == "nonmutating" && identAt(1) == "set" {
+                effects.setsElsewhere = true
+            } else {
                 throw ParseError(message: "expected 'get' or 'set' in property requirement")
             }
             _ = bump()
@@ -6082,7 +6159,7 @@ struct Parser {
                 if !isPunct("func") {
                     throw ParseError(message: "expected 'func' after 'mutating'")
                 }
-                var f = try funcDecl(member: true)
+                var f = try funcDecl(member: true, mutates: true)
                 f.isMutating = true
                 body.methods.append(f)
                 try endOfStmt()
@@ -6112,7 +6189,12 @@ struct Parser {
                     throwsType = TypeRef.name("rethrows").placed(lastPlace(), end: lastEnd())
                 }
                 let requires = try whereClause(&generics, true)
-                let block = try returningNil(try functionBody(), failable, false)
+                var written = try functionBody()
+                // `init?(x: Int) { nil }`
+                if failable, written.count == 1, case .expr(let e) = written[0].kind, case .null = e.kind {
+                    written = [Stmt.returnStmt(e).placed(like: written[0])]
+                }
+                let block = try returningNil(written, failable)
                 if failable {
                     var made = try failableFactory(params, isAsync, throwing, throwsType, forced, start, lastEnd())
                     made.requires = requires
@@ -6258,6 +6340,9 @@ struct Parser {
         }
         let getter = all.removeFirst()
         after += all
+        if let f = wrappedPlace(body.methods, name) {
+            after.append(Stmt.localFunc(f).placed(place, end: lastEnd()))
+        }
         try endOfStmt()
         return getter
     }
@@ -6377,13 +6462,13 @@ struct Parser {
             if let c = n.first, c.isUppercase {
                 name = n
             } else {
-                return nil
+                return toldType(e)
             }
         case .member(let base, let member), .call(.method(let base, let member), _):
             // `State.idle` and `Event.key("a")` are of that type, most of the
             // time.
             guard case .name(let n) = base.kind, let c = n.first, c.isUppercase, let found = staticType(n, member) else {
-                return nil
+                return toldType(e)
             }
             name = found
         case .array(let elems):
@@ -6392,9 +6477,143 @@ struct Parser {
             }
             return TypeRef(kind: .array(t)).placed(e.at, end: e.end)
         default:
-            return nil
+            return toldType(e)
         }
         return TypeRef.name(name).placed(e.at, end: e.end)
+    }
+
+    // The type of `e`, in the body of a type, from what it names: functions
+    // and properties that say theirs, and what a closure gives.
+    func toldType(_ e: Expr) -> TypeRef? {
+        switch e.kind {
+        case .name(let n):
+            return declaredType(n, false)
+        case .member(let base, let n):
+            if case .selfRef = base.kind {
+                return declaredType(n, false)
+            }
+            return nil
+        case .call(.name(let n), _):
+            return declaredType(n, true)
+        case .call(.method(let base, let n), _):
+            if case .selfRef = base.kind {
+                return declaredType(n, true)
+            }
+            return nil
+        case .binary(let op, let a, let b):
+            guard let x = valueType(a), let y = valueType(b) else {
+                return nil
+            }
+            if ["==", "!=", "<", ">", "<=", ">=", "&&", "||"].contains(op) {
+                return TypeRef.name("Bool").placed(e.at, end: e.end)
+            }
+            // (`2 * width`: the number is what the other is.)
+            if case .name("Int") = x.kind {
+                return y
+            }
+            return x
+        case .ternary(_, let a, _):
+            return valueType(a)
+        case .call(.value(let f), let args) where args.isEmpty:
+            guard case .closure(let c) = f.kind else {
+                return nil
+            }
+            if c.ret != nil || c.throws || c.isAsync {
+                return c.ret
+            }
+            guard let last = c.body.last else {
+                return nil
+            }
+            var value = f
+            if case .returnStmt(let given) = last.kind, let x = given {
+                value = x
+            } else if case .expr(let x) = last.kind, c.body.count == 1 {
+                value = x
+            } else {
+                return nil
+            }
+            if case .name(let n) = value.kind {
+                for s in c.body {
+                    if case .varDecl(_, let own, let type, let first) = s.kind, own == n {
+                        return type ?? valueType(first)
+                    }
+                }
+            }
+            return valueType(value)
+        default:
+            return nil
+        }
+    }
+
+    // The type that the property or function `name` says it has: one of the
+    // type around the next token, or else a global one.
+    func declaredType(_ name: String, _ function: Bool) -> TypeRef? {
+        var depth = 0
+        var open = pos - 1
+        while open >= 0 {
+            if isPunctToken(toks[open], "}") {
+                depth += 1
+            } else if isPunctToken(toks[open], "{") {
+                if depth == 0 {
+                    break
+                }
+                depth -= 1
+            }
+            open -= 1
+        }
+        guard let at = declaredPlace(open + 1, name, function) ?? declaredPlace(0, name, function) else {
+            return nil
+        }
+        var there = self
+        there.pos = at
+        return try? there.typeRef()
+    }
+
+    // Where the type starts that `name`, declared in the block that starts
+    // at `from`, says it has.
+    func declaredPlace(_ from: Int, _ name: String, _ function: Bool) -> Int? {
+        var depth = 0
+        var found = -1
+        var k = from
+        while k + 2 < toks.count {
+            let t = toks[k]
+            if isPunctToken(t, in: ["{", "("]) {
+                depth += 1
+            } else if isPunctToken(t, in: ["}", ")"]) {
+                if depth == 0 {
+                    break
+                }
+                depth -= 1
+            } else if depth == 0 && identText(toks[k + 1]) == name {
+                if !function && isPunctToken(t, in: ["let", "var"]) {
+                    return isPunctToken(toks[k + 2], ":") ? k + 3 : nil
+                }
+                if function && isPunctToken(t, "func") {
+                    if found >= 0 || !isPunctToken(toks[k + 2], "(") {
+                        return nil
+                    }
+                    var inside = 0
+                    var i = k + 2
+                    while i < toks.count {
+                        if isPunctToken(toks[i], "(") {
+                            inside += 1
+                        } else if isPunctToken(toks[i], ")") {
+                            inside -= 1
+                            if inside == 0 {
+                                break
+                            }
+                        }
+                        i += 1
+                    }
+                    found = i + 1
+                }
+            }
+            k += 1
+        }
+        if found < 0 || found >= toks.count || !isPunctToken(toks[found], "->") {
+            return nil
+        }
+        return found + 1
     }
 
     // The name of the type of `owner.member`: what a `static let member` of
@@ -6480,7 +6699,10 @@ struct Parser {
         return out
     }
 
-    mutating func funcDecl(member: Bool = false) throws -> FuncDecl {
+    mutating func funcDecl(member: Bool = false, mutates: Bool = false) throws -> FuncDecl {
+        let outer = inMutating
+        inMutating = mutates
+        defer { inMutating = outer }
         let start = here()
         try expect("func")
         let place = here()
@@ -6530,18 +6752,47 @@ struct Parser {
     // `x: some P` is shorthand for a generic parameter `<T: P>`.
     func ownGenerics(_ generics: inout [GenericParam], _ params: inout [FuncParam]) {
         for i in 0..<params.count {
-            let t = params[i].type
-            guard case .opaque(let protocols) = t.kind else {
-                continue
+            params[i].type = withGenerics(params[i].type, &generics)
+        }
+    }
+
+    // `t` with a new generic parameter for each `some P` in it.
+    func withGenerics(_ t: TypeRef, _ generics: inout [GenericParam]) -> TypeRef {
+        func each(_ ts: [TypeRef]) -> [TypeRef] {
+            var out: [TypeRef] = []
+            for x in ts {
+                out.append(withGenerics(x, &generics))
             }
+            return out
+        }
+        var made = TypeRef.name("")
+        switch t.kind {
+        case .optional(let x):
+            made = .optional(withGenerics(x, &generics))
+            made.isForced = t.isForced
+        case .array(let x):
+            made = .array(withGenerics(x, &generics))
+        case .dict(let k, let v):
+            let parts = each([k, v])
+            made = TypeRef(kind: .dict(parts[0], parts[1]))
+        case .tuple(let names, let ts):
+            made = .tuple(names, each(ts))
+        case .generic(let n, let ts):
+            made = TypeRef(kind: .generic(n, each(ts)))
+        case .opaque(let protocols):
             var g = "some " + protocols.joined(separator: " & ")
             while generics.contains(where: { $0.name == g }) {
                 g += " "
             }
             generics.append(
                 GenericParam(name: g, constraints: protocols, assocReqs: t.primary, at: t.at, constraintsAt: t.namesAt))
-            params[i].type = TypeRef.name(g).placed(t.at, end: t.end)
+            return TypeRef.name(g).placed(t.at, end: t.end)
+        default:
+            return t
         }
+        made.namesAt = t.namesAt
+        made.primary = t.primary
+        return made.placed(t.at, end: t.end)
     }
 
     // `<T, U: P & Q>` after a declaration's name, if present.
@@ -6770,6 +7021,101 @@ struct Parser {
     }
 
     // After `{`: `{ params in body }` or `{ body }`.
+    // `Optional.some(x)` is `Optional(x)`, and `Optional.some` by itself is
+    // `{ Optional($0) }`, as `Result.success` is `{ Result.success($0) }`.
+    mutating func optionalSome() {
+        if !isPunctAt(1, ".") {
+            return
+        }
+        let ofResult = isIdent("Result") && ["success", "failure"].contains(identAt(2))
+        if !ofResult && (!isIdent("Optional") || identAt(2) != "some") {
+            return
+        }
+        let (from, next) = (pos, pos + 3)
+        if isPunctAt(3, "(") {
+            if !ofResult && !isPunctAt(4, "let") && !isPunctAt(4, "var") {
+                toks.removeSubrange((from + 1)..<next)
+            }
+        } else if isPunctAt(3, ")") || isPunctAt(3, ","), from > 0, case .punct(let before) = toks[from - 1].tok,
+            ["(", ",", ":"].contains(before)
+        {
+            var all: [Token] = []
+            // (The closure, the call and its argument have places of their own.)
+            var made: [(Tok, Int)] = [(.punct("{"), from - 1), (toks[from].tok, from)]
+            if ofResult {
+                made += [(.punct("."), from + 1), (toks[from + 2].tok, from + 2), (.punct("("), from + 2)]
+            } else {
+                made.append((.punct("("), from + 1))
+            }
+            made += [(.ident("$0"), from + 1), (.punct(")"), from + 2), (.punct("}"), from + 2)]
+            for (tok, i) in made {
+                let place = toks[i]
+                all.append(Token(tok: tok, newlineBefore: false, spaceBefore: place.spaceBefore, at: place.at, end: place.end))
+            }
+            toks = Array(toks[..<from]) + all + Array(toks[next...])
+        }
+    }
+
+    // `withTaskGroup(of: Int.self) { group in add(&group) }`: the group is a
+    // reference, which a variable of the closure holds then.
+    mutating func groupVariable() {
+        let name = identAt(0)
+        if name.isEmpty || !isPunctAt(1, "in") || pos == 0 {
+            return
+        }
+        var at = pos - 1
+        if at > 0, case .punct(")") = toks[at - 1].tok {
+            var depth = 0
+            while true {
+                at -= 1
+                if case .punct(")") = toks[at].tok {
+                    depth += 1
+                } else if case .punct("(") = toks[at].tok {
+                    depth -= 1
+                }
+                if depth == 0 || at == 0 {
+                    break
+                }
+            }
+        }
+        guard at > 0, case .ident(let callee) = toks[at - 1].tok, callee.hasPrefix("with"), callee.hasSuffix("TaskGroup") else {
+            return
+        }
+        var depth = 0
+        var end = pos
+        var passed = false
+        while depth >= 0 && end + 1 < toks.count {
+            switch toks[end].tok {
+            case .punct("{"):
+                depth += 1
+            case .punct("}"):
+                depth -= 1
+            case .punct("&"):
+                if case .ident(let n) = toks[end + 1].tok, n == name {
+                    passed = true
+                }
+            default:
+                break
+            }
+            end += 1
+        }
+        if !passed {
+            return
+        }
+        let (head, first) = (toks[pos], toks[pos + 1])
+        func made(_ tok: Tok) -> Token {
+            return Token(
+                tok: tok, newlineBefore: false, spaceBefore: first.spaceBefore, at: first.at, end: first.end)
+        }
+        let hidden = Tok.ident("__group")
+        toks[pos] = Token(
+            tok: hidden, newlineBefore: head.newlineBefore, spaceBefore: head.spaceBefore, at: head.at, end: head.end)
+        let stmt = [
+            made(.punct("var")), made(.ident(name)), made(.punct("=")), made(hidden), made(.punct(";")),
+        ]
+        toks = Array(toks[..<(pos + 2)]) + stmt + Array(toks[(pos + 2)...])
+    }
+
     mutating func closureExpr() throws -> Expr {
         let open = lastPlace()
         let marked = pos > 0 && toks[pos - 1].mainActor
@@ -6804,8 +7150,14 @@ struct Parser {
                     names.append(name)
                     values.append(Expr.call(.name(marker), [Arg(label: "", value: value)]).placed(place, end: noPlace))
                 } else if isPunct("self") {
-                    // `[self]` only allows implicit `self` in the body.
+                    // `[self]` only allows implicit `self` in the body, except
+                    // in a method that may change `self` later.
+                    let place = here()
                     _ = bump()
+                    if inMutating {
+                        names.append("self")
+                        values.append(Expr.selfRef.placed(place, end: noPlace))
+                    }
                 } else {
                     let name = try identName("captured variable name")
                     let place = nameAt
@@ -6825,6 +7177,7 @@ struct Parser {
             }
             try expect("]", "to end the capture list")
         }
+        groupVariable()
         let save = pos
         var params: [Param] = []
         var ret: TypeRef? = nil
@@ -7878,7 +8231,11 @@ struct Parser {
             let skip = Stmt.ifStmt([.expr(Expr.unary("!", .paren(c)).placed(c.at, end: c.end))], [.continueStmt("")], nil)
             body.insert(skip.placed(c.at, end: c.end), at: 0)
         }
-        body = first + body
+        var names: [String] = []
+        for s in first {
+            declaredNames(s, &names)
+        }
+        body = first + apart(body, names)
         if awaited {
             return try forAwait(start, tried, vars, tuple, lo, body, places)
         }
@@ -8116,7 +8473,12 @@ struct Parser {
                 throw ParseError(
                     message: "'@unknown' can only be applied to the last case in a switch", at: place, end: mark)
             }
-            cases.append(SwitchCase(patterns: patterns, guardExpr: guardExpr, body: stmts, at: place, end: end))
+            var names: [String] = []
+            for p in patterns {
+                boundNames(p, &names)
+            }
+            let own = apart(stmts, names)
+            cases.append(SwitchCase(patterns: patterns, guardExpr: guardExpr, body: own, at: place, end: end))
             allTests.append(tests)
         }
         _ = bump()

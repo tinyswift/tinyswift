@@ -212,6 +212,25 @@ func combines(_ f: Expr) -> Bool {
     return ["+", "-", "*", "/", "%"].contains(op)
 }
 
+// Whether `f` is `max` or `min`, or a closure that gives that of its two
+// parameters.
+func chooses(_ f: Expr) -> Bool {
+    if case .name(let n) = f.kind {
+        return n == "max" || n == "min"
+    }
+    guard case .closure(let c) = f.kind, c.body.count == 1, case .expr(let e) = c.body[0].kind,
+        case .call(.name(let n), let args) = e.kind, n == "max" || n == "min", args.count == 2
+    else {
+        return false
+    }
+    for a in args {
+        guard case .name(let m) = a.value.kind, m == "$0" || m == "$1" else {
+            return false
+        }
+    }
+    return true
+}
+
 func returnsSelf(_ f: FuncDecl) -> Bool {
     if let r = f.ret, case .name("Self") = r.kind {
         return true
@@ -226,7 +245,24 @@ func isProtocol(_ item: Item, _ name: String) -> Bool {
     return false
 }
 
+// `for day in first...last`, whose bounds are no numbers: a loop over the
+// elements of the range.
+func eachStep(_ name: String, _ lo: Expr, _ hi: Expr, _ closed: Bool, _ body: [Stmt], _ s: Stmt) -> Stmt {
+    let range = Expr.call(.name(closed ? "__tsClosedRange" : "__tsRange"), [unlabeled(lo), unlabeled(hi)])
+    return Stmt(kind: .forEach([name], false, range.placed(like: lo), body), at: s.at, namesAt: s.namesAt, end: s.end)
+}
+
 extension Checker {
+    // Whether ranges of `t`, which is no number, have elements that can be
+    // counted: it is `Strideable` in steps of `Int`.
+    func counts(_ t: Ty) -> Bool {
+        guard case .named(let n) = t, givenProtocols["Strideable"] != nil, let info = structs[n], conformsTo(n, "Strideable")
+        else {
+            return false
+        }
+        return info.methods.contains { isNamed($0.name, "advanced") && $0.labels.count == 1 && same($0.params[0], .int) }
+    }
+
     // Whether `p` can be used in a constraint.
     func isConstraint(_ p: String) -> Bool {
         return isProtocolName(p) || constraints.userClasses[p] != nil
@@ -277,10 +313,10 @@ extension Checker {
                 message: "trailing 'where' clause in extension of non-generic type '\(target)'", at: ext.nameAt,
                 end: ext.nameEnd)
         }
-        try checkRequirementNames(&requires, target, generics)
+        try checkRequirementNames(&requires, target, generics, [])
         for k in 0..<ext.body.methods.count {
             var own = ext.body.methods[k].requires
-            try checkRequirementNames(&own, target, generics)
+            try checkRequirementNames(&own, target, generics, ext.body.methods[k].generics)
             out.body.methods[k].requires = requires + own
         }
         if requires.isEmpty {
@@ -303,7 +339,9 @@ extension Checker {
 
     // Checks the names in the requirements of an extension of `owner` or of
     // one of its members.
-    func checkRequirementNames(_ all: inout [TypeRequirement], _ owner: String, _ generics: [GenericParam]?) throws {
+    func checkRequirementNames(_ all: inout [TypeRequirement], _ owner: String, _ generics: [GenericParam]?, _ own: [GenericParam])
+    throws
+    {
         if all.isEmpty {
             return
         }
@@ -325,6 +363,7 @@ extension Checker {
             }
             if let t = all[k].same ?? all[k].base {
                 names.append("Self")
+                names += own.map { $0.name }
                 constraints.types.append((names, associated, t))
             }
         }
@@ -356,7 +395,7 @@ extension Checker {
     mutating func checkProtocolRequirements(_ userClasses: [String]) throws {
         for n in protocolOrder {
             var d = protocols[n]!
-            try checkRequirementNames(&d.wheres, n, nil)
+            try checkRequirementNames(&d.wheres, n, nil, [])
             protocols[n] = d
             var associated = associatedNames(n)
             for k in 0..<d.primary.count where !associated.contains(d.primary[k]) {
@@ -556,7 +595,7 @@ extension Checker {
                 resolveSelf = n
                 defer { resolveSelf = saved }
                 let want = try resolve(written)
-                if !same(t, want) {
+                if !same(asValue(t), asValue(want)) {
                     return ("requires the types '\(display(t))' and '\(display(want))' be equivalent", note)
                 }
             }
@@ -710,6 +749,45 @@ extension Checker {
         return true
     }
 
+    // What `where Element == Box<U>` says of the member's own `U` in the
+    // instance `n`.
+    mutating func toldGenerics(_ n: String, _ m: inout FuncDecl) throws {
+        let names = m.generics.map { $0.name }
+        for i in 0..<m.requires.count {
+            let r = m.requires[i]
+            guard let want = r.same, names.contains(where: { mentions(want, $0) }) else {
+                continue
+            }
+            // (The types of what a type does not conform to are not there.)
+            if try unmetRequirement(n, Array(m.requires[..<i])) != nil {
+                return
+            }
+            guard let t = try requirementType(n, r) else {
+                continue
+            }
+            var bound: [String: Ty] = [:]
+            var fits = true
+            do {
+                try unify(want, t, names, &bound)
+            } catch {
+                fits = false
+            }
+            var map: Chosen = []
+            for k in 0..<m.generics.count {
+                if let t = bound[m.generics[k].name] {
+                    let to = written(t)
+                    map.append((m.generics[k].name, to))
+                    if fits {
+                        m.generics[k].assocReqs.append(.same("", r.at, to))
+                    }
+                } else {
+                    map.append((m.generics[k].name, TypeRef(kind: .name("Never"), at: r.at)))
+                }
+            }
+            m.requires[i].same = replacedNames(want, map)
+        }
+    }
+
     // Those of the members `methods` of the type `n` whose requirements it
     // meets. (`owner`: its declared name.)
     mutating func applicable(_ n: String, _ methods: [FuncDecl], _ owner: String) throws -> [FuncDecl] {
@@ -718,7 +796,8 @@ extension Checker {
         }
         let generic = genericBase(n) != n
         var kept: [FuncDecl] = []
-        for m in methods {
+        for var m in methods {
+            try toldGenerics(n, &m)
             if let reason = try unmetRequirement(n, m.requires) {
                 constraints.unmet.append(
                     Unmet(

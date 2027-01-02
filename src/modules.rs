@@ -66,7 +66,12 @@ pub fn plain(text: &str) -> Cow<'_, str> {
 }
 
 /// What the library's types that stand for others are called in Swift.
-const SHOWN: [(&str, &str); 6] = [
+const SHOWN: [(&str, &str); 11] = [
+    ("__UTF8View", "String.UTF8View"),
+    ("__UTF8Part", "Substring.UTF8View"),
+    ("__UTF16View", "String.UTF16View"),
+    ("__ScalarView", "String.UnicodeScalarView"),
+    ("__ScalarPart", "Substring.UnicodeScalarView"),
     ("__OwnedSlots<", "UnsafeMutablePointer<"),
     ("__MutableSlots<", "UnsafeMutablePointer<"),
     ("__Slots<", "UnsafePointer<"),
@@ -472,9 +477,12 @@ fn declared_names(item: &Item) -> Vec<(&str, Span)> {
 
 /// Whether a declaration of `name` must be renamed because the library
 /// has one: the library's own code uses that, and functions are overloads
-/// of the library's.
+/// of the library's. (Nor may a type of the program stand for the associated
+/// types that the library's protocols name.)
 fn hides_library(name: &str) -> bool {
-    sema::library_names().contains_key(name) || sema::is_builtin(name)
+    matches!(name, "Element" | "Index" | "Indices" | "Iterator" | "SubSequence")
+        || sema::library_names().contains_key(name)
+        || sema::is_builtin(name)
 }
 
 type Decls = HashMap<String, Decl>;

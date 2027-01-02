@@ -1,0 +1,5 @@
+Int Int true false
+String String false true
+Array<Double> Array<Double> false false
+["Int", "String", "Array<Double>"] Int.Type
+[Swift.Int, Swift.String, Swift.Array<Swift.Double>] Array<Any>

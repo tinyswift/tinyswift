@@ -545,7 +545,6 @@ impl<'a> Lexer<'a> {
             let digits: String = self.text[s..self.pos].chars().filter(|&c| c != '_').collect();
             return i128::from_str_radix(&digits, radix)
                 .ok()
-                .filter(|v| *v <= u64::MAX as i128)
                 .map(Tok::Int)
                 .ok_or_else(|| self.err(start, "invalid integer literal"));
         }
@@ -586,11 +585,7 @@ impl<'a> Lexer<'a> {
         if is_float {
             text.parse().map(Tok::Float).map_err(|_| self.err(start, "invalid floating-point literal"))
         } else {
-            text.parse::<i128>()
-                .ok()
-                .filter(|v| *v <= u64::MAX as i128)
-                .map(Tok::Int)
-                .ok_or_else(|| self.err(start, "integer literal is too large"))
+            text.parse::<i128>().ok().map(Tok::Int).ok_or_else(|| self.err(start, "integer literal is too large"))
         }
     }
 
