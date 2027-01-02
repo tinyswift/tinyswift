@@ -35,6 +35,8 @@ const NWRITTEN: i32 = 40;
 const SCRATCH_END: i32 = 96;
 const OUT_BUF: i32 = 1024;
 const OUT_BUF_SIZE: i32 = 4096;
+/// The most arguments that a tail call gives or its function has.
+const MAX_TAIL_ARGS: usize = 24;
 // 8192..32768 is scratch memory for the Swift part of the runtime
 // (`src/ir/runtime.swift`), and constant data follows (`ir::rt::StaticData`).
 
@@ -855,8 +857,13 @@ impl<'a> FnGen<'a> {
         let (Some(last), Terminator::Return(vals)) = (block.insts.last(), &block.term) else {
             return false;
         };
-        let direct = matches!(&last.op, Op::Call(name, _) if !name.starts_with("c:"));
-        (direct || matches!(last.op, Op::CallIndirect(..)))
+        let given = match &last.op {
+            Op::Call(name, args) if !name.starts_with("c:") => args.len(),
+            Op::CallIndirect(_, args) => args.len(),
+            _ => return false,
+        };
+        // (V8 on 64-bit Arm fails to compile those with more on the stack.)
+        given.max(self.f.params.len()) <= MAX_TAIL_ARGS
             && last.results.len() == vals.len()
             && last.results.iter().zip(vals).all(|(r, v)| r.0 == *v)
     }

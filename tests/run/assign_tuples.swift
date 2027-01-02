@@ -40,3 +40,25 @@ print(max(y, .pi), max(-.pi, y), min(.pi, y), max(y, .pi * 2))
 print(y > .pi / 2, .pi / 2 < y, y < .pi / w, y == 2 * .pi, y * .pi / 180)
 func larger<T: Comparable>(_ a: T, _ b: T) -> T { a > b ? a : b }
 print(larger(2.0, .pi), larger(-.pi, 1.5), (-0.0).truncatingRemainder(dividingBy: 1))
+
+// A case with values, for a variable whose type says which.
+enum Shape {
+    case circle(Int), none
+}
+struct Drawing {
+    var shape: Shape
+    var sizes: [Double]
+    init(_ radius: Int) {
+        (shape, sizes) = (.circle(radius), [1, 2])
+    }
+    mutating func change() {
+        (shape, sizes[0]) = (.none, 7)
+    }
+}
+var drawing = Drawing(3)
+print(drawing)
+drawing.change()
+print(drawing)
+var (radius, held) = (4, Shape.none)
+(radius, held) = (5, .circle(radius))
+print(radius, held)

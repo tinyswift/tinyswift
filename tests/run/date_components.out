@@ -1,0 +1,10 @@
+year: 2024 month: 2 day: 29 
+hour: 1 minute: 30  true
+day: 3 weekdayOrdinal: 2 quarter: 4 weekOfMonth: 1  false
+2 29 5 5 60
+3 1 1 1 61
+3 2 1 1 62
+3 15 3 3 75
+9 16 3 3 260
+12 31 5 5 366
+5 60

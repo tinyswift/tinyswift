@@ -81,6 +81,24 @@ impl Checker {
         self.existential_type(&[(of, span)]).map(Some)
     }
 
+    /// The type of `[Animal.self, Dog.self]`'s elements: `C.Type` for the
+    /// class that all inherit from, if `types` are types of several classes.
+    pub(super) fn common_class_type(&mut self, types: &[Type], span: Span) -> Result<Option<Type>> {
+        let all: Option<Vec<StructId>> = types
+            .iter()
+            .map(|t| if let Some(Type::Class(c)) = self.metatype_of(*t) { Some(c) } else { None })
+            .collect();
+        let Some(all) = all.filter(|all| all.iter().any(|c| *c != all[0])) else { return Ok(None) };
+        let mut common = Some(all[0]);
+        while let Some(c) = common {
+            if all.iter().all(|x| self.is_subclass(*x, c)) {
+                return self.class_metatype(Type::Class(c), span);
+            }
+            common = self.struct_info(c).superclass;
+        }
+        Ok(None)
+    }
+
     /// The class `C` if `any` is what `C.Type` holds the types of.
     pub(super) fn class_held(&self, any: Type) -> Option<Type> {
         let [name] = &any.existential_protos()?[..] else { return None };
@@ -111,7 +129,14 @@ impl Checker {
         while let Some(c) = at {
             if let Some(v) = self.statics.get(&(*self.struct_ids.get(c.as_str())?, name.to_string())) {
                 let ty = self.written(v.ty, span);
-                return Some(PropReq { name: name.into(), name_span: span, ty, settable: false, is_static: true });
+                return Some(PropReq {
+                    name: name.into(),
+                    name_span: span,
+                    ty,
+                    settable: false,
+                    sets_elsewhere: false,
+                    is_static: true,
+                });
             }
             at = self.class_types.superclasses.get(&c).cloned();
         }
@@ -343,6 +368,24 @@ impl Checker {
         }
     }
 
+    /// Makes the `Int?` that the chain `e` starts with a type. Whether the
+    /// chain has another `?`, if so.
+    fn optional_base(&self, e: &mut Expr) -> Option<bool> {
+        if matches!(e.kind, ExprKind::BindOptional(_)) && self.may_name_type(e) {
+            e.kind = ExprKind::TypeExpr(self.named_type(e)?);
+            return Some(false);
+        }
+        match &mut e.kind {
+            ExprKind::BindOptional(x) => self.optional_base(x).map(|_| true),
+            ExprKind::Member(x, ..)
+            | ExprKind::TupleField(x, _)
+            | ExprKind::ForceUnwrap(x)
+            | ExprKind::Subscript(x, _)
+            | ExprKind::Call { callee: Callee::Method(x, ..), .. } => self.optional_base(x),
+            _ => None,
+        }
+    }
+
     /// The type that `e` names.
     pub(super) fn named_type(&self, e: &Expr) -> Option<TypeRef> {
         type_refs::named_type(e)
@@ -404,6 +447,14 @@ impl Checker {
         if let ExprKind::OptionalEval(x) = &e.kind
             && matches!(&x.kind, ExprKind::Member(b, m, _)
                 if m == "self" && matches!(b.kind, ExprKind::BindOptional(_)) && self.may_name_type(b))
+        {
+            let ExprKind::OptionalEval(x) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
+            *e = *x;
+        }
+        // `Int?.parse("7")`
+        if let ExprKind::OptionalEval(x) = &mut e.kind
+            && let Some(rest) = self.optional_base(x)
+            && !rest
         {
             let ExprKind::OptionalEval(x) = std::mem::replace(&mut e.kind, ExprKind::Nil) else { unreachable!() };
             *e = *x;
@@ -490,6 +541,11 @@ impl Checker {
                     return Ok(());
                 }
                 let meta = self.generic_type(METATYPE, vec![t], span)?;
+                // (The type of such a type is taken to be itself.)
+                if meta == t {
+                    *e = checked(value, t);
+                    return Ok(());
+                }
                 let mut value = Expr::new(ExprKind::Checked(Box::new(value)), span);
                 value.ty = t;
                 let args = vec![Arg { label: Some("of".into()), value }];

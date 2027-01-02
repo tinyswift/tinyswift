@@ -42,7 +42,8 @@ struct Library {
         guard let source = parts[name] else {
             return []
         }
-        let items = try parseItems(source, operators: name == "arithmetic" || name == "decimals" || name == "simd", conditions)
+        let operators = ["arithmetic", "decimals", "simd", "int128"].contains(name)
+        let items = try parseItems(source, operators: operators, conditions)
         parsed.items[name] = items
         return items
     }
@@ -629,7 +630,9 @@ extension Checker {
             }
         }
         for x in libraryExtras where source.extras.contains(x.section) && (foundation || !x.foundation) {
-            if !x.names.contains(where: { own[$0] != nil }) {
+            // (Only methods and labels of the views have names that a program
+            // can use.)
+            if x.section == "stringViews" || !x.names.contains(where: { own[$0] != nil }) {
                 names.append(x.section)
             }
         }
@@ -759,6 +762,14 @@ extension Checker {
     // `Int(exactly: x)` with a fraction is `__Int_init_exact`, which takes
     // a `Double`, and `Int(bitPattern: p)` with a pointer none of these.
     mutating func numberInit(_ made: (String, [Arg])?) -> (String, [Arg])? {
+        if let m = made, m.0 == "__String_init", m.1.count == 1, m.1[0].label.isEmpty {
+            // Those of views of a string that need not be text, which may
+            // give nil.
+            if let t = try? expr(m.1[0].value, nil), same(t, .named("__UTF8Part")) || same(t, .named("__UTF16View")) {
+                return made
+            }
+            return nil
+        }
         guard let m = made, m.1.count == 1, ["exactly", "bitPattern"].contains(m.1[0].label),
             let t = try? expr(m.1[0].value, nil)
         else {
@@ -1466,6 +1477,16 @@ extension Checker {
                 return try redirect(.name("Set"), [unlabeled(checked(elems, Expr.call(.name("Array"), args).placed(args[0].value.at, end: args[0].value.end)))], expected)
             }
         }
+        // `abs(x)` of a number type of the program.
+        if n == "abs" && labels == [""] && plainExpr(args[0].value) {
+            let t = try expr(args[0].value, nil)
+            if !isNumeric(t) && conforms(t, "SignedNumeric") {
+                let size = Expr.member(args[0].value, "magnitude").placed(args[0].value.at, end: args[0].value.end)
+                let got = try expr(size, expected)
+                rewrite = Rewrite(depth: exprDepth, expr: size, expected: expected)
+                return got
+            }
+        }
         if (n == "max" || n == "min") && args.count >= 2 && labels.allSatisfy({ $0.isEmpty }) {
             // `max(a, b, c)`: `max(max(a, b), c)`.
             if args.count > 2 {
@@ -1476,14 +1497,22 @@ extension Checker {
                 return try redirect(.name(n), rest, expected)
             }
             // `max(a, b)` of other `Comparable` values.
-            if plainExpr(args[0].value) && plainExpr(args[1].value) && !isImplicitMember(args[0].value) {
-                let t = try expr(args[0].value, nil)
+            let implicit = args.map { isImplicitMember($0.value) }
+            if (plainExpr(args[0].value) || implicit[0]) && (plainExpr(args[1].value) || implicit[1]),
+                !(implicit[0] && implicit[1]) || expected != nil
+            {
+                let t = implicit[0] && implicit[1] ? plainOf(expected)! : try expr(args[implicit[0] ? 1 : 0].value, nil)
                 var number = isNumeric(t)
                 if case .null = t {
                     number = true
                 }
                 if !number {
-                    return try redirect(.name(n == "max" ? "__tsMaxComparable" : "__tsMinComparable"), args, expected)
+                    var given = args
+                    if implicit[0] && implicit[1] {
+                        try convert(try expr(args[0].value, t), t, args[0].value)
+                        given[0] = unlabeled(checked(t, args[0].value))
+                    }
+                    return try redirect(.name(n == "max" ? "__tsMaxComparable" : "__tsMinComparable"), given, expected)
                 }
             }
         }
@@ -1517,7 +1546,7 @@ extension Checker {
 
     // Foundation's initializers of `Data` and `String`.
     mutating func foundationCall(_ n: String, _ args: [Arg], _ labels: [String]) throws -> Ty? {
-        if n == "String" && labels == ["data", "encoding"] {
+        if n == "String" && labels == ["data", "encoding"] && !otherEncoding(args[1].value) {
             return try redirect(.name("__tsStringFromData"), [unlabeled(args[0].value)], nil)
         }
         if n == "String" && labels.count > 1 && labels[0] == "format" && labels[1] == "locale" {
@@ -1562,26 +1591,40 @@ extension Checker {
             }
         }
         if foundation && name == "data" && labels == ["using"] {
-            try utf8Encoding(args[0].value)
-            return try redirect(.name("__tsDataOfString"), [unlabeled(recv)], nil)
+            return try encodedCall("__tsDataOfString", [recv], args[0].value)
         }
         if foundation && name == "write"
             && (labels == ["toFile", "atomically", "encoding"] || labels == ["to", "atomically", "encoding"])
         {
-            try utf8Encoding(args[2].value)
             let write = labels[0] == "to" ? "__tsWriteStringTo" : "__tsWriteString"
-            return try redirect(.name(write), [unlabeled(recv), unlabeled(args[0].value)], nil)
+            return try encodedCall(write, [recv, args[0].value], args[2].value)
         }
         return nil
     }
 
-    func utf8Encoding(_ e: Expr) throws {
+    // Whether the encoding `e` is not `.utf8`.
+    func otherEncoding(_ e: Expr) -> Bool {
         switch e.kind {
         case .implicitMember("utf8"), .member(_, "utf8"):
-            break
+            return false
         default:
-            throw CheckError(message: "only the '.utf8' encoding is supported", at: e.at, end: e.end)
+            return true
         }
+    }
+
+    // A call of the library's `function` for texts in UTF-8, or the one in
+    // encodings.swift for the encoding `e`.
+    mutating func encodedCall(_ function: String, _ args: [Expr], _ e: Expr) throws -> Ty {
+        var all = args.map { unlabeled($0) }
+        if !otherEncoding(e) {
+            return try redirect(.name(function), all, nil)
+        }
+        if case .implicitMember(let m) = e.kind, !encodingNames.contains(m) {
+            throw CheckError(message: "the encoding '.\(m)' is not supported", at: e.at, end: e.end)
+        }
+        let data = function == "__tsDataOfString"
+        all.append(data ? Arg(label: "using", value: e) : unlabeled(e))
+        return try redirect(.name(data ? "__String_data" : function + "In"), all, nil)
     }
 
     // Whether `filter` of a `t` gives a `t` where no array is wanted.

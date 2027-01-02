@@ -27,6 +27,21 @@ struct UnavailableNames {
         return parts.count > 1 ? String(parts[parts.count - 2]) : ""
     }
 
+    // The name of the enum that `tokens` end in.
+    func enumAround(_ tokens: [Token]) -> String {
+        var depth = 0
+        for i in tokens.indices.reversed() {
+            if isPunctToken(tokens[i], "}") {
+                depth += 1
+            } else if isPunctToken(tokens[i], "{") {
+                depth -= 1
+            } else if depth < 0 && isPunctToken(tokens[i], "enum") {
+                return identText(tokens[i + 1])
+            }
+        }
+        return ""
+    }
+
     // Drops the unavailable declarations from `tokens`.
     mutating func drop(_ tokens: [Token]) -> [Token] {
         var found = false
@@ -63,6 +78,9 @@ struct UnavailableNames {
             }
             if !name.isEmpty {
                 messages[name] = message
+            }
+            if isPunctToken(tokens[at], "case") {
+                messages["case " + enumAround(out)] = ""
             }
             i = declarationEnd(tokens, at)
             if i < tokens.count && isPunctToken(tokens[i], ";") {

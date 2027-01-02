@@ -1,0 +1,12 @@
+box 1 new box 1
+new box 1! new new box 1
+["new new box 1"] 0
+left 1
+right 1
+true right 1
+box 2 new box 2
+new box 2! new new box 2
+["new new box 2"] 0
+left 2
+right 2
+true right 2

@@ -25,7 +25,17 @@ pub fn expand(tokens: &mut Vec<Token>) {
             && let Some((parts, end)) = properties(tokens, i)
         {
             let modifier = |t: &Token| is_level(t) || matches!(word(Some(t)), "static" | "final" | "nonisolated");
-            let from = out.iter().rposition(|t| !modifier(t)).map_or(0, |k| k + 1);
+            let mut from = out.len();
+            while from > 0 {
+                if modifier(&out[from - 1]) {
+                    from -= 1;
+                } else if from > 3 && out[from - 1].tok == Tok::RParen && word(out.get(from - 2)) == "set" {
+                    // `private(set)`
+                    from -= 3;
+                } else {
+                    break;
+                }
+            }
             let before = out.split_off(from);
             for part in parts {
                 let first = out.len();

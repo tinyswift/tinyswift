@@ -80,7 +80,10 @@ impl Checker {
                 self.constrained.insert(p.clone(), (p.clone(), known));
             }
         }
-        self.any_setter |= all.iter().filter_map(|p| self.protocols.get(p)).any(|d| d.props.iter().any(|p| p.settable));
+        self.any_setter |= all
+            .iter()
+            .filter_map(|p| self.protocols.get(p))
+            .any(|d| d.props.iter().any(|p| p.settable) || d.funcs.iter().any(|f| f.kind == FuncKind::Setter));
         if let Type::Existential(tid) = t
             && self.existentials_pending.contains(&tid)
         {
@@ -278,6 +281,7 @@ impl Checker {
                     continue;
                 }
                 let usable = matches!(f.kind, FuncKind::Normal | FuncKind::Getter)
+                    && !is_named(&f.name, "subscript")
                     && f.generics.is_empty()
                     && !f.mutating
                     && !f.is_async

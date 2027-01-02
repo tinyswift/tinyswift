@@ -10,6 +10,7 @@ test/Availability/availability_unavailable_overrides.swift:244  # accepts: the s
 test/Concurrency/attr_execution/conversions.swift:94  # accepts: `@concurrent` and `nonisolated(nonsending)` on function types that are not `async`
 test/Concurrency/global_actor_function_types_swift6.swift:9  # accepts: a value that is not `Sendable` returned from another actor
 test/Concurrency/isolated_conformance.swift:146  # accepts: main actor-isolated conformance of 'PSendableS' to 'P' cannot satisfy conformance requirement for a 'Sendable' type parameter 'Self'
+test/Concurrency/isolated_conformance.swift:236  # accepts: main actor-isolated conformance of 'C' to 'P' cannot satisfy conformance requirement for a 'Sendable' type parameter
 test/Concurrency/toplevel/no-async-5-top-level.swift:33  # accepts: call to main actor-isolated global function 'isolatedSync()' in a synchronous nonisolated context
 test/Concurrency/toplevel/synchronous_mainactor.swift:12  # accepts: main actor-isolated var 'a' cannot be accessed from outside of the actor
 test/Concurrency/toplevel/synchronous_mainactor.swift:5  # accepts: top-level code variables cannot have a global actor
@@ -120,7 +121,6 @@ test/Generics/superclass_constraint.swift:32  # accepts: two superclass constrai
 test/Generics/superclass_constraint.swift:89  # accepts: a protocol with two superclasses, which no type can have
 test/Generics/variadic_generic_types.swift:14  # accepts: enums cannot declare a type pack
 test/Generics/variadic_generic_types.swift:22  # accepts: cannot inherit from a class with a type pack
-test/IRGen/meta_meta_type.swift  # the type of a type is shown without the name of its module
 test/IRGen/retrofitted-noncopyable-types-and-external-conformance-extensions.swift  # an optional that conforms itself is not found by 'as?' in generic code, which looks at what it holds
 test/ImportResolution/disable-implicit-concurrency-module-import.swift:5  # accepts: needs the option that leaves out the module of `Actor`
 test/Interpreter/archetype_casts.swift  # `self` in a protocol extension's method, given to a generic function, has the type of the class that conforms, not of its subclass
@@ -190,7 +190,6 @@ test/Sema/const_pass_as_arguments.swift:67  # accepts: `_const` is ignored
 test/Sema/const_pass_as_arguments.swift:71  # accepts: `_const` is ignored
 test/Sema/consume_operator_noop_warning.swift:13  # accepts: 'anyBC' is borrowed and cannot be consumed
 test/Sema/discard_trivially_destroyed.swift:102  # accepts: can only 'discard' type 'HasGenericStored<T>' if it contains trivially-destroyed stored properties at this time
-test/Sema/immutability.swift:321  # accepts: a mutating setter for a nonmutating requirement
 test/Sema/immutability.swift:362  # accepts: type 'SetterMutatingConflict' does not conform to protocol 'OpaqueRefinement'
 test/Sema/keypaths_noncopyable.swift:63  # accepts: key path cannot refer to noncopyable type 'B' (it only borrows it)
 test/Sema/keypaths_noncopyable.swift:67  # accepts: key path cannot refer to noncopyable type 'B' (it only borrows it)
@@ -295,6 +294,7 @@ test/stdlib/Optional.swift:CustomReflectable  # the module's name in `dump`'s na
 test/stdlib/StringAPICString.swift:String.cString.with.inout.CChar.conversion  # `String(cString:)` of an array without a zero does not stop
 test/stdlib/StringAPICString.swift:String.cString.with.inout.UInt8.conversion  # `String(cString:)` of an array without a zero does not stop
 test/stdlib/StringDescribing.swift:String(reflecting:)_should_include_extra_stuff_if_the_class_is_private  # a private type is shown without the file it belongs to
+test/stdlib/StringIndex_bincompat.swift:String.index(before:)_on_an_index_near_the_start  # the test asks for what programs built before Swift 5.7 get
 test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
 test/type/opaque.swift:242  # accepts: the opaque results of two functions with the same type behind them, which callers see
@@ -311,3 +311,4 @@ validation-test/compiler_crashers_2_fixed/issue-55309.swift:16  # accepts: a dyn
 validation-test/compiler_crashers_2_fixed/issue-63997.swift:11  # accepts: same-type constraint 'Self' == 'J<Self.A>' is recursive
 validation-test/compiler_crashers_fixed/28806-swift-silmodule-get-or-create-function.swift:10  # accepts: multiple definitions of symbol 'main'
 validation-test/stdlib/CharacterPropertiesLong.swift:Broad_grapheme_checks  # `wholeNumberValue` knows ASCII digits only
+validation-test/stdlib/SetAnyHashableExtensions.swift:Hashable/Conversions  # an `AnyHashable` of a `Set<Int>` is not one of a `Set<Double>` with the same numbers

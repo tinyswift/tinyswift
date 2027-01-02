@@ -124,6 +124,9 @@ fn plain(mut e: &Expr) -> &Expr {
     e
 }
 
+const NOT_RAW: &str =
+    "a non-failable initializer cannot delegate to failable initializer 'init(rawValue:)' written with 'init?'";
+
 /// Whether `s` is `self.init(...)` (`of` is "self") or `super.init(...)`.
 fn calls_init(s: &Stmt, of: &str) -> bool {
     matches!(&s.kind, StmtKind::Expr(e) if is_init_call(e, of))
@@ -761,6 +764,59 @@ impl Checker {
             && self.failable(id).any(|s| fill_defaults(&s.labels, &s.defaults, &s.passing, &mut args.to_vec()))
     }
 
+    /// Whether the initializer of `id` declared at `at` is an `init?`.
+    pub(super) fn is_failable_at(&self, id: StructId, at: Span) -> bool {
+        self.failable(id).any(|s| s.decl == at)
+            || self
+                .all_generic_methods()
+                .any(|(k, (m, _))| k.0 == id && is_named(&m.name, FAILABLE) && m.name_span == at)
+    }
+
+    /// Whether the initializer `init` of `id` is an `init?`. (An inherited one
+    /// is declared elsewhere.)
+    fn is_failable_init(&self, id: StructId, init: &FuncSig) -> bool {
+        let failable = (id, member_key(FuncKind::Static, FAILABLE), init.labels.clone());
+        self.members(&failable).iter().any(|s| s.params == init.params) || self.is_failable_at(id, init.decl)
+    }
+
+    /// Whether the initializer of `id` without `?` is meant by a call with
+    /// these arguments, where there are both kinds with the same labels.
+    pub(super) fn picks_plain_init(
+        &mut self,
+        id: StructId,
+        args: &[Arg],
+        labels: &[Option<String>],
+        expected: Option<Type>,
+        span: Span,
+    ) -> bool {
+        let key = (id, member_key(FuncKind::Init, "init"), labels.to_vec());
+        let all = self.members(&key).to_vec();
+        let generic = self.generic_candidates(&key);
+        let plain = |cx: &Self, at: Span| !cx.is_failable_at(id, at);
+        if all.iter().all(|s| self.is_failable_init(id, s)) && !generic.iter().any(|c| plain(self, c.decl.name_span)) {
+            return false;
+        }
+        let picked = match all.len() {
+            0 => None,
+            1 => Some(all[0].clone()).filter(|s| self.check_args(&mut args.to_vec(), s).is_ok()),
+            _ => self.pick_overload("init", args, all, expected, span).ok(),
+        };
+        if let Some(s) = picked
+            && (generic.is_empty() || !self.prefers_generic(&s, &generic, args, expected, span))
+        {
+            return !self.is_failable_init(id, &s);
+        }
+        let generic: Vec<_> = generic.into_iter().filter(|c| plain(self, c.decl.name_span)).collect();
+        self.one_takes(&generic, args, span)
+    }
+
+    /// Whether an initializer of `id` has the same labels as one without `?`.
+    fn has_plain_init(&self, id: StructId, labels: &[Option<String>]) -> bool {
+        let key = (id, member_key(FuncKind::Init, "init"), labels.to_vec());
+        self.members(&key).iter().any(|s| !self.is_failable_init(id, s))
+            || self.generic_candidates(&key).iter().any(|c| !self.is_failable_at(id, c.decl.name_span))
+    }
+
     /// Whether an initializer of `id` without `?` meets a requirement `init?`
     /// for a call with these arguments.
     pub(super) fn gives_failable(&self, id: StructId, args: &[Arg]) -> bool {
@@ -835,6 +891,27 @@ impl Checker {
                 let inits: Vec<FuncSig> = Vec::new();
                 let others = |o| self.methods.contains_key(&(o, "init".to_string(), labels.clone()));
                 let Some(owner) = owner else { continue };
+                // The initializer that an enum with raw values has by itself.
+                let raw = labels == [Some("rawValue".to_string())] && self.struct_info(owner).raw_type.is_some();
+                if raw && !others(owner) && !self.is_failable(owner, &labels) && matches!(e.kind, ExprKind::Call { .. })
+                {
+                    if !failable {
+                        return Err(Diagnostic::error(e.span, NOT_RAW));
+                    }
+                    let span = e.span;
+                    let ExprKind::Call { callee, .. } = &mut e.kind else { unreachable!() };
+                    *callee = Callee::Name("Self".into(), span);
+                    let made = std::mem::replace(e, Expr::new(ExprKind::Nil, span));
+                    let call = ExprKind::Call {
+                        callee: Callee::Name("__tsOrNone".into(), span),
+                        args: vec![Arg { label: None, value: made }],
+                        target: CallTarget::Unresolved,
+                    };
+                    let value = Expr::new(ExprKind::Try(TryKind::Plain, Box::new(Expr::new(call, span))), span);
+                    let target = Expr::new(ExprKind::SelfRef, s.span);
+                    s.kind = StmtKind::Assign { target, op: AssignOp::Assign, value };
+                    continue;
+                }
                 if !self.is_failable(owner, &labels)
                     && (others(owner) || !self.calls_failable(owner, args, &labels, &inits))
                 {
@@ -851,6 +928,10 @@ impl Checker {
                 if !failable && self.methods.get(&key).is_some_and(|m| self.is_implicit_result(&m.symbol)) {
                     let call = std::mem::replace(e, Expr::new(ExprKind::Nil, s.span));
                     *e = Expr::new(ExprKind::Try(TryKind::Forced, Box::new(call)), s.span);
+                    continue;
+                }
+                // (Which one is meant is seen when the call is checked.)
+                if !failable && self.has_plain_init(owner, &labels) {
                     continue;
                 }
                 if !failable {

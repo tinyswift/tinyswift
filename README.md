@@ -7,7 +7,7 @@ WebAssembly.
 Every tinyswift program is also a valid Swift program. See
 [ROADMAP.md](ROADMAP.md) for the vision and milestones.
 
-> **Status:** early: 0.1.2 is the latest release. It has structs, enums,
+> **Status:** early: 0.1.3 is the latest release. It has structs, enums,
 > classes with ARC, generics, protocols, closures, typed throws,
 > `async`/`await` and actors on all CPU cores, noncopyable types and spans.
 > It lacks much that Swift programs use, such as macros and large parts of
@@ -739,7 +739,8 @@ print(FileManager.default.fileExists(atPath: "greeting.txt"))
 try FileManager.default.removeItem(atPath: "greeting.txt")
 ```
 
-`FileManager` also makes, lists, copies, moves and removes directories,
+`FileManager` also makes, lists, walks through (`enumerator(atPath:)`),
+copies, moves and removes directories,
 `FileHandle` reads and writes parts of files, and `Data` and `String` go to
 and come from `URL`s. Directories and `FileHandle` need an operating
 system, so WebAssembly has only whole files. Errors go to standard error with
@@ -796,6 +797,12 @@ written by hand with keyed, unkeyed and single value containers. Not yet:
 `userInfo` and other formats than JSON. `JSONSerialization` reads and writes
 JSON of any shape as dictionaries, arrays, numbers and texts.
 
+### Wide integers
+
+`Int128` and `UInt128` have the operators, conversions and checks for overflow
+of the other integers. Not yet: as the `T` of a function for any
+`BinaryInteger`, and literals past `Int.max` (`Int128("...")` reads those).
+
 ### Vectors
 
 `SIMD2` to `SIMD64` hold numbers that are calculated with together:
@@ -814,7 +821,9 @@ significant digits and short forms of formatted numbers. `import Glibc` and
 `import Darwin`
 give the functions of C's library that `import Foundation` gives. C's
 functions on numbers (`pow`, `sin`, `cbrt` ...) work for `Double` and `Float`,
-in WebAssembly too, where tinyswift has its own.
+in WebAssembly too, where tinyswift has its own. A `RunLoop` fires a `Timer`,
+`NSLog` writes to standard error, and `NSCache` drops its oldest objects past
+its limits.
 
 These are the first parts of the standard library, written in Swift
 (`src/sema/stdlib.rs`); a program's own declaration of the same name takes

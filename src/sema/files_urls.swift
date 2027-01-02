@@ -6,6 +6,7 @@ struct URLResourceKey: RawRepresentable, Hashable, Sendable {
     init(rawValue: String) { self.rawValue = rawValue }
     static let isDirectoryKey = URLResourceKey(rawValue: "NSURLIsDirectoryKey")
     static let isRegularFileKey = URLResourceKey(rawValue: "NSURLIsRegularFileKey")
+    static let isSymbolicLinkKey = URLResourceKey(rawValue: "NSURLIsSymbolicLinkKey")
     static let fileSizeKey = URLResourceKey(rawValue: "NSURLFileSizeKey")
     static let nameKey = URLResourceKey(rawValue: "NSURLNameKey")
 }
@@ -14,6 +15,7 @@ struct __DirectoryOptions: OptionSet, Sendable {
     init(rawValue: UInt) { self.rawValue = rawValue }
     static let skipsHiddenFiles = __DirectoryOptions(rawValue: 4)
     static let skipsSubdirectoryDescendants = __DirectoryOptions(rawValue: 1)
+    static let skipsPackageDescendants = __DirectoryOptions(rawValue: 2)
 }
 extension FileManager {
     typealias DirectoryEnumerationOptions = __DirectoryOptions
@@ -45,6 +47,43 @@ extension FileManager {
             }
         }
         return out
+    }
+    func enumerator(
+        at url: URL, includingPropertiesForKeys keys: [URLResourceKey]?, options: __DirectoryOptions = [],
+        errorHandler: ((URL, any Error) -> Bool)? = nil
+    ) -> FileManager.DirectoryEnumerator? {
+        let names = __tsNamesIn(url.path)
+        if names == nil, let handler = errorHandler {
+            _ = handler(url, __FoundationError(path: url.path))
+        }
+        return __DirectoryWalk(
+            url.path, names ?? [], hidden: !options.contains(.skipsHiddenFiles),
+            deep: !options.contains(.skipsSubdirectoryDescendants)
+        ) { name, isDirectory in
+            url.appendingPathComponent(name, isDirectory: isDirectory)
+        }
+    }
+}
+struct URLResourceValues {
+    var name: String? = nil
+    var isDirectory: Bool? = nil
+    var isRegularFile: Bool? = nil
+    var isSymbolicLink: Bool? = nil
+    var fileSize: Int? = nil
+}
+extension URL {
+    func resourceValues(forKeys keys: Set<URLResourceKey>) throws -> URLResourceValues {
+        let link = __tsIsLink(path)
+        let isDirectory = !link && __tsNamesIn(path) != nil
+        let size = __tsSizeOfFile(path)
+        guard link || isDirectory || size != nil else { throw __FoundationError(path: path) }
+        var values = URLResourceValues()
+        if keys.contains(.nameKey) { values.name = lastPathComponent }
+        if keys.contains(.isDirectoryKey) { values.isDirectory = isDirectory }
+        if keys.contains(.isRegularFileKey) { values.isRegularFile = !link && !isDirectory }
+        if keys.contains(.isSymbolicLinkKey) { values.isSymbolicLink = link }
+        if keys.contains(.fileSizeKey) && !isDirectory && !link { values.fileSize = size }
+        return values
     }
 }
 extension FileHandle {

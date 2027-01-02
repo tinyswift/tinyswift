@@ -35,11 +35,11 @@ pub(super) fn start_opened() {
 }
 
 /// Calls `f` on every expression in `b`.
-fn each_expr(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
+pub(super) fn each_expr(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
     parallel::for_each_expr(b, &mut |e| each_in(e, f));
 }
 
-fn each_in(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+pub(super) fn each_in(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     f(e);
     match &mut e.kind {
         ExprKind::Closure(c) => each_expr(&mut c.body, f),

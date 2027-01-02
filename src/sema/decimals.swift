@@ -518,9 +518,12 @@ class NumberFormatter {
     var __minimum: Int? = nil
     var __maximum: Int? = nil
     var __groups: Bool? = nil
+    var __cents: Int {
+        return ["JPY", "KRW", "VND"].contains(currencyCode!) ? 0 : 2
+    }
     var minimumFractionDigits: Int {
         get {
-            return __minimum ?? min(numberStyle == .currency ? 2 : 0, __maximum ?? 2)
+            return __minimum ?? min(numberStyle == .currency ? __cents : 0, __maximum ?? 2)
         }
         set {
             __minimum = newValue
@@ -531,7 +534,7 @@ class NumberFormatter {
     }
     var maximumFractionDigits: Int {
         get {
-            let usual = numberStyle == .currency ? 2 : numberStyle == .decimal ? 3 : 0
+            let usual = numberStyle == .currency ? __cents : numberStyle == .decimal ? 3 : 0
             return __maximum ?? max(usual, __minimum ?? 0)
         }
         set {
@@ -550,9 +553,36 @@ class NumberFormatter {
         }
     }
     var minimumIntegerDigits = 1
-    var groupingSeparator: String! = ","
-    var decimalSeparator: String! = "."
-    var currencySymbol: String! = "$"
+    var __group: String? = nil
+    var groupingSeparator: String! {
+        get { return __group ?? __places.group }
+        set { __group = newValue }
+    }
+    var __point: String? = nil
+    var decimalSeparator: String! {
+        get { return __point ?? __places.point }
+        set { __point = newValue }
+    }
+    var __currency: String? = nil
+    var __symbol: String? = nil
+    var currencyCode: String! {
+        get {
+            return __currency ?? __Locale_currency(__places.region)
+        }
+        set {
+            __currency = newValue
+        }
+    }
+    // (A code that has no sign stands apart.)
+    var currencySymbol: String! {
+        get {
+            return __symbol ?? __Locale_money(currencyCode!, __places.region)
+        }
+        set {
+            __symbol = newValue
+        }
+    }
+    var __places: __LocaleNumbers { return __Locale_numbers(locale!.identifier) }
     var positivePrefix: String! = ""
     var locale: Locale! = Locale(identifier: "en_US")
     var roundingMode = NumberFormatter.RoundingMode.halfEven
@@ -598,20 +628,15 @@ class NumberFormatter {
             whole = ""
         }
         if usesGroupingSeparator {
-            var out = ""
-            for (i, c) in whole.enumerated() {
-                if i > 0 && (whole.count - i) % 3 == 0 {
-                    out += groupingSeparator!
-                }
-                out.append(c)
-            }
-            whole = out
+            var places = __places
+            places.group = groupingSeparator!
+            whole = __tsGrouped(whole, places)
         }
         let sign = number.decimalValue.__negative ? "-" : positivePrefix!
         let text = whole + (part.isEmpty ? "" : decimalSeparator! + part)
         switch numberStyle {
-        case .currency: return sign + currencySymbol! + text
-        case .percent: return sign + text + "%"
+        case .currency: return sign + __Locale_price(text, currencySymbol!, __places)
+        case .percent: return sign + text + __places.percent
         default: return sign + text
         }
     }
@@ -625,4 +650,19 @@ class NumberFormatter {
         }
         return value == value.rounded() && !text.contains(".") ? NSNumber(value: Int(value)) : NSNumber(value: value)
     }
+}
+func __tsDecimalText(_ x: Decimal, _ style: __NumberStyle) -> String {
+    let p = style.__precision
+    if x.isNaN || style.__notation != 0 || style.__step != nil || p != nil && p!.__significant {
+        return __Double_formatted(Double("\(x)") ?? Double.nan, style)
+    }
+    let high = p == nil ? 15 : p!.__high
+    let value = (style.__kind == 1 ? x * 100 : x).magnitude.__rounded(high, .bankers)
+    let (whole, part) = value.__split
+    let low = p == nil ? 0 : p!.__low
+    return style.__text(x.__negative, whole, part + String(repeating: "0", count: max(low - part.count, 0)), low)
+}
+extension Decimal {
+    func formatted() -> String { return __tsDecimalText(self, __NumberStyle()) }
+    func formatted(_ style: __NumberStyle) -> String { return __tsDecimalText(self, style) }
 }

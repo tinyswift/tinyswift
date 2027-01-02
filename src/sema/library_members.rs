@@ -25,6 +25,9 @@ pub(super) fn is_member(f: &FuncDecl) -> bool {
         && f.name.strip_prefix("__").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
+/// The views of a string that need not be text.
+const PARTS: [&str; 2] = ["__UTF8Part", "__UTF16View"];
+
 impl Checker {
     fn library_slots(&self, function: &str) -> Vec<Vec<Slot>> {
         let generic = self.generic_funcs.get(function).into_iter().flatten().map(|f| {
@@ -181,6 +184,14 @@ impl Checker {
     /// `Int(exactly: x)` with a fraction is `__Int_init_exact`, which takes
     /// a `Double`, and `Int(bitPattern: p)` with a pointer none of these.
     pub(super) fn number_init(&mut self, function: String, args: &mut Vec<Arg>) -> Option<String> {
+        if let [Arg { label: None, value }] = &args[..]
+            && function == "__String_init"
+        {
+            // Those of `string_views.swift`, which may give nil.
+            let t = self.expr(&mut value.clone(), None);
+            let part = |t| matches!(t, Type::Struct(id) if PARTS.contains(&self.struct_info(id).name.as_str()));
+            return t.is_ok_and(part).then_some(function);
+        }
         let [Arg { label: Some(l), value }] = &mut args[..] else { return Some(function) };
         if l != "exactly" && l != "bitPattern" {
             return Some(function);

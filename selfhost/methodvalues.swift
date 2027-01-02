@@ -129,6 +129,32 @@ extension Checker {
         }
     }
 
+    // `zip(a, b).map(add)`: the closure that gives the parts of one tuple to
+    // a function with several parameters.
+    mutating func spreadFunction(_ e: Expr, _ expected: Ty?) -> Expr? {
+        guard let want = functionParts(expected), want.0.count == 1, case .tuple(_, let elems) = want.0[0],
+            elems.count > 1, case .name(let name) = e.kind
+        else {
+            return nil
+        }
+        let count = elems.count
+        if case .none = lookup(name) {
+            let names = functionNames(name)
+            var found = funcs.filter { names.contains($0.name) && $0.params.count == count && asWritten($0.passing) }
+            if found.count > 1 {
+                found = found.filter { fits($0.valueParams, want.0) }
+            }
+            if let sig = found.last {
+                return calling(.plain(.name(name)), meant(sig), want, e)
+            }
+        }
+        guard let t = try? exprType(e, nil), case .function(let ps, _, let effects) = t, ps.count == count else {
+            return nil
+        }
+        let m = Meant(labels: ps.map { _ in "" }, params: ps, throwing: throwsIn(effects), isAsync: effects.contains("async"))
+        return calling(.plain(.name(name)), m, want, e)
+    }
+
     // The closure that the method or function named by `e` stands for.
     mutating func methodValue(_ e: Expr, _ expected: Ty?) throws -> Expr? {
         let want = functionParts(expected)
@@ -196,12 +222,20 @@ extension Checker {
             guard let (ps, _) = want else {
                 return nil
             }
+            // `zip(a, b).map(max)`: one tuple for all parameters.
+            var parts: [Ty] = []
+            if ps.count == 1, case .tuple(_, let elems) = ps[0] {
+                parts = elems
+            }
             var known: Meant? = nil
-            for g in genericFuncs where known == nil && names.contains(g.name) && g.params.count == ps.count {
+            for g in genericFuncs where known == nil && names.contains(g.name) {
                 let own = paramLabels(g)
-                if labels == nil || own == labels! {
-                    known = Meant(labels: own, params: ps)
+                if (own.count == ps.count || own.count == parts.count) && (labels == nil || own == labels!) {
+                    known = Meant(labels: own, params: own.count == ps.count ? ps : parts)
                 }
+            }
+            if known == nil && (name == "max" || name == "min") && parts.count == 2 {
+                known = Meant(labels: ["", ""], params: parts)
             }
             if known == nil && !isBuiltinFuncName(name) {
                 return nil
@@ -210,6 +244,22 @@ extension Checker {
         default:
             return nil
         }
+    }
+
+    // Whether `e` names a generic function, or one that the checker knows.
+    func isGenericFunction(_ e: Expr) -> Bool {
+        guard case .name(let written) = e.kind else {
+            return false
+        }
+        let (name, _) = nameParts(written)
+        guard case .none = lookup(name) else {
+            return false
+        }
+        let names = functionNames(name)
+        if funcs.contains(where: { names.contains($0.name) }) {
+            return false
+        }
+        return isBuiltinFuncName(name) || genericFuncs.contains { names.contains($0.name) }
     }
 
     // The method `name` of `t` that is meant.
@@ -305,7 +355,7 @@ extension Checker {
         }
         var chosen = try choose(t, "init", "init", labels, want)
         // (An `init?` itself throws where it returns `nil`.)
-        if let m = chosen, let f = failables(n).first(where: { $0.labels == m.labels }) {
+        if let m = chosen, let f = failables(n).first(where: { $0.labels == m.labels && sameTypes($0.params, m.params) }) {
             chosen!.throwing = f.throwsType != nil
         }
         return chosen

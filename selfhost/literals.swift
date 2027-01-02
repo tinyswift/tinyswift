@@ -57,12 +57,46 @@ func alternating(_ pieces: [Piece]) -> [Piece] {
     return all
 }
 
+// The upper and lower 64 bits of the decimal number `text`, in two's
+// complement.
+func halves(_ text: String) -> (String, String) {
+    var high: UInt64 = 0
+    var low: UInt64 = 0
+    for c in text where c != "-" {
+        let lower = (low & 0xffff_ffff) * 10 + UInt64(Int(String(c)) ?? 0)
+        let upper = (low >> 32) * 10 + lower >> 32
+        low = (upper & 0xffff_ffff) << 32 | lower & 0xffff_ffff
+        high = high * 10 + upper >> 32
+    }
+    if text.hasPrefix("-") {
+        high = ~high
+        low = ~low
+        if low == UInt64.max {
+            low = 0
+            high += 1
+        } else {
+            low += 1
+        }
+    }
+    return (String(high), String(low))
+}
+
 extension Checker {
     // `let w: Weight = 5`: the type of `Weight(integerLiteral: 5)`, which
     // the literal `e` then stands for, if `t` takes such literals.
     mutating func ownLiteral(_ e: Expr, _ t: Ty) throws -> Ty? {
         guard case .named(let n) = t, let label = literalLabel(e, t) else {
             return nil
+        }
+        // `let x: Int128 = 170141183460469231731687303715884105727`
+        if case .bigInt(let v) = e.kind, n == "Int128" || n == "UInt128" && !v.hasPrefix("-") {
+            let (high, low) = halves(v)
+            return try redirectValue(
+                    .name(n),
+                [
+                    Arg(label: "__high", value: Expr.bigInt(high).placed(like: e)),
+                    Arg(label: "__low", value: Expr.bigInt(low).placed(like: e)),
+                ], t)
         }
         var value = e
         switch e.kind {

@@ -922,7 +922,7 @@ fn is_ref(t: Type) -> bool {
 
 /// Element types that `sorted()`, `min()` and friends can compare.
 fn is_comparable(t: Type) -> bool {
-    t.is_numeric() || matches!(t, Type::String | Type::Character) || user_lt(t)
+    t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Pointer(_)) || user_lt(t)
 }
 
 fn var(name: &str) -> String {
@@ -1903,27 +1903,38 @@ impl<'a> Gen<'a> {
                 // variable copy the buffer instead of disturbing the iteration.
                 let v = self.expr(src);
                 let a = self.fresh();
-                let (held, src_ty) = if src.ty == Type::String {
-                    // A string's characters, split into grapheme clusters up front.
-                    self.need_unicode = true;
-                    let at = Type::array(Type::Character);
-                    (format!("ts_str_chars({v}, &{})", arr_desc(at)), at)
-                } else {
-                    (self.retain_e(src.ty, &v), src.ty)
-                };
+                // A string's characters are made one at a time.
+                let text = src.ty == Type::String;
+                let src_ty = src.ty;
+                let held = self.retain_e(src_ty, &v);
                 self.line(&format!("{} {a} = {held};", c_type(src_ty)));
                 self.register_local(a.clone(), src_ty);
                 let (n, i) = (self.fresh(), self.fresh());
-                let is_dict = src_ty.dict_types().is_some();
-                let count = if is_dict { format!("({a} ? {a}->used : 0)") } else { format!("ts_arr_count({a})") };
-                self.line(&format!("const int64_t {n} = {count};"));
-                self.line(&format!("for (int64_t {i} = 0; {i} < {n}; {i}++) {{"));
-                self.indent += 1;
+                if text {
+                    self.need_unicode = true;
+                    self.line(&format!("ts_str {n} = NULL;"));
+                    self.register_local(n.clone(), Type::Character);
+                    let (at, end) = (self.fresh(), self.fresh());
+                    self.line(&format!("int64_t {i} = 0;"));
+                    self.line(&format!("for (int64_t {at} = 0, {end}; {at} < {a}->len; {at} = {end}, {i}++) {{"));
+                    self.indent += 1;
+                    self.line(&format!("{end} = ts_grapheme_end({a}->data, {a}->len, {at});"));
+                    self.line(&format!("ts_release({n});"));
+                    self.line(&format!("{n} = ts_char_new({a}->data + {at}, {end} - {at});"));
+                } else {
+                    let is_dict = src_ty.dict_types().is_some();
+                    let count = if is_dict { format!("({a} ? {a}->used : 0)") } else { format!("ts_arr_count({a})") };
+                    self.line(&format!("const int64_t {n} = {count};"));
+                    self.line(&format!("for (int64_t {i} = 0; {i} < {n}; {i}++) {{"));
+                    self.indent += 1;
+                }
                 let mut item = if let Type::Dict(id) = src.ty {
                     let ent = self.fresh();
                     self.line(&format!("const TE_{} *{ent} = (const TE_{} *)TS_DENT({a}, {i});", id.0, id.0));
                     self.line(&format!("if (!{ent}->d.live) continue;"));
                     format!("(({}){{ {ent}->k, {ent}->v }})", c_type(*elem))
+                } else if text {
+                    n
                 } else {
                     format!("(({} *){a}->items)[{i}]", c_type(src_ty.array_elem().unwrap()))
                 };
@@ -2760,7 +2771,7 @@ impl<'a> Gen<'a> {
             // A borrowed argument could be released by the callee (through a
             // global or `self`), so keep it alive until the statement ends.
             // A function cannot reach a local variable of its caller, though.
-            let kept = !owned.is_empty() && matches!(&a.value.kind, ExprKind::Name(n) if !self.is_shared(n));
+            let kept = !owned.is_empty() && local_root(&a.value).is_some_and(|n| !self.is_shared(n));
             if !kept && self.managed(a.value.ty) && !v.contains("ts_autorelease") && !v.starts_with("(&ts_lit") {
                 let t = a.value.ty;
                 v = self.autorelease_e(t, &self.retain_e(t, &v));
@@ -4319,7 +4330,12 @@ impl<'a> Gen<'a> {
             self.line("}");
             return "((void)0)".into();
         }
-        let vals = self.args(args);
+        let vals = if READERS.contains(&name) && !contains_call_any(args) {
+            // (They run no code that could free what they are given.)
+            args.iter().map(|a| self.expr(&a.value)).collect()
+        } else {
+            self.args(args)
+        };
         match name {
             _ if Type::numeric_by_name(name).is_some() && args[0].value.ty == Type::String => {
                 // Parsing a number: nil unless the whole string is one.
@@ -4366,6 +4382,7 @@ impl<'a> Gen<'a> {
                 }
             }
             "_tsStrCount" => format!("({}->len)", vals[0]),
+            "_tsStrByteAt" => format!("((uint8_t)({})->data[{}])", vals[0], vals[1]),
             "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring" | "_tsCharacterAt"
             | "_tsStrMoveEnd" | "_tsFindCharacter" => {
                 self.need_unicode = true;
@@ -4492,6 +4509,8 @@ impl<'a> Gen<'a> {
             }
             // Memory-mapped hardware registers (`import _Volatile`).
             "__tsObjectBits" => format!("((int64_t)(intptr_t)({}))", vals[0]),
+            "__tsKept" => format!("((int64_t)(intptr_t)ts_retain({}))", vals[0]),
+            "__tsTaken" => self.owned(e.ty, &format!("(({})(intptr_t)({}))", c_type(e.ty), vals[0])),
             "__tsReferences" => format!("(((ts_obj *)(intptr_t)({}))->rc)", vals[0]),
             "__tsVolatileLoad" => {
                 format!("(*(volatile {} *)(uintptr_t)({}))", c_type(e.ty), vals[0])
@@ -4623,7 +4642,7 @@ fn pattern_binds(
 
 fn is_equatable(checked: &Checked, t: Type) -> bool {
     match t {
-        Type::Bool | Type::String | Type::Character => true,
+        Type::Bool | Type::String | Type::Character | Type::Pointer(_) => true,
         t if t.is_numeric() => true,
         Type::Enum(id) if checked.structs[id.0 as usize].is_simple_enum() => true,
         Type::Struct(_) | Type::Enum(_) | Type::Class(_) => user_eq(t),
@@ -4631,6 +4650,28 @@ fn is_equatable(checked: &Checked, t: Type) -> bool {
         Type::Array(_) => is_equatable(checked, t.array_elem().unwrap()),
         Type::Dict(_) => is_equatable(checked, t.dict_types().unwrap().1),
         _ => false,
+    }
+}
+
+/// Functions of the runtime library that only read their strings.
+const READERS: [&str; 7] = [
+    "_tsStrCount",
+    "_tsStrByteAt",
+    "_tsScalarStart",
+    "_tsGraphemeEnd",
+    "_tsGraphemeStart",
+    "_tsFindCharacter",
+    "_tsSubstring",
+];
+
+/// The variable that `e` is, or is a stored part of, without an object in
+/// between.
+fn local_root(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Name(n) => Some(n),
+        ExprKind::Paren(x) | ExprKind::TupleField(x, _) => local_root(x),
+        ExprKind::Member(x, ..) if matches!(x.ty, Type::Struct(_)) => local_root(x),
+        _ => None,
     }
 }
 
@@ -4952,7 +4993,7 @@ static ts_arr *ts_str_chars(ts_str s, const ts_arr_type *t) {
     ts_arr *a = NULL;
     for (int64_t i = 0; i < s->len;) {
         int64_t j = ts_grapheme_end(s->data, s->len, i);
-        ts_str c = ts_str_new(s->data + i, j - i);
+        ts_str c = ts_char_new(s->data + i, j - i);
         ts_arr_append(&a, t, &c);
         ts_release(c);
         i = j;
@@ -4962,13 +5003,13 @@ static ts_arr *ts_str_chars(ts_str s, const ts_arr_type *t) {
 
 /* s.first / s.last: a new one-character string, or NULL when s is empty. */
 static ts_str ts_str_first(ts_str s) {
-    return s->len ? ts_str_new(s->data, ts_grapheme_end(s->data, s->len, 0)) : NULL;
+    return s->len ? ts_char_new(s->data, ts_grapheme_end(s->data, s->len, 0)) : NULL;
 }
 
 static ts_str ts_str_last(ts_str s) {
     if (!s->len) return NULL;
     int64_t i = ts_grapheme_last(s);
-    return ts_str_new(s->data + i, s->len - i);
+    return ts_char_new(s->data + i, s->len - i);
 }
 
 /* The characters of s, last first. */

@@ -1,0 +1,21 @@
+true false [ordered_enums.Level.high, ordered_enums.Level.middle, ordered_enums.Level.low]
+middle low
+beta(1)
+beta(2)
+release(major: 0, minor: 9)
+release(major: 1, minor: 0)
+release(major: 1, minor: 2)
+named("a", ordered_enums.Level.low)
+named("a", ordered_enums.Level.high)
+named("b", ordered_enums.Level.low)
+last
+true false
+true false true
+north
+south
+none
+true true true
+south
+ann 15
+["last", "named b", "release 10.2", "beta 3"]
+high middle low

@@ -446,6 +446,9 @@ func withUnsafeTemporaryAllocation<R>(
     defer { b.deallocate() }
     return try body(b)
 }
+func __String_withUTF8<R>(_ s: inout String, _ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+    return try __Array_withUnsafeBufferPointer(s.utf8, body)
+}
 func __String_init(
     unsafeUninitializedCapacity capacity: Int,
     initializingUTF8With initializer: (UnsafeMutableBufferPointer<UInt8>) throws -> Int

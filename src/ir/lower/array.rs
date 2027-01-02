@@ -385,7 +385,7 @@ impl<'a> FnBuilder<'a> {
 
     /// `a < b` for `Comparable` values of type `t` (borrowed).
     pub(super) fn less(&mut self, t: Type, a: &[Value], b: &[Value]) -> Option<Value> {
-        if scalar(t) {
+        if scalar(t) || t.pointer_info().is_some() {
             return Some(self.emit(Type::Bool, Op::Binary(BinOp::Lt, a[0], b[0])));
         }
         if matches!(t, Type::String | Type::Character) {
@@ -403,7 +403,7 @@ impl<'a> FnBuilder<'a> {
 
     fn comparable(&self, t: Type) -> bool {
         scalar(t)
-            || matches!(t, Type::String | Type::Character)
+            || matches!(t, Type::String | Type::Character | Type::Pointer(_))
             || matches!(t, Type::Struct(id) | Type::Enum(id) | Type::Class(id)
                 if self.cx.checked.operators.get(&id).is_some_and(|o| o.1.is_some()))
     }

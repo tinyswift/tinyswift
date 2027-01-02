@@ -664,14 +664,17 @@ extension Data {
     typealias WritingOptions = __DataWritingOptions
 
     init(contentsOf url: URL) throws {
-        self.init(Array(try __tsContentsOfFile(url.path).utf8))
+        guard let bytes = __tsReadFile(url.path) else {
+            throw __FoundationError(path: url.path)
+        }
+        self.init(Array(bytes.utf8))
     }
     func write(to url: URL, options: __DataWritingOptions = []) throws {
         try __tsWriteString(__tsStringFromBytes(__bytes), url.path)
     }
 }
 func __tsContentsOfURL(_ url: URL) throws -> String {
-    return String(decoding: Array(try __tsContentsOfFile(url.path).utf8), as: UTF8.self)
+    return try __tsContentsOfFile(url.path)
 }
 func __tsWriteStringTo(_ s: String, _ url: URL) throws {
     try __tsWriteString(s, url.path)

@@ -348,7 +348,8 @@ def pieces(path, name, shim):
         # helpers of the same name.
         own = set().union(*[c.names for c in body]) if body else set()
         pool = [c for c in shim if not (c.names & own)] + body
-        decls = [c for c in pool if c.is_decl]
+        # (The suites themselves are never needed.)
+        decls = [c for c in pool if c.is_decl and not re.search(r"=\s*TestSuite\(", c.code)]
         seen = collections.Counter()
         for c in unit_tests(body):
             opening = first_closure(c)

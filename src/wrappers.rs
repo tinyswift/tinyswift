@@ -26,6 +26,8 @@ pub struct Value {
     settable: bool,
     /// Setting it does not change the wrapper.
     nonmutating: bool,
+    /// Reading it may change the wrapper.
+    mutating: bool,
     /// Where its getter says that it throws or waits.
     effect: Option<Span>,
 }
@@ -587,6 +589,7 @@ fn members(tokens: &[Token], open: usize, in_class: bool, wrapper: &mut Wrapper,
                             {
                                 set = Some(word(tokens.get(j - 1)) == "nonmutating");
                             }
+                            value.mutating |= is(tokens.get(j), &Tok::Mutating) && word(tokens.get(j + 1)) == "get";
                             j = match tokens[j].tok {
                                 Tok::LBrace => close(tokens, j) + 1,
                                 _ => j + 1,
@@ -877,7 +880,8 @@ impl Wrapper {
                 (true, false) => format!("set {{ x.{what} = newValue }}"),
                 (true, true) => format!("nonmutating set {{ x.{what} = newValue }}"),
             };
-            let mut new = quote(&format!("{{ get {{ return x.{what} }} {set} }}"), at);
+            let get = if value.mutating && in_value { "mutating get" } else { "get" };
+            let mut new = quote(&format!("{{ {get} {{ return x.{what} }} {set} }}"), at);
             // (Each in a chain has its own place: that says which one a
             // change is for.)
             let mut links = 0;
@@ -906,6 +910,7 @@ impl Wrapper {
             let inner = &w.wrapper.value;
             all.settable = inner.settable && (inner.nonmutating || all.settable);
             all.nonmutating |= inner.nonmutating;
+            all.mutating |= inner.mutating;
         }
         let path = vec!["wrappedValue"; 1 + v.inner.len()].join(".");
         if v.observers.is_empty() {

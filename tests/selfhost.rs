@@ -368,10 +368,18 @@ impl<'a> Roots<'a> {
     }
 }
 
+/// `text`, parsed by the compiler's parser as the text of a program, where
+/// views of strings stand for those of the library.
+fn parse_text(text: &str) -> Option<tinyswift::ast::Program> {
+    let mut tokens = lex(text).ok()?;
+    tinyswift::string_views::expand(&mut tokens);
+    tinyswift::parser::parse(tokens).ok()
+}
+
 /// The expression in `text`, parsed by the compiler's parser.
 /// (With a type, so that a closure keeps its parameters as written.)
 fn parse_expr(text: &str) -> Option<Expr> {
-    let program = tinyswift::parser::parse(lex(&format!("let __e: Int = {text}\n")).ok()?).ok()?;
+    let program = parse_text(&format!("let __e: Int = {text}\n"))?;
     match <[Item; 1]>::try_from(program.items).ok()? {
         [Item::Stmt(Stmt { kind: StmtKind::VarDecl { init: Some(e), .. }, .. })] => Some(e),
         _ => None,
@@ -813,7 +821,7 @@ fn ported_parser_agrees_on_files() {
         if src.lines().any(|l| l == "@@@@") {
             continue;
         }
-        let Ok(program) = lex(&src).and_then(tinyswift::parser::parse) else { continue };
+        let Some(program) = parse_text(&src) else { continue };
         want.push((src, file_sexpr(&program)));
     }
     let texts: Vec<String> = want.iter().map(|w| w.0.clone()).collect();
@@ -823,7 +831,7 @@ fn ported_parser_agrees_on_files() {
 }
 
 /// The ported checker's sources.
-const CHECKER: [&str; 86] = [
+const CHECKER: [&str; 90] = [
     "lexer.swift",
     "localtypes.swift",
     "valuegenerics.swift",
@@ -864,6 +872,8 @@ const CHECKER: [&str; 86] = [
     "substring.swift",
     "accumulators.swift",
     "superclasses.swift",
+    "ordering.swift",
+    "unneeded.swift",
     "superbounds.swift",
     "unbound.swift",
     "staticchoice.swift",
@@ -884,6 +894,7 @@ const CHECKER: [&str; 86] = [
     "subscripts.swift",
     "diagnostics.swift",
     "conditional.swift",
+    "stringviews.swift",
     "tokenrules.swift",
     "operators.swift",
     "operatorcalls.swift",
@@ -893,6 +904,7 @@ const CHECKER: [&str; 86] = [
     "accesslevels.swift",
     "members.swift",
     "checker.swift",
+    "throwingguards.swift",
     "safety.swift",
     "builtinextensions.swift",
     "initializers.swift",
@@ -2133,7 +2145,7 @@ fn ported_parser_agrees_on_functions() {
     let want: Vec<(String, Option<String>)> = snippets
         .into_iter()
         .filter_map(|s| {
-            let program = tinyswift::parser::parse(lex(&s).ok()?).ok()?;
+            let program = parse_text(&s)?;
             let items = file_sexpr(&program);
             Some((s, items))
         })
@@ -2147,7 +2159,7 @@ fn ported_parser_agrees_on_functions() {
 /// The statements in `text`, parsed by the compiler's parser as a
 /// function body.
 fn parse_stmts(text: &str) -> Option<Block> {
-    let program = tinyswift::parser::parse(lex(&format!("func __f() {{\n{text}\n}}\n")).ok()?).ok()?;
+    let program = parse_text(&format!("func __f() {{\n{text}\n}}\n"))?;
     match <[Item; 1]>::try_from(program.items).ok()? {
         [Item::Func(f)] => Some(f.body),
         _ => None,
@@ -2163,6 +2175,7 @@ fn run_port(name: &str, mode: Option<&str>, snippets: &[String]) -> Vec<String> 
         &[
             "lexer.swift",
             "conditional.swift",
+            "stringviews.swift",
             "tokenrules.swift",
             "localtypes.swift",
             "valuegenerics.swift",

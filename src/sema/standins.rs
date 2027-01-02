@@ -481,7 +481,9 @@ impl<'a> Maker<'a> {
                 }
                 if p.settable && !methods.iter().any(|m| m.name == p.name && m.kind == FuncKind::Setter) {
                     let value = parameter("newValue", p.ty.clone(), p.name_span);
-                    methods.push(member(FuncKind::Setter, &p.name, vec![value], None, p.name_span));
+                    let mut setter = member(FuncKind::Setter, &p.name, vec![value], None, p.name_span);
+                    setter.mutating &= !p.sets_elsewhere;
+                    methods.push(setter);
                 }
             }
         }
@@ -874,13 +876,14 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
             Item::Enum(e) => (&e.name, e.name_span, &e.generics, &e.methods),
             Item::Protocol(p) => {
                 let Some(extensions) = extensions.get(p.name.as_str()) else { continue };
+                let told = Told::new(&mut maker, extensions.iter().flat_map(|e| &e.methods));
                 let sets = extensions
                     .iter()
-                    .flat_map(|e| e.methods.iter().map(|m| [e.requires.as_slice(), &m.requires].concat()));
+                    .flat_map(|e| e.methods.iter().map(|m| [e.requires.as_slice(), &told.requires(m)].concat()));
                 for set in distinct(sets) {
                     let texts = constraints::sorted_texts(&set);
                     let alone = |e: &ExtensionDecl, m: &FuncDecl| {
-                        constraints::sorted_texts(&[e.requires.as_slice(), &m.requires].concat()) == texts
+                        constraints::sorted_texts(&[e.requires.as_slice(), &told.requires(m)].concat()) == texts
                     };
                     let of = |e: &&ExtensionDecl| -> Vec<usize> {
                         e.methods.iter().filter(|m| alone(e, m)).map(|m| m.name_span.start).collect()
@@ -918,11 +921,19 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
                     };
                     let before = maker.numbers;
                     let Some(map) = set.and_then(|set| maker.parameters(&[me], &set, &[], &[])) else { continue };
+                    let alone_there = settles.clone();
                     let settles = maker.settles(before, settles);
                     uses.given.push((map[0].1.clone(), settles.clone()));
+                    // The methods' own requirements can name `Item`, too.
+                    let mut around = map.clone();
+                    if let TypeRefKind::Name(me) = &map[0].1.kind {
+                        let all = maker.closure(std::slice::from_ref(&p.name));
+                        let all = all.iter().filter_map(|q| maker.protocols.get(q.as_str())).flat_map(|d| &d.assoc);
+                        around.extend(all.map(|a| (a.name.clone(), named(format!("{me}.{}", a.name), p.name_span))));
+                    }
                     for m in extensions.iter().flat_map(|e| &e.methods).filter(|m| !m.generics.is_empty()) {
                         let (before, at) = (maker.numbers, m.name_span.start);
-                        if let Some(own) = maker.parameters(&m.generics, &[], &map, &signature(m)) {
+                        if let Some(own) = told.parameters(&mut maker, m, &around, &alone_there) {
                             let settles = maker.settles(before, settles.get(&at).copied());
                             uses.methods.push((map[0].1.clone(), at, own, settles));
                         }
@@ -948,6 +959,54 @@ pub(super) fn add(program: &mut Program) -> Option<Uses> {
     Some(uses)
 }
 
+/// The stand-ins for the parameters that the requirements of members on the
+/// types around them name: `U` in `func f<U>() where Element == Box<U>`.
+/// By where the member is named.
+struct Told(HashMap<usize, Chosen>);
+
+impl Told {
+    fn new<'a>(maker: &mut Maker, methods: impl Iterator<Item = &'a FuncDecl>) -> Told {
+        let mut all = HashMap::new();
+        for m in methods {
+            let names = |t: &TypeRef| m.generics.iter().any(|g| mentions(t, &g.name));
+            if m.requires.iter().any(|r| matches!(&r.kind, RequirementKind::Same(t) if names(t))) {
+                let map = maker.parameters(&m.generics, &[], &[], &signature(m));
+                let plain = || m.generics.iter().map(|g| (g.name.clone(), named("Int", g.span))).collect();
+                all.insert(m.name_span.start, map.unwrap_or_else(plain));
+            }
+        }
+        Told(all)
+    }
+
+    /// What `m` requires, of the stand-ins.
+    fn requires(&self, m: &FuncDecl) -> Vec<Requirement> {
+        let mut all = m.requires.clone();
+        if let Some(map) = self.0.get(&m.name_span.start) {
+            for r in &mut all {
+                if let RequirementKind::Same(t) = &mut r.kind {
+                    *t = replaced(t, map);
+                }
+            }
+        }
+        all
+    }
+
+    /// The types for the parameters of `m` in a type with those in `outer`.
+    /// (`alone`: the members with just the requirements that this type meets.)
+    fn parameters(
+        &self,
+        maker: &mut Maker,
+        m: &FuncDecl,
+        outer: &[(String, TypeRef)],
+        alone: &[usize],
+    ) -> Option<Chosen> {
+        match self.0.get(&m.name_span.start) {
+            Some(map) => alone.contains(&m.name_span.start).then(|| map.clone()),
+            None => maker.parameters(&m.generics, &[], outer, &signature(m)),
+        }
+    }
+}
+
 /// The uses of one type: an instance for each set of requirements that some
 /// of its members have.
 fn one_type(
@@ -969,20 +1028,21 @@ fn one_type(
         });
         same.chain(e.requires.iter().cloned()).collect()
     };
-    let sets = [Vec::new()].into_iter().chain(methods.iter().map(|m| m.requires.clone())).chain(
+    let all_methods: Vec<&FuncDecl> = methods.iter().chain(extensions.iter().flat_map(|e| &e.methods)).collect();
+    let told = Told::new(maker, all_methods.iter().copied());
+    let sets = [Vec::new()].into_iter().chain(methods.iter().map(|m| told.requires(m))).chain(
         extensions.iter().filter(|e| e.copyable_where.is_none()).flat_map(|e| {
             let all = same(e);
-            let of_members: Vec<_> = e.methods.iter().map(|m| [all.as_slice(), &m.requires].concat()).collect();
+            let of_members: Vec<_> = e.methods.iter().map(|m| [all.as_slice(), &told.requires(m)].concat()).collect();
             [all].into_iter().chain(of_members)
         }),
     );
-    let all_methods: Vec<&FuncDecl> = methods.iter().chain(extensions.iter().flat_map(|e| &e.methods)).collect();
     // The members with their constraints.
     let mut constrained: Vec<(usize, Vec<String>)> =
-        methods.iter().map(|m| (m.name_span.start, constraints::sorted_texts(&m.requires))).collect();
+        methods.iter().map(|m| (m.name_span.start, constraints::sorted_texts(&told.requires(m)))).collect();
     for e in extensions {
         let all = same(e);
-        let texts = |m: &FuncDecl| constraints::sorted_texts(&[all.as_slice(), &m.requires].concat());
+        let texts = |m: &FuncDecl| constraints::sorted_texts(&[all.as_slice(), &told.requires(m)].concat());
         constrained.extend(e.methods.iter().map(|m| (m.name_span.start, texts(m))));
     }
     for set in distinct(sets) {
@@ -995,11 +1055,12 @@ fn one_type(
             let Some(map) = maker.parameters(generics, &set, &[], &[]) else { continue };
             let args = generics.iter().map(|g| map.iter().find(|(n, _)| *n == g.name).unwrap().1.clone()).collect();
             let me = generic(name, args, span);
+            let alone = settles.clone();
             let settles = maker.settles(before, settles);
             uses.types.push((me.clone(), settles.clone()));
             for m in all_methods.iter().filter(|m| !m.generics.is_empty()) {
                 let (before, at) = (maker.numbers, m.name_span.start);
-                if let Some(own) = maker.parameters(&m.generics, &[], &map, &signature(m)) {
+                if let Some(own) = told.parameters(maker, m, &map, &alone) {
                     let settles = maker.settles(before, settles.get(&at).copied());
                     uses.methods.push((me.clone(), at, own, settles));
                 }

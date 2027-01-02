@@ -59,4 +59,41 @@ extension Checker {
         c.captureValues = [value]
         return Expr.closure(c)
     }
+
+    // Whether a tuple of type `have` can be taken apart to make a `want`,
+    // some of whose parts have other, but fitting, types.
+    func fittingTuple(_ have: Ty, _ want: Ty) -> Bool {
+        guard case .tuple(let ls, let xs) = have, case .tuple(let ms, let ys) = want, xs.count == ys.count else {
+            return false
+        }
+        var differs = false
+        for k in 0..<xs.count {
+            if ls[k] != ms[k] && !ls[k].isEmpty && !ms[k].isEmpty {
+                return false
+            }
+            if !same(xs[k], ys[k]) {
+                differs = true
+                if !convertible(xs[k], ys[k]) {
+                    return false
+                }
+            }
+        }
+        return differs
+    }
+
+    // That tuple, of `value`, a `have`:
+    // `{ $tuple in ($tuple.0, $tuple.1) }(value)`.
+    func fittedTuple(_ value: Expr, _ have: Ty, _ want: Ty) -> Expr {
+        guard case .tuple(let labels, _) = want else {
+            return value
+        }
+        var parts: [Expr] = []
+        for k in 0..<labels.count {
+            parts.append(.field(.name("$tuple"), k))
+        }
+        let body = Stmt(kind: .expr(Expr(kind: .tuple(labels, parts))))
+        let params = [Param(name: "$tuple", type: written(have))]
+        let c = Closure(params: params, implicitParams: false, ret: written(want), body: [body])
+        return Expr.call(.value(Expr.closure(c)), [unlabeled(value)])
+    }
 }

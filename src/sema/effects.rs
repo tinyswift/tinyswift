@@ -7,7 +7,7 @@
 
 use super::subscripts::call_of;
 use super::*;
-use crate::parser::{GETTER, LOCAL_SETTER};
+use crate::parser::{GETTER, LOCAL_PLACE, LOCAL_SETTER};
 
 impl Checker {
     /// `x.v` whose getter is a method becomes `x.$get_v()`, and a computed
@@ -20,7 +20,11 @@ impl Checker {
         match &e.kind {
             ExprKind::Name(n) => {
                 let getter = format!("{GETTER}{n}");
-                if self.is_computed_local(n) {
+                if let Some(place) = self.wrapped_local(n, span) {
+                    *e = place;
+                    // (The wrapper's own getter may change it.)
+                    self.rewrite_getter(e);
+                } else if self.is_computed_local(n) {
                     let (callee, args) = (Callee::Name(getter, span), Vec::new());
                     e.kind = ExprKind::Call { callee, args, target: CallTarget::Unresolved };
                 } else if self.lookup_near(n).is_none() {
@@ -125,6 +129,20 @@ impl Checker {
         let getter = local_func_key(&format!("{GETTER}{n}"), &[]);
         let near = self.scopes[1..].iter().rev().find(|s| s.contains_key(n) || s.contains_key(&getter));
         near.is_some_and(|s| s.contains_key(&getter))
+    }
+
+    /// `_x.wrappedValue` for the local variable `x`, if it has a property
+    /// wrapper (`LOCAL_PLACE`).
+    fn wrapped_local(&self, n: &str, span: Span) -> Option<Expr> {
+        let getter = local_func_key(&format!("{GETTER}{n}"), &[]);
+        let near = self.scopes[1..].iter().rev().find(|s| s.contains_key(n) || s.contains_key(&getter))?;
+        let layers = (1..5).find(|k| near.contains_key(&local_func_key(&format!("{LOCAL_PLACE}{k}_{n}"), &[])))?;
+        let mut e = Expr::new(ExprKind::Name(format!("_{n}")), span);
+        for k in 0..layers {
+            let at = Span::new(span.start, span.end + k);
+            e = Expr::new(ExprKind::Member(Box::new(e), "wrappedValue".into(), at), at);
+        }
+        Some(e)
     }
 
     /// `v = value` or `v += value` as a call, if `v` is a computed local

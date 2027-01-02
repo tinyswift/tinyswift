@@ -257,7 +257,7 @@ func __tsReflect<T>(_ value: T) -> String {
     return _tsSubstring(s, 1, _tsStrCount(s) - 1)
 }
 // `Optional(x)`.
-func __tsOptional<T>(_ value: T) -> T? {
+func __tsOptional<T: ~Copyable>(_ value: consuming T) -> T? {
     return value
 }
 struct StaticString: _ExpressibleByBuiltinLiteral, ExpressibleByStringLiteral, CustomStringConvertible, CustomDebugStringConvertible {

@@ -430,7 +430,7 @@ struct ValueGenerics {
                     out.removeLast()
                 }
                 // (`0x10` and `16` are the same number.)
-                let value = integerLiteral(v) ?? 0
+                let value = literalDecimal(v)
                 let name = minus ? "-\(value)" : "\(value)"
                 counts[name] = true
                 t = like(t, .ident(name))

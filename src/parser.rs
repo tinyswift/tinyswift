@@ -46,6 +46,10 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     wrappers::parameters(&mut tokens, &wrappers);
     crate::any_patterns::expand(&mut tokens);
     crate::library_aliases::expand(&mut tokens);
+    if source.is_some() {
+        // (Not the library.)
+        crate::string_views::expand(&mut tokens);
+    }
     crate::ns_errors::expand(&mut tokens);
     crate::token_rules::plain_filters(&mut tokens);
     let builders = builders::find(&mut tokens)?;
@@ -60,11 +64,18 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let extras = crate::sema::extras::uses(&tokens);
     let (sets, notifies, counts) = crate::sema::extras::needs(&extras);
     let codable = codable || extras.contains(&"jsonObjects");
-    let dates = dates || ["dateFormats", "normalForms", "dateIntervals"].iter().any(|s| extras.contains(s));
+    let dates = dates
+        || ["dateFormats", "normalForms", "dateIntervals", "logs", "numberLocales", "isoDates"]
+            .iter()
+            .any(|s| extras.contains(s));
+    let urls = urls || extras.contains(&"encodings");
     let regex = regex || extras.contains(&"nsRegex");
     let (dispatch, threads) = crate::sema::more::uses_queues(&tokens);
-    let (threads, more, decimals) =
-        (threads || notifies, more || notifies || extras.contains(&"nsStrings"), decimals || counts);
+    let (threads, more, decimals) = (
+        threads || notifies,
+        more || notifies || extras.contains(&"nsStrings") || extras.contains(&"objects"),
+        decimals || counts,
+    );
     let (more, more_collections) = (more || mirrors, more_collections || mirrors);
     let task_locals = wrappers::uses_task_locals(&tokens);
     let async_sequences = tokens.iter().any(|t| crate::sema::ASYNC_SEQUENCES.contains(&word_of(t)));
@@ -86,6 +97,7 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     let type_macros = type_macros(&tokens, &primaries);
     let mut p = Parser {
         pending_extern: None,
+        in_mutating: false,
         source,
         toks: tokens,
         operators: std::rc::Rc::new(operators),
@@ -183,6 +195,26 @@ pub fn parse_source(tokens: Vec<Token>, source: Option<std::rc::Rc<crate::diag::
     Ok(program)
 }
 
+/// Whether the collection literal with the tokens `inside` (and more) has
+/// texts next to numbers or truth values.
+fn mixes_literals(inside: &[Token]) -> bool {
+    let (mut depth, mut text, mut other) = (0, false, false);
+    for (k, t) in inside.iter().enumerate() {
+        let starts = k == 0 || matches!(inside[k - 1].tok, Tok::Comma | Tok::Colon);
+        let key = matches!(inside.get(k + 1).map(|t| &t.tok), Some(Tok::Colon));
+        match &t.tok {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+            Tok::RParen | Tok::RBracket | Tok::RBrace if depth == 0 => break,
+            Tok::RParen | Tok::RBracket | Tok::RBrace => depth -= 1,
+            _ if depth > 0 || !starts || key => {}
+            Tok::Str(_) => text = true,
+            Tok::Int(_) | Tok::Float(_) | Tok::True | Tok::False => other = true,
+            _ => {}
+        }
+    }
+    text && other
+}
+
 /// The first `Any`, `any P` or cast: what makes a value of any type one.
 fn find_any(tokens: &[Token]) -> Option<Span> {
     tokens.iter().enumerate().find_map(|(i, t)| match &t.tok {
@@ -198,6 +230,10 @@ fn find_any(tokens: &[Token]) -> Option<Span> {
                     | "FileHandle"
                     | "Pipe"
                     | "JSONSerialization"
+                    | "NotificationCenter"
+                    | "Notification"
+                    | "Timer"
+                    | "NSObject"
                     | "NSNull"
                     | "NSError"
                     | "CustomNSError"
@@ -213,6 +249,7 @@ fn find_any(tokens: &[Token]) -> Option<Span> {
             let bound = i > 1 && matches!(tokens[i - 2].tok, Tok::Let | Tok::Var);
             (after || bound).then_some(t.span)
         }
+        Tok::LBracket if mixes_literals(&tokens[i + 1..]) => Some(t.span),
         Tok::Ident(n) if n == "any" => match tokens.get(i + 1).map(|t| &t.tok) {
             Some(Tok::Ident(p)) if !matches!(p.as_str(), "Error" | "AnyObject") => Some(t.span),
             _ => None,
@@ -1211,9 +1248,12 @@ fn type_macros(tokens: &[Token], primaries: &HashMap<String, Vec<String>>) -> Ha
     out
 }
 
+#[derive(Clone)]
 struct Parser {
     /// Set to its convention by `@_extern` for the `func` that follows.
     pending_extern: Option<String>,
+    /// Whether it is in a `mutating` method.
+    in_mutating: bool,
     source: Option<std::rc::Rc<crate::diag::SourceFile>>,
     toks: Vec<Token>,
     pos: usize,
@@ -2002,6 +2042,18 @@ impl Parser {
     /// `nonisolated` or `nonisolated(unsafe)` before a declaration;
     /// whether it is the unsafe form.
     fn nonisolated_modifier(&mut self) -> Option<bool> {
+        // `static nonisolated(unsafe) var x`: the other way round.
+        if matches!(self.peek(), Tok::Ident(n) if n == "static")
+            && matches!(self.peek_at(1), Tok::Ident(n) if n == "nonisolated")
+        {
+            let n = if *self.peek_at(2) == Tok::LParen { 5 } else { 2 };
+            if self.pos + n < self.toks.len() {
+                let moved = &mut self.toks[self.pos..self.pos + n];
+                moved.rotate_left(1);
+                moved[0].newline_before = moved[n - 1].newline_before;
+                moved[n - 1].newline_before = false;
+            }
+        }
         if !matches!(self.peek(), Tok::Ident(n) if n == "nonisolated") {
             return None;
         }
@@ -2010,7 +2062,7 @@ impl Parser {
             && *self.peek_at(3) == Tok::RParen;
         let next = if unsafe_ { 4 } else { 1 };
         let decl = matches!(self.peek_at(next), Tok::Func | Tok::Var | Tok::Let | Tok::Init)
-            || matches!(self.peek_at(next), Tok::Ident(n) if n == "static" || n == "subscript" || n == "final");
+            || matches!(self.peek_at(next), Tok::Ident(n) if matches!(n.as_str(), "static" | "subscript" | "final"));
         if !decl || self.toks[(self.pos + next).min(self.toks.len() - 1)].newline_before {
             return None;
         }
@@ -2198,6 +2250,11 @@ impl Parser {
             self.bump();
             let mut same = Vec::new();
             let protos = self.constraints("", &mut same)?;
+            if *self.peek() == Tok::Question {
+                // (`(some P)?` is one.)
+                let message = "an 'opaque' type must specify only 'Any', 'AnyObject', protocols, and/or a base class";
+                return Err(Diagnostic::error(start, message));
+            }
             TypeRef { kind: TypeRefKind::Opaque(protos, same), span: start.to(self.prev_span()) }
         } else {
             let (name, span) = if *self.peek() == Tok::Underscore {
@@ -3130,7 +3187,14 @@ impl Parser {
                     let mut throws = self.throws_clause()?;
                     let requires = self.where_clause(&mut generics, true)?;
                     let mut body_block = self.func_body_block()?;
-                    return_nil(&mut body_block, failable, false)?;
+                    // `init?(x: Int) { nil }`
+                    if let [s @ Stmt { kind: StmtKind::Expr(Expr { kind: ExprKind::Nil, .. }), .. }] =
+                        body_block.stmts.as_mut_slice()
+                        && failable
+                    {
+                        s.kind = StmtKind::Return(Some(Expr::new(ExprKind::Nil, s.span)));
+                    }
+                    return_nil(&mut body_block, failable)?;
                     if failable {
                         let end = self.prev_span();
                         let mut made =
@@ -3177,6 +3241,7 @@ impl Parser {
         let mut body = TypeBody::default();
         self.computed(&mut body, name.clone(), name_span, ty, false, Vec::new())?;
         let span = name_span.to(self.prev_span());
+        let place = wrapped_place(&body.methods, &name);
         let mut all = body.methods.into_iter().map(|mut f| {
             let prefix = if f.kind == FuncKind::Setter { LOCAL_SETTER } else { GETTER };
             f.name = format!("{prefix}{name}");
@@ -3186,6 +3251,7 @@ impl Parser {
         });
         let getter = all.next().unwrap();
         self.after.extend(all);
+        self.after.extend(place.map(|f| Stmt { kind: StmtKind::LocalFunc(Box::new(f)), span }));
         self.end_of_stmt()?;
         Ok(getter)
     }
@@ -3660,6 +3726,11 @@ impl Parser {
             ExprKind::Unary(UnOp::Neg, x) => return self.value_type(x),
             ExprKind::Call { callee: Callee::Type(t), .. } => return Some(t.clone()),
             ExprKind::Call { callee: Callee::Name(n, _), .. } if n.starts_with(char::is_uppercase) => n,
+            ExprKind::Member(base, ..) | ExprKind::Call { callee: Callee::Method(base, ..), .. }
+                if matches!(base.kind, ExprKind::SelfRef) =>
+            {
+                return self.told_type(e);
+            }
             // `State.idle` and `Event.key("a")` are of that type, most of the time.
             ExprKind::Member(base, member, _) | ExprKind::Call { callee: Callee::Method(base, member, _), .. } => {
                 let ExprKind::Name(n) = &base.kind else { return None };
@@ -3672,9 +3743,113 @@ impl Parser {
                 let kind = TypeRefKind::Array(Box::new(self.value_type(elems.first()?)?));
                 return Some(TypeRef { kind, span: e.span });
             }
-            _ => return None,
+            _ => return self.told_type(e),
         };
         Some(named_type(name, e.span))
+    }
+
+    /// The type of `e`, in the body of a type, from what it names: functions
+    /// and properties that say theirs, and what a closure gives.
+    fn told_type(&self, e: &Expr) -> Option<TypeRef> {
+        match &e.kind {
+            ExprKind::Name(n) => self.declared_type(n, false),
+            ExprKind::Member(base, n, _) if matches!(base.kind, ExprKind::SelfRef) => self.declared_type(n, false),
+            ExprKind::Call { callee: Callee::Name(n, _), .. } => self.declared_type(n, true),
+            ExprKind::Call { callee: Callee::Method(base, n, _), .. } if matches!(base.kind, ExprKind::SelfRef) => {
+                self.declared_type(n, true)
+            }
+            ExprKind::Binary(op, a, b) => {
+                let (a, b) = (self.value_type(a)?, self.value_type(b)?);
+                match op {
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::And | BinOp::Or => {
+                        Some(named_type("Bool", e.span))
+                    }
+                    // (`2 * width`: the number is what the other is.)
+                    _ => Some(if matches!(&a.kind, TypeRefKind::Name(n) if n == "Int") { b } else { a }),
+                }
+            }
+            ExprKind::Ternary(_, a, _) => self.value_type(a),
+            ExprKind::Call { callee: Callee::Value(f), args, .. } if args.is_empty() => {
+                let ExprKind::Closure(c) = &f.kind else { return None };
+                if c.ret.is_some() || c.throws || c.is_async {
+                    return c.ret.clone();
+                }
+                let (last, before) = c.body.stmts.split_last()?;
+                let value = match &last.kind {
+                    StmtKind::Return(Some(x)) => x,
+                    StmtKind::Expr(x) if before.is_empty() => x,
+                    _ => return None,
+                };
+                let ExprKind::Name(n) = &value.kind else { return self.value_type(value) };
+                let own = before.iter().find_map(|s| match &s.kind {
+                    StmtKind::VarDecl { name, ty, init, .. } if name == n => Some((ty, init)),
+                    _ => None,
+                });
+                match own {
+                    Some((Some(t), _)) => Some(t.clone()),
+                    Some((None, init)) => self.value_type(init.as_ref()?),
+                    None => self.value_type(value),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The type that the property or function `name` says it has: one of the
+    /// type around the next token, or else a global one.
+    fn declared_type(&self, name: &str, function: bool) -> Option<TypeRef> {
+        let mut depth = 0;
+        let open = (0..self.pos).rev().find(|k| {
+            match self.toks[*k].tok {
+                Tok::RBrace => depth += 1,
+                Tok::LBrace if depth == 0 => return true,
+                Tok::LBrace => depth -= 1,
+                _ => {}
+            }
+            false
+        });
+        let at = open
+            .and_then(|k| self.declared_at(k + 1, name, function))
+            .or_else(|| self.declared_at(0, name, function))?;
+        let mut there = self.clone();
+        there.pos = at;
+        there.type_ref().ok()
+    }
+
+    /// Where the type starts that `name`, declared in the block that starts
+    /// at `from`, says it has.
+    fn declared_at(&self, from: usize, name: &str, function: bool) -> Option<usize> {
+        let word = |k: usize| match self.toks.get(k).map(|t| &t.tok) {
+            Some(Tok::Ident(n)) => n.as_str(),
+            _ => "",
+        };
+        let is = |k: usize, tok: &Tok| self.toks.get(k).is_some_and(|t| t.tok == *tok);
+        let mut depth = 0;
+        let mut found = None;
+        for k in from..self.toks.len() {
+            match self.toks[k].tok {
+                Tok::LBrace | Tok::LParen => depth += 1,
+                Tok::RBrace | Tok::RParen if depth == 0 => break,
+                Tok::RBrace | Tok::RParen => depth -= 1,
+                Tok::Let | Tok::Var if !function && depth == 0 && word(k + 1) == name => {
+                    return is(k + 2, &Tok::Colon).then_some(k + 3);
+                }
+                Tok::Func if function && depth == 0 && word(k + 1) == name => {
+                    if found.is_some() || !is(k + 2, &Tok::LParen) {
+                        return None;
+                    }
+                    let mut inside = 0;
+                    let close = (k + 2..self.toks.len()).find(|i| {
+                        inside += is(*i, &Tok::LParen) as i32 - is(*i, &Tok::RParen) as i32;
+                        inside == 0
+                    })?;
+                    found = Some(close + 1);
+                }
+                _ => {}
+            }
+        }
+        let at = found?;
+        is(at, &Tok::Arrow).then_some(at + 1)
     }
 
     /// The name of the type of `owner.member`: what a `static let member` of
@@ -3974,7 +4149,10 @@ impl Parser {
                 let text = "'@unknown' can only be applied to the last case in a switch";
                 return Err(Diagnostic::error(cstart, text));
             }
-            cases.push(SwitchCase { patterns, guard, body: Block { stmts }, span: cstart.to(colon) });
+            let mut names = Vec::new();
+            patterns.iter().for_each(|p| bound_names(p, &mut names));
+            let body = Block { stmts: apart(stmts, &names) };
+            cases.push(SwitchCase { patterns, guard, body, span: cstart.to(colon) });
             all_tests.push(tests);
         }
         self.switch_depth -= 1;
@@ -4683,7 +4861,7 @@ impl Parser {
                     let (pname, pspan) = self.ident("property name")?;
                     self.expect(&Tok::Colon, "after property name")?;
                     let ty = self.type_ref()?;
-                    let (settable, mut effects) = self.required_accessors(pspan, "property")?;
+                    let (settable, sets_elsewhere, mut effects) = self.required_accessors(pspan, "property")?;
                     effects.is_async |= isolated && !is_static;
                     if effects.any() {
                         let (kind, body) = (FuncKind::Getter, Block::default());
@@ -4693,7 +4871,7 @@ impl Parser {
                         self.end_of_stmt()?;
                         continue;
                     }
-                    props.push(PropReq { name: pname, name_span: pspan, ty, settable, is_static });
+                    props.push(PropReq { name: pname, name_span: pspan, ty, settable, sets_elsewhere, is_static });
                 }
                 Tok::Ident(n) if n == "subscript" && matches!(self.peek_at(1), Tok::LParen | Tok::Lt) => {
                     let span = self.bump().span;
@@ -4706,7 +4884,7 @@ impl Parser {
                     self.expect(&Tok::Arrow, "after subscript parameters")?;
                     let ty = self.type_ref()?;
                     let requires = self.where_clause(&mut generics, true)?;
-                    let (settable, effects) = self.required_accessors(span, "subscript")?;
+                    let (settable, sets_elsewhere, effects) = self.required_accessors(span, "subscript")?;
                     let plain =
                         !is_static && generics.is_empty() && !params.iter().any(|p| p.variadic) && !effects.any();
                     let name = "subscript";
@@ -4718,6 +4896,7 @@ impl Parser {
                         params.push(new_value("newValue".into(), ty, span));
                         let (kind, body) = (FuncKind::Setter, Block::default());
                         funcs.push(self.accessor(name, span, None, params, body, kind, false, start));
+                        funcs.last_mut().unwrap().mutating &= !sets_elsewhere;
                     }
                     for f in &mut funcs[from..] {
                         if !plain {
@@ -4755,10 +4934,10 @@ impl Parser {
     }
 
     /// `{ get }` or `{ get set }` after a requirement declared at `at`:
-    /// whether it can be set.
-    fn required_accessors(&mut self, at: Span, what: &str) -> Result<(bool, Effects)> {
+    /// whether it can be set, and by a `nonmutating` setter.
+    fn required_accessors(&mut self, at: Span, what: &str) -> Result<(bool, bool, Effects)> {
         self.expect(&Tok::LBrace, &format!("for {what} requirement ('{{ get }}' or '{{ get set }}')"))?;
-        let mut settable = false;
+        let (mut settable, mut elsewhere) = (false, false);
         let mut gettable = false;
         let mut effects = Effects::default();
         let mut set_at = at;
@@ -4778,7 +4957,7 @@ impl Parser {
                     continue;
                 }
                 "set" => (settable, set_at) = (true, self.span()),
-                "nonmutating" if matches!(self.peek_at(1), Tok::Ident(w) if w == "set") => {}
+                "nonmutating" if matches!(self.peek_at(1), Tok::Ident(w) if w == "set") => elsewhere = true,
                 _ => {
                     return Err(Diagnostic::error(self.span(), "expected 'get' or 'set' in property requirement"));
                 }
@@ -4791,7 +4970,7 @@ impl Parser {
             if settable {
                 effects.beside_setter(set_at, what)?;
             }
-            return Ok((settable, effects));
+            return Ok((settable, elsewhere, effects));
         }
         let message = match (settable, what) {
             (true, "subscript") => "subscript with a setter must also have a getter",
@@ -5097,7 +5276,10 @@ impl Parser {
             }
             Block { stmts: Vec::new() }
         } else {
-            self.func_body_block()?
+            let outer = std::mem::replace(&mut self.in_mutating, mutating);
+            let body = self.func_body_block();
+            self.in_mutating = outer;
+            body?
         };
         Ok(FuncDecl {
             body_end: None,
@@ -5898,6 +6080,9 @@ impl Parser {
                         Stmt { kind: StmtKind::If { conds: vec![Cond::Expr(not)], then: skip, els: None }, span },
                     );
                 }
+                let mut names = Vec::new();
+                first.iter().for_each(|s| declared_names(s, &mut names));
+                body.stmts = apart(body.stmts, &names);
                 body.stmts.splice(0..0, first);
                 if awaited {
                     return self.for_await(start, try_span, tried, vars, tuple, lo, body);
@@ -6484,12 +6669,19 @@ impl Parser {
         }
         let span = self.span();
         let param = |n: &str| Expr::new(ExprKind::Name(n.into()), span);
+        let mut assignment = None;
         let body = match self.peek() {
             Tok::Custom(Fix::Infix, op) => operator_call(op.clone(), param("$0"), Some(param("$1"))),
             Tok::Custom(fix, op) => operator_call(fix.function(op), param("$0"), None),
             // (`-` can be of one value, too: see `negation` in sema.)
             Tok::Bang => Expr::new(ExprKind::Unary(UnOp::Not, Box::new(param("$0"))), span),
             Tok::Tilde => Expr::new(ExprKind::Unary(UnOp::BitNot, Box::new(param("$0"))), span),
+            // `reduce(into: 0, +=)`
+            _ if matches!(self.assign_op(), Some(AssignOp::Compound(_))) => {
+                let op = self.assign_op()?;
+                assignment = Some(StmtKind::Assign { target: param("$0"), op, value: param("$1") });
+                param("$0")
+            }
             t => {
                 let (op, _) = Self::binop_info(t)?;
                 Expr::new(ExprKind::Binary(op, Box::new(param("$0")), Box::new(param("$1"))), span)
@@ -6507,7 +6699,7 @@ impl Parser {
             throws: false,
             trailing: false,
             delays: false,
-            body: Block { stmts: vec![Stmt { kind: StmtKind::Expr(body), span }] },
+            body: Block { stmts: vec![Stmt { kind: assignment.unwrap_or(StmtKind::Expr(body)), span }] },
             symbol: String::new(),
             capture_list: Vec::new(),
             captures: Vec::new(),
@@ -6850,6 +7042,7 @@ impl Parser {
                                 | ExprKind::Name(_)
                                 | ExprKind::ImplicitMember(..)
                                 | ExprKind::Subscript(..)
+                                | ExprKind::Paren(_)
                         ) =>
                 {
                     let start = self.bump().span;
@@ -6883,6 +7076,15 @@ impl Parser {
                         ExprKind::Name(name) => Expr::new(
                             ExprKind::Call {
                                 callee: Callee::Name(name, e.span),
+                                args: vec![arg],
+                                target: CallTarget::Unresolved,
+                            },
+                            span,
+                        ),
+                        // `(tag.class("x")) { ... }`: of what is in there.
+                        ExprKind::Paren(_) => Expr::new(
+                            ExprKind::Call {
+                                callee: Callee::Value(Box::new(e)),
                                 args: vec![arg],
                                 target: CallTarget::Unresolved,
                             },
@@ -6973,6 +7175,7 @@ impl Parser {
     }
 
     fn primary(&mut self) -> Result<Expr> {
+        self.optional_some();
         // Inside brackets and parentheses, `{` is a closure again.
         if matches!(self.peek(), Tok::LParen | Tok::LBracket | Tok::LBrace) {
             return self.trailing(true, Self::primary_inner);
@@ -7061,6 +7264,7 @@ impl Parser {
         if listed {
             capture_list = self.capture_list()?;
         }
+        self.group_variable();
         let save = self.pos;
         let header =
             if listed && self.eat(&Tok::In) { Some((Vec::new(), None, None, false)) } else { self.closure_header() };
@@ -7098,6 +7302,93 @@ impl Parser {
             error,
         };
         Ok(Expr::new(ExprKind::Closure(Box::new(c)), start.to(self.prev_span())))
+    }
+
+    /// `Optional.some(x)` is `Optional(x)`, and `Optional.some` by itself is
+    /// `{ Optional($0) }`, as `Result.success` is `{ Result.success($0) }`.
+    fn optional_some(&mut self) {
+        let is = |t: &Tok, n: &str| matches!(t, Tok::Ident(m) if m == n);
+        if *self.peek_at(1) != Tok::Dot {
+            return;
+        }
+        let of_result = is(self.peek(), "Result") && (is(self.peek_at(2), "success") || is(self.peek_at(2), "failure"));
+        if !of_result && !(is(self.peek(), "Optional") && is(self.peek_at(2), "some")) {
+            return;
+        }
+        let (from, next) = (self.pos, self.pos + 3);
+        if *self.peek_at(3) == Tok::LParen {
+            if !of_result && !matches!(self.peek_at(4), Tok::Let | Tok::Var) {
+                self.toks.drain(from + 1..next);
+            }
+        } else if matches!(self.peek_at(3), Tok::RParen | Tok::Comma)
+            && from > 0
+            && matches!(self.toks[from - 1].tok, Tok::LParen | Tok::Comma | Tok::Colon)
+        {
+            let mut all = Vec::new();
+            // (The closure, the call and its argument have places of their own.)
+            let mut made = vec![(Tok::LBrace, from - 1), (self.peek().clone(), from)];
+            if of_result {
+                made.extend([(Tok::Dot, from + 1), (self.peek_at(2).clone(), from + 2), (Tok::LParen, from + 2)]);
+            } else {
+                made.push((Tok::LParen, from + 1));
+            }
+            made.extend([(Tok::Ident("$0".into()), from + 1), (Tok::RParen, from + 2), (Tok::RBrace, from + 2)]);
+            for (tok, at) in made {
+                all.push(Token { tok, newline_before: false, ..self.toks[at].clone() });
+            }
+            self.toks.splice(from..next, all);
+        }
+    }
+
+    /// `withTaskGroup(of: Int.self) { group in add(&group) }`: the group is a
+    /// reference, which a variable of the closure holds then.
+    fn group_variable(&mut self) {
+        let Tok::Ident(name) = self.peek().clone() else { return };
+        if *self.peek_at(1) != Tok::In || self.pos == 0 {
+            return;
+        }
+        let mut at = self.pos - 1;
+        if at > 0 && self.toks[at - 1].tok == Tok::RParen {
+            let mut depth = 0;
+            loop {
+                at -= 1;
+                match self.toks[at].tok {
+                    Tok::RParen => depth += 1,
+                    Tok::LParen => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 || at == 0 {
+                    break;
+                }
+            }
+        }
+        let makes_group = |t: &Tok| matches!(t, Tok::Ident(n) if n.starts_with("with") && n.ends_with("TaskGroup"));
+        if at == 0 || !makes_group(&self.toks[at - 1].tok) {
+            return;
+        }
+        let (mut depth, mut end) = (0, self.pos);
+        while depth >= 0 && self.toks[end].tok != Tok::Eof {
+            match self.toks[end].tok {
+                Tok::LBrace => depth += 1,
+                Tok::RBrace => depth -= 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        let passed =
+            |w: &[Token]| matches!(w[0].tok, Tok::Amp | Tok::Op(BinOp::BitAnd)) && w[1].tok == Tok::Ident(name.clone());
+        if !self.toks[self.pos..end].windows(2).any(passed) {
+            return;
+        }
+        let first = self.toks[self.pos + 1].clone();
+        let made = |tok: Tok| Token { tok, newline_before: false, ..first.clone() };
+        let hidden = Tok::Ident("__group".into());
+        let mut stmt = vec![made(Tok::Var), made(Tok::Ident(name.clone())), made(Tok::Assign)];
+        // (Each at a place of its own.)
+        stmt.push(Token { span: self.toks[self.pos].span, ..made(hidden.clone()) });
+        stmt.push(made(Tok::Semi));
+        self.toks[self.pos].tok = hidden;
+        self.toks.splice(self.pos + 2..self.pos + 2, stmt);
     }
 
     /// `[x, y = e, self]`: the values a closure copies when it is made.
@@ -7147,8 +7438,12 @@ impl Parser {
                 );
                 list.push((name, call));
             } else if *self.peek() == Tok::SelfKw {
-                // `[self]` only allows implicit `self` in the body.
-                self.bump();
+                // `[self]` only allows implicit `self` in the body, except in a
+                // method that may change `self` later.
+                let span = self.bump().span;
+                if self.in_mutating {
+                    list.push(("self".into(), Expr::new(ExprKind::SelfRef, span)));
+                }
             } else {
                 let (name, span) = self.ident("captured variable name")?;
                 let value =
@@ -7287,6 +7582,7 @@ impl Parser {
                         StrPart::Interp(toks) => {
                             let mut sub = Parser {
                                 pending_extern: None,
+                                in_mutating: self.in_mutating,
                                 source: self.source.clone(),
                                 toks,
                                 pos: 0,
@@ -7649,7 +7945,7 @@ enum Kind {
 
 const LET_OBSERVED: &str = "'let' declarations cannot be observing properties";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TypeBody {
     fields: Vec<FieldDecl>,
     cases: Vec<EnumCaseDecl>,
@@ -7794,6 +8090,39 @@ pub const GETTER: &str = "$get_";
 /// The same for a local variable's setter.
 pub const LOCAL_SETTER: &str = "$set_";
 
+/// A local function `$put_2_x` says that the computed local variable `x`
+/// stands for `_x.wrappedValue.wrappedValue`.
+pub const LOCAL_PLACE: &str = "$put_";
+
+/// That function, for a variable `name` with the accessors `all`, if they
+/// only read and set the value in its property wrapper.
+fn wrapped_place(all: &[FuncDecl], name: &str) -> Option<FuncDecl> {
+    fn layers(e: &Expr, name: &str) -> Option<usize> {
+        match &e.kind {
+            ExprKind::Name(n) => (n.strip_prefix('_') == Some(name)).then_some(0),
+            ExprKind::Member(base, n, _) if n == "wrappedValue" => layers(base, name).map(|k| k + 1),
+            _ => None,
+        }
+    }
+    let [get, set] = all else { return None };
+    let (
+        [Stmt { kind: StmtKind::Return(Some(read)), .. }],
+        [Stmt { kind: StmtKind::Assign { target, value, .. }, .. }],
+    ) = (&get.body.stmts[..], &set.body.stmts[..])
+    else {
+        return None;
+    };
+    let count = layers(read, name).filter(|k| *k > 0 && layers(target, name) == Some(*k))?;
+    matches!(&value.kind, ExprKind::Name(n) if n == "newValue").then(|| FuncDecl {
+        name: format!("{LOCAL_PLACE}{count}_{name}"),
+        kind: FuncKind::Normal,
+        ret: None,
+        mutating: false,
+        body: Block { stmts: Vec::new() },
+        ..get.clone()
+    })
+}
+
 fn subscript_function(f: &mut FuncDecl, is_static: bool, in_class: bool, generics: &[GenericParam]) {
     if f.kind == FuncKind::Setter {
         f.name = SUBSCRIPT_SETTER.into();
@@ -7817,23 +8146,75 @@ fn operator_call(name: String, left: Expr, right: Option<Expr>) -> Expr {
     Expr::new(ExprKind::Call { callee: Callee::Name(name, span), args, target: CallTarget::Unresolved }, span)
 }
 
-/// `x: some P` is shorthand for a generic parameter `<T: P>`.
+/// `x: some P` is shorthand for a generic parameter `<T: P>`, also in
+/// `[some P]` and the like.
 fn own_generics(generics: &mut Vec<GenericParam>, params: &mut [Param]) {
-    for p in params {
-        if let TypeRefKind::Opaque(protos, same) = &p.ty.kind {
+    fn replace(generics: &mut Vec<GenericParam>, t: &mut TypeRef) {
+        match &mut t.kind {
+            TypeRefKind::Optional(x, _) | TypeRefKind::Array(x) => return replace(generics, x),
+            TypeRefKind::Dict(k, v) => {
+                replace(generics, k);
+                return replace(generics, v);
+            }
+            TypeRefKind::Tuple(ts) => return ts.iter_mut().for_each(|(_, t)| replace(generics, t)),
+            TypeRefKind::Generic(_, ts) => return ts.iter_mut().for_each(|t| replace(generics, t)),
+            _ => {}
+        }
+        if let TypeRefKind::Opaque(protos, same) = &t.kind {
             let mut name = format!("some {}", protos.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" & "));
             while generics.iter().any(|g| g.name == name) {
                 name.push(' '); // distinct, but printed the same
             }
             generics.push(GenericParam {
                 name: name.clone(),
-                span: p.ty.span,
+                span: t.span,
                 constraints: protos.clone(),
                 assoc_reqs: same.clone(),
                 noncopyable: false,
             });
-            p.ty.kind = TypeRefKind::Name(name);
+            t.kind = TypeRefKind::Name(name);
         }
+    }
+    params.iter_mut().for_each(|p| replace(generics, &mut p.ty));
+}
+
+/// Adds the names that `p` declares.
+fn bound_names(p: &Pattern, out: &mut Vec<String>) {
+    match &p.kind {
+        PatternKind::Bind { name, .. } => out.push(name.clone()),
+        PatternKind::EnumCase { subpatterns, .. } => subpatterns.iter().for_each(|(_, p)| bound_names(p, out)),
+        PatternKind::OptionalSome(p) | PatternKind::Cast(p, ..) => bound_names(p, out),
+        PatternKind::Tuple(ps) => ps.iter().for_each(|p| bound_names(p, out)),
+        _ => {}
+    }
+}
+
+/// Adds the names that `s` declares for the statements after it.
+fn declared_names(s: &Stmt, out: &mut Vec<String>) {
+    match &s.kind {
+        StmtKind::VarDecl { name, .. } => out.push(name.clone()),
+        StmtKind::TupleDecl { names, .. } => out.extend(names.iter().flatten().map(|n| n.0.clone())),
+        StmtKind::Guard { conds, .. } => conds.iter().for_each(|c| match c {
+            Cond::Let { name, .. } => out.push(name.clone()),
+            Cond::Case { pattern, .. } => bound_names(pattern, out),
+            Cond::Expr(_) => {}
+        }),
+        StmtKind::LocalFunc(f) => out.push(f.name.clone()),
+        _ => {}
+    }
+}
+
+/// `stmts`, in a scope of their own if they declare one of `names` anew:
+/// `case .some(let x): let x = x + 1`.
+fn apart(stmts: Vec<Stmt>, names: &[String]) -> Vec<Stmt> {
+    let mut own = Vec::new();
+    stmts.iter().for_each(|s| declared_names(s, &mut own));
+    match (stmts.first(), stmts.last()) {
+        (Some(a), Some(b)) if own.iter().any(|n| names.contains(n)) => {
+            let span = a.span.to(b.span);
+            vec![Stmt { kind: StmtKind::Block(Block { stmts }), span }]
+        }
+        _ => stmts,
     }
 }
 
@@ -7899,23 +8280,33 @@ fn delegation(e: &mut Expr, failable: bool) -> Option<StmtKind> {
     })
 }
 
+/// Whether there is a `return nil` in `b`.
+fn returns_nil(b: &mut Block) -> bool {
+    b.stmts.iter_mut().any(|s| {
+        let mut found = matches!(&s.kind, StmtKind::Return(Some(Expr { kind: ExprKind::Nil, .. })));
+        if !matches!(s.kind, StmtKind::LocalFunc(_)) {
+            crate::sema::holds::inner_blocks(s, &mut |b| found |= returns_nil(b));
+        }
+        found
+    })
+}
+
 /// Makes `return nil` in the body of an initializer `init?` throw, which
 /// already gives up `self` whatever properties it has. In another one it is
-/// an error. `caught`: inside a `do` with `catch` clauses.
-fn return_nil(b: &mut Block, failable: bool, caught: bool) -> Result<()> {
+/// an error.
+fn return_nil(b: &mut Block, failable: bool) -> Result<()> {
+    let give_up = |span: Span| {
+        let callee = Callee::Name(NO_VALUE.into(), span);
+        let call = ExprKind::Call { callee, args: Vec::new(), target: CallTarget::Unresolved };
+        StmtKind::Throw(Expr::new(call, span))
+    };
     for s in &mut b.stmts {
         match &mut s.kind {
             StmtKind::Return(Some(Expr { kind: ExprKind::Nil, .. })) => {
                 if !failable {
                     return Err(Diagnostic::error(s.span, "only a failable initializer can return 'nil'"));
                 }
-                if caught {
-                    let text = "'return nil' inside 'do' with 'catch' in an initializer is not supported yet";
-                    return Err(Diagnostic::error(s.span, text));
-                }
-                let callee = Callee::Name(NO_VALUE.into(), s.span);
-                let call = ExprKind::Call { callee, args: Vec::new(), target: CallTarget::Unresolved };
-                s.kind = StmtKind::Throw(Expr::new(call, s.span));
+                s.kind = give_up(s.span);
             }
             StmtKind::LocalFunc(_) => continue,
             StmtKind::Expr(e) => {
@@ -7925,9 +8316,16 @@ fn return_nil(b: &mut Block, failable: bool, caught: bool) -> Result<()> {
                 continue;
             }
             StmtKind::DoCatch { body, catches, .. } => {
-                return_nil(body, failable, true)?;
-                for c in catches {
-                    return_nil(&mut c.body, failable, caught)?;
+                let gives_up = returns_nil(body);
+                return_nil(body, failable)?;
+                for c in catches.iter_mut() {
+                    return_nil(&mut c.body, failable)?;
+                }
+                // (None of the clauses is for that.)
+                if gives_up && !catches.is_empty() {
+                    let body = Block { stmts: vec![Stmt { kind: give_up(s.span), span: s.span }] };
+                    let ty = Some(named_type(NO_VALUE, s.span));
+                    catches.insert(0, CatchClause { ty, pattern: None, guard: None, body, span: s.span, cast: None });
                 }
                 continue;
             }
@@ -7936,7 +8334,7 @@ fn return_nil(b: &mut Block, failable: bool, caught: bool) -> Result<()> {
         let mut r = Ok(());
         crate::sema::holds::inner_blocks(s, &mut |b| {
             if r.is_ok() {
-                r = return_nil(b, failable, caught);
+                r = return_nil(b, failable);
             }
         });
         r?;

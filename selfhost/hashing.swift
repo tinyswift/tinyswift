@@ -6,7 +6,7 @@ extension Checker {
     // Types usable as dictionary keys.
     func isHashable(_ t: Ty) -> Bool {
         switch t {
-        case .bool, .string, .character:
+        case .bool, .string, .character, .pointer:
             return true
         case .optional(let inner):
             return isHashable(inner)

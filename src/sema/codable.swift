@@ -12,6 +12,22 @@ extension CodingKey {
         return "\(Self.self)(stringValue: \"\(stringValue)\", intValue: \(n))"
     }
 }
+// A type whose values are the names of an object's values when they are the
+// keys of a dictionary. (A type that conforms has an `init?(codingKey:)`.)
+protocol CodingKeyRepresentable {
+    var codingKey: any CodingKey { get }
+}
+extension CodingKeyRepresentable where Self: RawRepresentable, Self.RawValue == String {
+    var codingKey: any CodingKey { __CodingIndex(name: rawValue) }
+    init?<T: CodingKey>(codingKey: T) { self.init(rawValue: codingKey.stringValue) }
+}
+extension CodingKeyRepresentable where Self: RawRepresentable, Self.RawValue == Int {
+    var codingKey: any CodingKey { __CodingIndex(index: rawValue) }
+    init?<T: CodingKey>(codingKey: T) {
+        guard let n = codingKey.intValue ?? Int(codingKey.stringValue) else { return nil }
+        self.init(rawValue: n)
+    }
+}
 protocol Encodable {
     func encode(to encoder: any Encoder) throws
 }
@@ -1050,6 +1066,10 @@ func __jsonName(_ k: String) -> String? {
 func __jsonName(_ k: Int) -> String? {
     return "\(k)"
 }
+func __jsonName<K: CodingKeyRepresentable>(_ k: K) -> String? {
+    let key = k.codingKey
+    return key.intValue == nil ? key.stringValue : "\(key.intValue!)"
+}
 func __jsonName<K>(_ k: K) -> String? {
     return nil
 }
@@ -1057,6 +1077,9 @@ func __jsonNames(_ k: String.Type) -> Bool {
     return true
 }
 func __jsonNames(_ k: Int.Type) -> Bool {
+    return true
+}
+func __jsonNames<K: CodingKeyRepresentable>(_ k: K.Type) -> Bool {
     return true
 }
 func __jsonNames<K>(_ k: K.Type) -> Bool {
@@ -1067,6 +1090,9 @@ func __jsonKey(_ name: String, _ k: String.Type) -> String? {
 }
 func __jsonKey(_ name: String, _ k: Int.Type) -> Int? {
     return Int(name)
+}
+func __jsonKey<K: CodingKeyRepresentable>(_ name: String, _ k: K.Type) -> K? {
+    return K(codingKey: __CodingIndex(name: name))
 }
 func __jsonKey<K>(_ name: String, _ k: K.Type) -> K? {
     return nil
@@ -1315,4 +1341,86 @@ struct __JSONText {
         }
         throw bad("Unterminated string around offset \(start - 1).")
     }
+}
+extension Range: Encodable where Bound: Encodable {
+    func encode(to encoder: any Encoder) throws {
+        let node = __jsonNode(encoder)
+        node.open(3)
+        try lowerBound.encode(to: node.element())
+        try upperBound.encode(to: node.element())
+    }
+}
+extension Range: Decodable where Bound: Decodable {
+    init(from decoder: any Decoder) throws {
+        var all = try decoder.unkeyedContainer()
+        let first = try all.decode(Bound.self)
+        let last = try all.decode(Bound.self)
+        if first > last {
+            throw __unorderedBounds(decoder, "\(Self.self)", "\(first)", "\(last)")
+        }
+        self.init(uncheckedBounds: (lower: first, upper: last))
+    }
+}
+extension ClosedRange: Encodable where Bound: Encodable {
+    func encode(to encoder: any Encoder) throws {
+        let node = __jsonNode(encoder)
+        node.open(3)
+        try lowerBound.encode(to: node.element())
+        try upperBound.encode(to: node.element())
+    }
+}
+extension ClosedRange: Decodable where Bound: Decodable {
+    init(from decoder: any Decoder) throws {
+        var all = try decoder.unkeyedContainer()
+        let first = try all.decode(Bound.self)
+        let last = try all.decode(Bound.self)
+        if first > last {
+            throw __unorderedBounds(decoder, "\(Self.self)", "\(first)", "\(last)")
+        }
+        self.init(uncheckedBounds: (lower: first, upper: last))
+    }
+}
+extension PartialRangeFrom: Encodable where Bound: Encodable {
+    func encode(to encoder: any Encoder) throws {
+        let node = __jsonNode(encoder)
+        node.open(3)
+        try lowerBound.encode(to: node.element())
+    }
+}
+extension PartialRangeFrom: Decodable where Bound: Decodable {
+    init(from decoder: any Decoder) throws {
+        var all = try decoder.unkeyedContainer()
+        self.init(try all.decode(Bound.self))
+    }
+}
+extension PartialRangeUpTo: Encodable where Bound: Encodable {
+    func encode(to encoder: any Encoder) throws {
+        let node = __jsonNode(encoder)
+        node.open(3)
+        try upperBound.encode(to: node.element())
+    }
+}
+extension PartialRangeUpTo: Decodable where Bound: Decodable {
+    init(from decoder: any Decoder) throws {
+        var all = try decoder.unkeyedContainer()
+        self.init(try all.decode(Bound.self))
+    }
+}
+extension PartialRangeThrough: Encodable where Bound: Encodable {
+    func encode(to encoder: any Encoder) throws {
+        let node = __jsonNode(encoder)
+        node.open(3)
+        try upperBound.encode(to: node.element())
+    }
+}
+extension PartialRangeThrough: Decodable where Bound: Decodable {
+    init(from decoder: any Decoder) throws {
+        var all = try decoder.unkeyedContainer()
+        self.init(try all.decode(Bound.self))
+    }
+}
+func __unorderedBounds(_ decoder: any Decoder, _ type: String, _ first: String, _ last: String) -> DecodingError {
+    let text = "Cannot initialize \(type) with a lowerBound (\(first)) greater than upperBound (\(last))"
+    return DecodingError.dataCorrupted(
+        DecodingError.Context(codingPath: decoder.codingPath, debugDescription: text))
 }

@@ -352,6 +352,29 @@ static int64_t ts_grapheme_end(const char *s, int64_t len, int64_t i) {
     return j;
 }
 
+/* The one-character strings of ASCII: like literals, they are never counted
+   or freed, so walking over plain text allocates nothing. */
+#define TS_T1(c) (c), 0
+#define TS_T4(c) TS_T1(c), TS_T1((c) + 1), TS_T1((c) + 2), TS_T1((c) + 3)
+#define TS_T16(c) TS_T4(c), TS_T4((c) + 4), TS_T4((c) + 8), TS_T4((c) + 12)
+static const char ts_ascii_text[256] = {
+    TS_T16(0), TS_T16(16), TS_T16(32), TS_T16(48), TS_T16(64), TS_T16(80), TS_T16(96), TS_T16(112)};
+#define TS_A1(c) { { -1, NULL }, 1, ts_ascii_text + 2 * (c), 0 }
+#define TS_A4(c) TS_A1(c), TS_A1((c) + 1), TS_A1((c) + 2), TS_A1((c) + 3)
+#define TS_A16(c) TS_A4(c), TS_A4((c) + 4), TS_A4((c) + 8), TS_A4((c) + 12)
+static ts_string ts_ascii[128] = {
+    TS_A16(0), TS_A16(16), TS_A16(32), TS_A16(48), TS_A16(64), TS_A16(80), TS_A16(96), TS_A16(112)};
+
+static inline ts_str ts_char_new(const char *data, int64_t len) {
+#ifdef TS_DEBUG_ARC
+    /* (Counted, as every back end counts them.) */
+    return ts_str_new(data, len);
+#else
+    unsigned char c = (unsigned char)data[0];
+    return len == 1 && c < 0x80 ? &ts_ascii[c] : ts_str_new(data, len);
+#endif
+}
+
 /* Number of grapheme clusters (Swift's `String.count`). */
 static int64_t ts_str_count(ts_str s) {
     int64_t n = 0;
@@ -410,7 +433,7 @@ static void ts_str_move_end(ts_str s, int64_t i, ts_str b) {
 
 /* The characters of s from byte i to byte j, and the one at byte i. */
 static ts_str ts_substring(ts_str s, int64_t i, int64_t j) { return ts_str_new(s->data + i, j - i); }
-static ts_str ts_char_at(ts_str s, int64_t i) { return ts_substring(s, i, ts_grapheme_end(s->data, s->len, i)); }
+static ts_str ts_char_at(ts_str s, int64_t i) { return ts_char_new(s->data + i, ts_grapheme_end(s->data, s->len, i) - i); }
 "#;
 
 const C_PROPS: &str = r#"

@@ -4676,6 +4676,12 @@ impl<'a> FnBuilder<'a> {
                 self.release(&[x]);
                 return Ok(Some(r));
             }
+            "__tsKept" | "__tsTaken" => {
+                let x = self.one(&args[0].value)?;
+                let x = self.hand_over(vec![x])[0];
+                let zero = self.int(0);
+                return Ok(Some(self.emit(e.ty, Op::Binary(BinOp::WAdd, x, zero))));
+            }
             "__tsReferences" => {
                 let object = self.one(&args[0].value)?;
                 return Ok(Some(self.emit(Type::Int, Op::Load(object, 0))));
@@ -4924,7 +4930,7 @@ impl<'a> FnBuilder<'a> {
                 Some(r)
             }
             "_tsStrCount" | "_tsGraphemeEnd" | "_tsGraphemeStart" | "_tsScalarStart" | "_tsSubstring"
-            | "_tsCharacterAt"
+            | "_tsCharacterAt" | "_tsStrByteAt"
                 if args[0].value.ty == Type::String =>
             {
                 let r = self.emit_call(&format!("rt:{name}"), vals.clone(), &[e.ty])[0];

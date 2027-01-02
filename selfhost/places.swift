@@ -100,6 +100,27 @@ func covering(_ target: Expr, _ value: Expr) -> (Expr, Expr) {
     return (changingParts(rest) { acts($0) ? mark($0) : $0 }, mark(covered))
 }
 
+// Whether the value of the assignment `s` says that a `try` and an `await` are
+// in front of the whole (see `covering`).
+func coveredBy(_ s: Stmt) -> (tries: Int, awaits: Int) {
+    guard case .assign(_, _, var at) = s.kind else {
+        return (0, 0)
+    }
+    var found = (tries: 0, awaits: 0)
+    while true {
+        switch at.kind {
+        case .tryExpr("plain", let x) where x.at == at.at:
+            found.tries = 1
+            at = x
+        case .awaitExpr(let x) where x.at == at.at:
+            found.awaits = 1
+            at = x
+        default:
+            return found
+        }
+    }
+}
+
 // Whether `e` makes a new value of a type, such as `Set<Int>()`.
 func makesEmpty(_ e: Expr) -> Bool {
     guard case .call(let callee, let args) = e.kind, args.isEmpty else {
@@ -225,32 +246,99 @@ func isIgnored(_ e: Expr) -> Bool {
     return false
 }
 
+// The names in the places that `e` assigns to.
+func targetNames(_ e: Expr) -> [String] {
+    switch e.kind {
+    case .name(let n):
+        return [n]
+    case .member(let base, let n):
+        return targetNames(base) + [n]
+    case .subscriptExpr(let base, _), .field(let base, _):
+        return targetNames(base)
+    case .tuple(_, let all):
+        return all.flatMap { targetNames($0) }
+    default:
+        return []
+    }
+}
+
+// `.circle(r)`, which takes its type from the variable that it is for.
+func isMade(_ e: Expr) -> Bool {
+    if case .call(.implicit, _) = e.kind {
+        return true
+    }
+    return false
+}
+
+// The call `e` of a case with names of their own, `$part1_0` and so on, for
+// what it takes, unless that is the same after an assignment to one of
+// `names`. Those are added to `first`.
+func apartArguments(_ e: Expr, _ names: [String], _ part: String, _ first: inout [(String, Expr)]) -> Expr {
+    guard case .call(let callee, let args) = e.kind else {
+        return e
+    }
+    var all: [Arg] = []
+    for (i, a) in args.enumerated() {
+        let name = "\(part)_\(i)"
+        if isMade(a.value) {
+            all.append(Arg(label: a.label, value: apartArguments(a.value, names, name, &first)))
+        } else if staysSame(a.value, names) {
+            all.append(a)
+        } else {
+            first.append((name, a.value))
+            all.append(Arg(label: a.label, value: Expr.name(name).placed(like: a.value)))
+        }
+    }
+    return Expr(kind: .call(callee, all), at: e.at, nameAt: e.nameAt, end: e.end)
+}
+
+func staysSame(_ e: Expr, _ names: [String]) -> Bool {
+    switch e.kind {
+    case .name(let n):
+        return !names.contains(n)
+    case .member(let base, let n):
+        return !names.contains(n) && staysSame(base, names)
+    case .selfRef:
+        return true
+    default:
+        return isWritten(e)
+    }
+}
+
 // The statements that `(a, _, b) = (1, f(), x)` stands for (see `apart` in
 // src/places.rs).
 func apart(_ target: Expr, _ value: Expr) -> [Stmt]? {
-    guard case .tuple(let names, let to) = target.kind, names.allSatisfy({ $0.isEmpty }) else {
+    guard case .tuple(let marks, let to) = target.kind, marks.allSatisfy({ $0.isEmpty }) else {
         return nil
     }
     var from: [Expr] = []
     if case .tuple(let labels, let all) = value.kind, all.count == to.count, labels.allSatisfy({ $0.isEmpty }) {
         from = all
     }
-    if !to.contains(where: { isIgnored($0) }) && !from.contains(where: { isWritten($0) }) {
+    let names = to.flatMap { targetNames($0) }
+    if !to.contains(where: { isIgnored($0) }) && !from.contains(where: { isWritten($0) || isMade($0) }) {
         return nil
     }
     var first: [Stmt] = []
     var then: [Stmt] = []
     for (i, t) in to.enumerated() {
-        let written = !from.isEmpty && isWritten(from[i])
-        if !from.isEmpty && !written {
-            var one = Stmt.varDecl(false, "$part\(i)", nil, from[i]).placed(target.at, end: value.end)
-            one.namesAt = [from[i].at]
+        let written = !from.isEmpty && (isWritten(from[i]) || isMade(from[i]))
+        var held: [(String, Expr)] = []
+        var made = value
+        if written {
+            made = apartArguments(from[i], names, "$part\(i)", &held)
+        } else if !from.isEmpty {
+            held.append(("$part\(i)", from[i]))
+        }
+        for (name, x) in held {
+            var one = Stmt.varDecl(false, name, nil, x).placed(target.at, end: value.end)
+            one.namesAt = [x.at]
             first.append(one)
         }
         if isIgnored(t) {
             continue
         }
-        let part = written ? from[i] : Expr.name("$part\(i)").placed(like: value)
+        let part = written ? made : Expr.name("$part\(i)").placed(like: value)
         if let more = apart(t, part) {
             then.append(Stmt.block(more).placed(target.at, end: value.end))
         } else {

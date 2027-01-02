@@ -144,6 +144,9 @@ extension Lower {
         if c.functionSubscripts, let call = c.subscriptCall(e), let p = try functionPlace(e, call) {
             return p
         }
+        if let p = try openedPlace(e) {
+            return p
+        }
         if let found = c.staticComputed(e), let get = info(found.0).staticGetters.first(where: { $0.name == found.1 }),
             let set = info(found.0).staticMethods.first(where: { $0.name == staticSetter + found.1 })
         {
@@ -365,18 +368,7 @@ extension Lower {
     func keyPathPlace(_ base0: Expr, _ k: Expr) throws -> Place {
         let of = c.pathFamily(try typeOf(k, nil))?.0 ?? ""
         let number = "\(globals.count)_\(locals.count)"
-        // What is worked out once.
-        var parts: [Expr] = []
-        let base = changingParts(base0) { x in
-            if !hasCall(x) {
-                return x
-            }
-            parts.append(x)
-            return Expr.name("$part\(number)_\(parts.count)").placed(like: x)
-        }
-        for i in 0..<parts.count {
-            try declare("$part\(number)_\(i + 1)", own(try lower(parts[i], nil)), false)
-        }
+        let base = try withPartsHeld(base0, number)
         var path = k
         if case .name = k.kind {
         } else {
@@ -388,6 +380,37 @@ extension Lower {
         let root = of == writablePath ? Expr.inOut(base) : base
         let write = Expr.call(.method(path, "__write"), [unlabeled(root), unlabeled(.name(held))])
         return Place(root: .path(read, held, write), ty: try typeOf(read, nil))
+    }
+
+    // `e` with names for what is worked out once.
+    func withPartsHeld(_ e: Expr, _ number: String) throws -> Expr {
+        var parts: [Expr] = []
+        let held = changingParts(e) { x in
+            if !hasCall(x) {
+                return x
+            }
+            parts.append(x)
+            return Expr.name("$part\(number)_\(parts.count)").placed(like: x)
+        }
+        for i in 0..<parts.count {
+            try declare("$part\(number)_\(i + 1)", own(try lower(parts[i], nil)), false)
+        }
+        return held
+    }
+
+    // The place `e0`, a property or subscript of an `any P` that can be set:
+    // a variable that is written back.
+    func openedPlace(_ e0: Expr) throws -> Place? {
+        guard try c.openedPlace(e0) != nil else {
+            return nil
+        }
+        let number = "\(globals.count)_\(locals.count)"
+        let e = try withPartsHeld(e0, number)
+        let held = "$held\(number)"
+        guard let write = try c.setOpened(e, "=", Expr.name(held).placed(like: e)) else {
+            throw missing("this place")
+        }
+        return Place(root: .path(e, held, write), ty: try typeOf(e, nil))
     }
 
     func subscriptPlace(_ e: Expr, _ base: Expr, _ index: Expr) throws -> Place {
@@ -1422,7 +1445,8 @@ extension Lower {
                 return try clamp(lower(args[0].value, nil), target)
             }
             let truncating = args[0].label == "truncatingIfNeeded"
-            var v = try lower(args[0].value, truncating || callsMethod(args[0].value) ? nil : target)
+            let open = truncating || args[0].label == "bitPattern" || callsMethod(args[0].value)
+            var v = try lower(args[0].value, open ? nil : target)
             if c.isPointer(v.ty) {
                 // `Int(bitPattern: raw)`
                 v.ty = .int

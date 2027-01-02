@@ -247,6 +247,10 @@ struct SelfTypes {
     }
 
     mutating func members(_ type: String, _ body: TypeBody) {
+        // (Stand-ins for what conforms to a protocol.)
+        if isStandIn(type) {
+            return
+        }
         let stored = body.fields.map { ($0.type, $0.nameAt) } + body.statics.map { ($0.type, $0.nameAt) }
         for (type, at) in stored {
             if let t = type, selfIn(t, false) != nil {

@@ -34,6 +34,20 @@ impl Checker {
         let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else { return Ok(()) };
         let Some(label) = self.literal_label(e, t) else { return Ok(()) };
         let span = e.span;
+        // `let x: Int128 = 170141183460469231731687303715884105727`
+        if let ExprKind::Int(v) = e.kind
+            && i64::try_from(v).is_err()
+            && let name = self.struct_info(id).name.clone()
+            && (name == "Int128" || name == "UInt128" && v >= 0)
+        {
+            let half = |label: &str, v: u128| {
+                let halves = Expr::new(ExprKind::Int((v & u64::MAX as u128) as i128), span);
+                Arg { label: Some(label.to_string()), value: halves }
+            };
+            let args = vec![half("__high", v as u128 >> 64), half("__low", v as u128)];
+            e.kind = ExprKind::Call { callee: Callee::Name(name, span), args, target: CallTarget::Unresolved };
+            return Ok(());
+        }
         let value = match std::mem::replace(&mut e.kind, ExprKind::Nil) {
             ExprKind::Nil => ExprKind::Tuple(vec![]),
             ExprKind::ArrayLit(elems) => {

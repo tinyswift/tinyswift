@@ -45,7 +45,96 @@ fn is_class(tokens: &[Token], i: usize) -> bool {
         && (i == 0 || tokens[i - 1].tok != Tok::Dot)
 }
 
+/// What `typealias Both = Base & P` stands for, by name.
+fn compositions(tokens: &[Token]) -> HashMap<String, Vec<Token>> {
+    let mut out = HashMap::new();
+    for i in 0..tokens.len() {
+        if word(tokens.get(i)) != "typealias" || !is(tokens, i + 2, &Tok::Assign) {
+            continue;
+        }
+        let mut end = i + 3 + (2 * chain(tokens, i + 3).len()).saturating_sub(1);
+        let mut several = false;
+        while is_and(tokens, end) {
+            several = true;
+            end += 2 * chain(tokens, end + 1).len().max(1);
+        }
+        if several {
+            out.insert(word(tokens.get(i + 1)).to_string(), tokens[i + 3..end.min(tokens.len())].to_vec());
+        }
+    }
+    out
+}
+
+/// `class C: Both` becomes `class C: Base, P`, with the class first.
+fn spread(tokens: &mut Vec<Token>) {
+    let compositions = compositions(tokens);
+    let names: Vec<String> =
+        (0..tokens.len()).filter(|i| is_class(tokens, *i)).map(|i| word(tokens.get(i + 1)).to_string()).collect();
+    let mut i = tokens.len();
+    while i > 0 {
+        i -= 1;
+        if !is_class(tokens, i) {
+            continue;
+        }
+        let mut depth = 0;
+        let (mut colon, mut end) = (None, None);
+        for (k, t) in tokens.iter().enumerate().skip(i + 2) {
+            match t.tok {
+                Tok::Lt => depth += 1,
+                Tok::Gt => depth -= 1,
+                Tok::Colon if depth == 0 && colon.is_none() => colon = Some(k),
+                Tok::Where | Tok::LBrace | Tok::RBrace | Tok::Eof => {
+                    end = Some(k);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (Some(colon), Some(end)) = (colon, end) else { continue };
+        let changes = |k: usize| is_and(tokens, k) || compositions.contains_key(word(tokens.get(k)));
+        if !(colon + 1..end).any(changes) {
+            continue;
+        }
+        let mut parts: Vec<Vec<Token>> = vec![Vec::new()];
+        let (mut depth, mut first) = (0, None);
+        for k in colon + 1..end {
+            depth += matches!(tokens[k].tok, Tok::Lt) as i32 - matches!(tokens[k].tok, Tok::Gt) as i32;
+            if depth == 0 && tokens[k].tok == Tok::Comma {
+                // (A class that is not in the first of them is out of place.)
+                first.get_or_insert(parts.len());
+            }
+            if depth == 0 && (is_and(tokens, k) || tokens[k].tok == Tok::Comma) {
+                parts.push(Vec::new());
+                continue;
+            }
+            let of = compositions.get(word(tokens.get(k))).filter(|_| depth == 0 && tokens[k - 1].tok != Tok::Dot);
+            let Some(of) = of else {
+                parts.last_mut().unwrap().push(tokens[k].clone());
+                continue;
+            };
+            for t in of {
+                if is_and(std::slice::from_ref(t), 0) {
+                    parts.push(Vec::new());
+                } else {
+                    parts.last_mut().unwrap().push(Token {
+                        tok: t.tok.clone(),
+                        newline_before: false,
+                        ..tokens[k].clone()
+                    });
+                }
+            }
+        }
+        let is_base = |p: &Vec<Token>| names.iter().any(|n| n == word(p.iter().rfind(|t| !word(Some(t)).is_empty())));
+        let first = first.unwrap_or(parts.len());
+        parts[..first].sort_by_key(|p| !is_base(p));
+        let comma = Token { tok: Tok::Comma, newline_before: false, ..tokens[colon].clone() };
+        let list = parts.join(&comma);
+        tokens.splice(colon + 1..end, list);
+    }
+}
+
 pub fn expand(tokens: &mut Vec<Token>) {
+    spread(tokens);
     let protocol = |i: usize| word(tokens.get(i)) == "protocol";
     if !(0..tokens.len()).any(|i| is_class(tokens, i)) || !(0..tokens.len()).any(protocol) {
         return;

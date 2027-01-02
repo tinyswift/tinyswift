@@ -25,6 +25,8 @@ use crate::lexer::{Tok, Token};
 use crate::wrappers::{close, close_angle, quote, split};
 use std::collections::{HashMap, HashSet};
 
+const CALL_AS_FUNCTION: &str = "callAsFunction";
+
 /// A type marked `@resultBuilder`.
 #[derive(Clone, Debug, Default)]
 pub struct Builder {
@@ -62,6 +64,7 @@ pub struct Builders {
     pub bodies: HashMap<usize, Use>,
 }
 
+#[derive(Clone)]
 struct Param {
     label: String,
     /// Whether it takes a function.
@@ -273,7 +276,8 @@ pub fn find(tokens: &mut Vec<Token>) -> Result<Builders> {
         }
         found.all.insert(crate::modules::plain(&body.name).into_owned(), builder);
     }
-    let takers = attributes(tokens, &all, &mut found, &mut marks)?;
+    let mut takers = attributes(tokens, &all, &mut found, &mut marks)?;
+    callable_values(tokens, &mut takers);
     calls(tokens, &takers, &mut found);
     marks.extend(library);
     // The marks are done with.
@@ -447,6 +451,12 @@ fn attributes(
             params.push(Param { label, function: function || builder.is_some(), builder: builder.map(seen) });
             from += p.len() + 1;
         }
+        // (Under the name of the type, which no function has.)
+        if name == CALL_AS_FUNCTION
+            && let Some(b) = all.iter().rev().find(|b| b.open < i && b.end > i)
+        {
+            takers.entry(format!("{name} {}", b.name)).or_default().push(params.clone());
+        }
         takers.entry(name).or_default().push(params);
     }
     // Memberwise initializers.
@@ -512,6 +522,97 @@ fn body_of(tokens: &[Token], name: usize) -> Option<usize> {
     (end == k + 1).then_some(k)
 }
 
+/// The type that the variable or parameter named at `i` has, as far as it is
+/// written there: `let div = Tag("div")`, `div: Tag`.
+fn written_type(tokens: &[Token], i: usize) -> &str {
+    let next = &tokens[i + 1].tok;
+    let declared = matches!(tokens.get(i.wrapping_sub(1)).map(|t| &t.tok), Some(Tok::Let | Tok::Var | Tok::Comma));
+    match next {
+        Tok::Colon => word(tokens.get(i + 2)),
+        Tok::Assign
+            if declared && matches!(tokens.get(i + 3).map(|t| &t.tok), Some(Tok::LParen | Tok::Dot | Tok::Lt)) =>
+        {
+            word(tokens.get(i + 2))
+        }
+        _ => "",
+    }
+}
+
+/// The values that are called as functions with builders: the variables of
+/// such types, added to `takers`, and the types.
+fn callable_values(tokens: &[Token], takers: &mut HashMap<String, Vec<Vec<Param>>>) {
+    if !takers.contains_key(CALL_AS_FUNCTION) {
+        return;
+    }
+    for i in 0..tokens.len().saturating_sub(3) {
+        let Tok::Ident(n) = &tokens[i].tok else { continue };
+        let t = written_type(tokens, i);
+        if !t.is_empty()
+            && !takers.contains_key(n)
+            && let Some(params) = takers.get(&format!("{CALL_AS_FUNCTION} {t}")).cloned()
+        {
+            takers.insert(n.clone(), params);
+        }
+    }
+}
+
+/// What the value in the parentheses that end at `end` takes when it is
+/// called: `(div.id("a")) { ... }`.
+fn called_value<'a>(
+    tokens: &[Token],
+    end: usize,
+    takers: &'a HashMap<String, Vec<Vec<Param>>>,
+) -> Option<&'a Vec<Vec<Param>>> {
+    if !takers.contains_key(CALL_AS_FUNCTION) || !is(tokens.get(end + 1), &Tok::LBrace) {
+        return None;
+    }
+    let mut depth = 0;
+    let mut open = end;
+    loop {
+        match tokens[open].tok {
+            Tok::RParen => depth += 1,
+            Tok::LParen => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+        open = open.checked_sub(1)?;
+    }
+    // (Not a call `f(x) { ... }`, and not the condition of `if (x) { ... }`.)
+    let after_value = matches!(tokens.get(open.checked_sub(1)?)?.tok, Tok::Ident(_) | Tok::RParen | Tok::RBracket);
+    if after_value && !tokens[open].newline_before {
+        return None;
+    }
+    let mut depth = 0;
+    for k in (0..=open).rev() {
+        match tokens[k].tok {
+            Tok::If | Tok::While | Tok::Guard | Tok::Switch | Tok::For if depth == 0 => return None,
+            Tok::LParen | Tok::LBracket if k < open && depth == 0 => break,
+            Tok::LBrace | Tok::RBrace | Tok::Semi if depth == 0 => break,
+            Tok::LParen | Tok::LBracket if k < open => depth -= 1,
+            Tok::RParen | Tok::RBracket => depth += 1,
+            _ => {}
+        }
+        if depth == 0 && tokens[k].newline_before {
+            break;
+        }
+    }
+    let first = word(tokens.get(open + 1));
+    takers.get(&format!("{CALL_AS_FUNCTION} {first}")).or_else(|| takers.get(first))
+}
+
+/// Whether the name at `i` is that of a type, which a body can follow:
+/// `-> Page {`, `var all: Page {`, `extension Page {`.
+fn names_type(tokens: &[Token], i: usize) -> bool {
+    let declares = |k: usize| {
+        let t = tokens.get(i.wrapping_sub(k));
+        is(t, &Tok::Var) || is(t, &Tok::Struct) || is(t, &Tok::Enum) || word(t) == "class"
+    };
+    let before = tokens.get(i.wrapping_sub(1));
+    is(before, &Tok::Arrow) || word(before) == "extension" || is(before, &Tok::Colon) && declares(3)
+}
+
 /// Finds the closures that the calls of `takers` give them.
 fn calls(tokens: &[Token], takers: &HashMap<String, Vec<Vec<Param>>>, found: &mut Builders) {
     if takers.is_empty() {
@@ -520,9 +621,10 @@ fn calls(tokens: &[Token], takers: &HashMap<String, Vec<Vec<Param>>>, found: &mu
     for i in 0..tokens.len() {
         let before = tokens.get(i.wrapping_sub(1));
         let all = match &tokens[i].tok {
-            Tok::Ident(n) if !is(before, &Tok::Func) => takers.get(n.trim_start_matches('.')),
+            Tok::Ident(n) if !is(before, &Tok::Func) && !names_type(tokens, i) => takers.get(n.trim_start_matches('.')),
             // `.init(...)`, `self.init(...)`
             Tok::Init if is(before, &Tok::Dot) => None,
+            Tok::RParen => called_value(tokens, i, takers),
             _ => None,
         };
         let Some(all) = all else { continue };

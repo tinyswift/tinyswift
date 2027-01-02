@@ -138,12 +138,12 @@ extension Checker {
         }
         var trial = self
         if let owner = trial.subscriptedType(base) {
-            return hasFunctionSubscript(owner, subscriptSetter, true)
+            return trial.hasFunctionSubscript(owner, subscriptSetter, true)
         }
-        guard let t = try? trial.expr(base, nil), let owner = memberOwner(t) else {
+        guard let t = try? trial.expr(base, nil), let owner = trial.memberOwner(t) else {
             return nil
         }
-        return hasFunctionSubscript(owner, subscriptSetter, false)
+        return trial.hasFunctionSubscript(owner, subscriptSetter, false)
     }
 
     // `x[k]` as a call, if it means a subscript that is a function.
@@ -155,8 +155,8 @@ extension Checker {
         if let call = trial.staticSubscript(e) {
             return call
         }
-        guard trial.subscriptedType(base) == nil, let t = try? trial.expr(base, nil), let owner = memberOwner(t),
-            takesFunctionSubscript(owner, index)
+        guard trial.subscriptedType(base) == nil, let t = try? trial.expr(base, nil),
+            let owner = trial.memberOwner(t), trial.takesFunctionSubscript(owner, index)
         else {
             return nil
         }

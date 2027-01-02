@@ -144,6 +144,68 @@ func isHexDigit(_ c: Character) -> Bool {
     return isDigit(c) || (c >= "a" && c <= "f") || (c >= "A" && c <= "F")
 }
 
+func withoutUnderscores(_ text: String) -> String {
+    var out = ""
+    for c in text where c != "_" {
+        out.append(c)
+    }
+    return out
+}
+
+// The decimal digits of an integer literal too big for `Int`, or nil.
+func bigValue(_ text: String) -> String? {
+    var chars = Array(withoutUnderscores(text))
+    var radix = 10
+    if chars.count > 2 && chars[0] == "0" && (chars[1] == "x" || chars[1] == "b" || chars[1] == "o") {
+        radix = chars[1] == "x" ? 16 : chars[1] == "b" ? 2 : 8
+        chars = Array(chars[2...])
+    }
+    // Little-endian decimal digits.
+    var dec: [Int] = [0]
+    for c in chars {
+        guard let d = Int(String(c), radix: radix) else {
+            return nil
+        }
+        var carry = d
+        for k in 0..<dec.count {
+            let v = dec[k] * radix + carry
+            dec[k] = v % 10
+            carry = v / 10
+        }
+        while carry > 0 {
+            dec.append(carry % 10)
+            carry /= 10
+        }
+    }
+    var out = ""
+    var k = dec.count - 1
+    while k >= 0 {
+        out += String(dec[k])
+        k -= 1
+    }
+    return out
+}
+
+// Whether `text` is an integer literal that fits in 127 bits.
+func isLiteralNumber(_ text: String) -> Bool {
+    if integerLiteral(text) != nil {
+        return true
+    }
+    let most = "170141183460469231731687303715884105727"
+    guard let v = bigValue(text) else {
+        return false
+    }
+    return v.count < most.count || v.count == most.count && v <= most
+}
+
+// The decimal text of the integer literal `text`.
+func literalDecimal(_ text: String) -> String {
+    if let v = integerLiteral(text) {
+        return String(v)
+    }
+    return bigValue(text) ?? "0"
+}
+
 // The value of the integer literal `text`, which may have a prefix (`0x`,
 // `0o`, `0b`) and underscores; nil if it is malformed or too large.
 func integerLiteral(_ text: String) -> UInt64? {
@@ -621,7 +683,7 @@ struct Lexer {
             while isAlpha(peek(0)) || isDigit(peek(0)) || peek(0) == "_" {
                 pos += 1
             }
-            if integerLiteral(text(start, pos)) == nil {
+            if !isLiteralNumber(text(start, pos)) {
                 throw error("invalid integer literal", start)
             }
             return .int(text(start, pos))
@@ -662,7 +724,7 @@ struct Lexer {
         if isFloat {
             return .float(text(start, pos))
         }
-        if integerLiteral(text(start, pos)) == nil {
+        if !isLiteralNumber(text(start, pos)) {
             throw error("integer literal is too large", start)
         }
         return .int(text(start, pos))

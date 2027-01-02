@@ -312,6 +312,9 @@ struct Substring: Sequence, Hashable, Comparable, CustomStringConvertible, Custo
     mutating func removeSubrange(_ bounds: Range<__StringIndex>) {
         replaceSubrange(bounds, with: "")
     }
+    mutating func replaceSubrange(_ bounds: ClosedRange<__StringIndex>, with text: String) {
+        replaceSubrange(bounds.lowerBound..<index(after: bounds.upperBound), with: text)
+    }
     mutating func replaceSubrange(_ bounds: Range<__StringIndex>, with text: String) {
         let (lo, hi) = (__offset(bounds.lowerBound), __offset(bounds.upperBound))
         __base = _tsSubstring(__base, 0, lo) + text + _tsSubstring(__base, hi, __hi)
@@ -368,7 +371,22 @@ struct Substring: Sequence, Hashable, Comparable, CustomStringConvertible, Custo
         hasher.combine(description)
     }
     static func == (a: Substring, b: Substring) -> Bool {
-        return a.description == b.description
+        let n = a.__hi - a.__lo
+        let m = b.__hi - b.__lo
+        var i = 0
+        while i < n && i < m && _tsStrByteAt(a.__base, a.__lo + i) == _tsStrByteAt(b.__base, b.__lo + i) {
+            i += 1
+        }
+        if i == n && i == m {
+            return true
+        }
+        // The first difference decides, unless it is in text that can be written in several ways.
+        if (i < n && _tsStrByteAt(a.__base, a.__lo + i) >= 128)
+            || (i < m && _tsStrByteAt(b.__base, b.__lo + i) >= 128)
+        {
+            return a.description == b.description
+        }
+        return false
     }
     static func < (a: Substring, b: Substring) -> Bool {
         return a.description < b.description

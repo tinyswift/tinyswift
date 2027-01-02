@@ -31,6 +31,8 @@ func splitMark(_ name: String) -> (String, String)? {
 
 // What the library's types that stand for others are called in Swift.
 let shownTypes = [
+    ("__UTF8View", "String.UTF8View"), ("__UTF8Part", "Substring.UTF8View"), ("__UTF16View", "String.UTF16View"),
+    ("__ScalarView", "String.UnicodeScalarView"), ("__ScalarPart", "Substring.UnicodeScalarView"),
     ("__OwnedSlots<", "UnsafeMutablePointer<"), ("__MutableSlots<", "UnsafeMutablePointer<"), ("__Slots<", "UnsafePointer<"), ("__AnySequence<", "any Sequence<"),
     ("__AnyCollection<", "any Collection<"), ("__AnyElements<", "any IteratorProtocol<"),
 ]
@@ -359,8 +361,15 @@ func inaccessible(_ name: String, _ level: AccessLevel, _ place: Int, _ module: 
 
 // Whether a declaration of `name` must be renamed because the library has
 // one: the library's own code uses that, and functions are overloads of the
-// library's.
+// library's. (Nor may a type of the program stand for the associated types
+// that the library's protocols name.)
 func hidesLibrary(_ name: String, _ library: [String: Bool]) -> Bool {
+    switch name {
+    case "Element", "Index", "Indices", "Iterator", "SubSequence":
+        return true
+    default:
+        break
+    }
     return library[name] != nil || isBuiltinFuncName(name)
 }
 
@@ -1183,7 +1192,8 @@ final class Resolver {
             for x in p.props {
                 props.append(
                     PropReq(
-                        name: x.name, type: try typeRef(x.type), settable: x.settable, isStatic: x.isStatic, at: x.at))
+                        name: x.name, type: try typeRef(x.type), settable: x.settable, isStatic: x.isStatic, at: x.at,
+                        setsElsewhere: x.setsElsewhere))
             }
             var assoc: [AssocType] = []
             for x in p.assoc {

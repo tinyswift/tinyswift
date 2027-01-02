@@ -735,10 +735,28 @@ fn touches_count(inst: &Inst) -> bool {
     matches!(inst.op, Op::Load(_, 0) | Op::Store(_, _, 0))
 }
 
+/// Whether the runtime library's function `name` only reads what it is given.
+fn only_reads(name: &str) -> bool {
+    const READERS: [&str; 11] = [
+        "_tsStrCount",
+        "_tsStrByteAt",
+        "_tsScalarStart",
+        "_tsGraphemeEnd",
+        "_tsGraphemeStart",
+        "_tsFindCharacter",
+        "_tsStrEq",
+        "_tsStrLess",
+        "_tsStrHasPrefix",
+        "_tsStrHasSuffix",
+        "_tsStrHash",
+    ];
+    name.strip_prefix("rt:").is_some_and(|n| READERS.contains(&n))
+}
+
 /// Whether `inst` may release references (and so destroy objects).
 fn may_release(inst: &Inst) -> bool {
     match &inst.op {
-        Op::Call(name, _) => name != "$retain",
+        Op::Call(name, _) => name != "$retain" && !only_reads(name),
         Op::CallIndirect(..) => true,
         _ => false,
     }
@@ -753,6 +771,7 @@ fn consumes(inst: &Inst, v: Value) -> bool {
     match &inst.op {
         Op::Store(_, x, _) | Op::Take(x) => *x == v,
         Op::Call(_, args) if !args.contains(&v) => false,
+        Op::Call(name, _) if only_reads(name) => false,
         Op::Call(name, args) if name.starts_with("rt:") => args.first() == Some(&v),
         Op::Call(name, _) => {
             name.starts_with("$arr")

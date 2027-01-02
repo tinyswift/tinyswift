@@ -175,7 +175,7 @@ impl Checker {
         }
         // `extension Comparable { ... }` is about these types, too.
         let of_protocols: Vec<&ExtensionDecl> =
-            extensions.iter().filter(|e| self.gives_members(&e.target) && !stdlib::is_library(e.target_span)).collect();
+            extensions.iter().filter(|e| self.gives_members(&e.target) && for_builtins(e)).collect();
         for name in builtin_extensions::IN_ANY {
             if let Some(ext) = of_protocols.iter().find(|e| builtin_extensions::conforms_already(name, &e.target))
                 && self.extended_builtins.insert(name.to_string())
@@ -330,7 +330,7 @@ impl Checker {
                 _ => continue,
             };
             for m in methods {
-                self.check_requirement_names(&mut m.requires, name, Some(generics))?;
+                self.check_requirement_names(&mut m.requires, name, Some(generics), &m.generics)?;
             }
         }
         for mut ext in extensions {
@@ -519,7 +519,7 @@ impl Checker {
                 };
                 // (These types have what the library's members do.)
                 let given = proto_members.get(p).into_iter().flatten();
-                for m in given.filter(|m| !own.contains(p) || !stdlib::is_library(m.name_span)) {
+                for m in given.filter(|m| !own.contains(p) || !stdlib::is_library(m.name_span) || of_range_sets(m)) {
                     // (A constrained member may be missing in an instance,
                     // so both stay; see `applicable`.)
                     let has_own = methods.iter().any(|x| {
@@ -743,7 +743,9 @@ impl Checker {
                 None if info.is_class => Err(fail("a class is a reference".into())),
                 None => Ok(()),
             },
-            "Comparable" if self.operator_func("<", t).is_none_or(|s| s.ret != Type::Bool) => {
+            "Comparable"
+                if self.operator_func("<", t).is_none_or(|s| s.ret != Type::Bool || self.lacks_order(id, &s)) =>
+            {
                 Err(fail(format!("protocol requires function '<' with type '({tname}, {tname}) -> Bool'")))
             }
             _ => Ok(()),
@@ -964,7 +966,11 @@ impl Checker {
                     "{}property '{}' with type '{want}'{}",
                     if p.is_static { "static " } else { "" },
                     p.name,
-                    if p.settable { " { get set }" } else { "" }
+                    match (p.settable, p.sets_elsewhere) {
+                        (true, true) => " { get nonmutating set }",
+                        (true, false) => " { get set }",
+                        _ => "",
+                    }
                 );
                 let ok = if p.is_static {
                     let stored = self.statics.get(&(id, p.name.clone())).map(|v| (v.ty, v.mutable));
@@ -977,10 +983,13 @@ impl Checker {
                 } else {
                     let field = self.struct_info(id).field(&p.name).map(|(_, f)| (f.ty, f.mutable));
                     let getter = self.methods.get(&(id, member_key(FuncKind::Getter, &p.name), vec![]));
-                    let setter =
-                        self.methods.keys().any(|(s, k, _)| *s == id && *k == member_key(FuncKind::Setter, &p.name));
+                    let of_value = !matches!(t, Type::Class(_));
+                    let setter = self.methods.iter().any(|((s, k, _), sig)| {
+                        let fits = !(p.sets_elsewhere && of_value && sig.owner.is_some_and(|(_, mutating)| mutating));
+                        *s == id && *k == member_key(FuncKind::Setter, &p.name) && fits
+                    });
                     match (field, getter) {
-                        (Some((ty, m)), _) => ty == want && (m || !p.settable),
+                        (Some((ty, m)), _) => ty == want && (m && !(p.sets_elsewhere && of_value) || !p.settable),
                         (None, Some(g)) => g.ret.as_value() == want && (setter || !p.settable),
                         _ => false,
                     }
@@ -1109,6 +1118,9 @@ impl Checker {
         if self.extension_conforms(t, p) || self.number_conforms(t, p) {
             return true;
         }
+        if p == constraints::INTEGER {
+            return self.counts(t);
+        }
         let (Type::Struct(id) | Type::Enum(id) | Type::Class(id)) = t else {
             return self.builtin_literal(t, p)
                 || (p == "CustomDebugStringConvertible" && self.is_library_protocol(p) && self.builtin_debug(t))
@@ -1125,7 +1137,7 @@ impl Checker {
                         self.is_library_protocol(p)
                             && (t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Bool))
                     }
-                    "Comparable" => t.is_numeric() || matches!(t, Type::String | Type::Character),
+                    "Comparable" => t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Pointer(_)),
                     "CustomStringConvertible" => {
                         t.is_numeric() || matches!(t, Type::String | Type::Character | Type::Bool)
                     }
@@ -1396,6 +1408,29 @@ impl Checker {
         found.first().map(|s| (*s).clone())
     }
 
+    /// The type of the literal `e` next to a value of type `other` that takes
+    /// such literals, where the program has an operator for what the literal
+    /// is by itself: `path / "name"`.
+    pub(super) fn plain_operand(
+        &self,
+        op: BinOp,
+        e: &Expr,
+        other: Type,
+        pair: impl Fn(Type) -> (Type, Type),
+    ) -> Option<Type> {
+        self.literal_label(e, other).filter(|_| matches!(other, Type::Struct(_) | Type::Enum(_) | Type::Class(_)))?;
+        let all: &[Type] = match () {
+            _ if is_str_lit(e) => &[Type::String],
+            _ if !gives_number(e) => &[],
+            _ if overloads::has_fraction(e) => &[Type::Double],
+            _ => &[Type::Int, Type::Double],
+        };
+        all.iter().copied().find(|t| {
+            let (a, b) = pair(*t);
+            self.user_operator(op, a, b).is_some()
+        })
+    }
+
     /// Resolves `a op b` on a user type to an operator function, deriving
     /// `!=`, `>`, `<=` and `>=` from `==` and `<` as Swift's protocols do.
     pub(super) fn user_operator(&self, op: BinOp, t: Type, rt: Type) -> Option<OperatorCall> {
@@ -1542,4 +1577,16 @@ fn synthesized_eq(type_name: &str, fields: &[FieldDecl], cases: Option<&[EnumCas
         body: Block { stmts: body },
         span,
     }
+}
+
+/// Whether the members that `ext` gives to conforming types are for the
+/// built-in ones, too: those of a program, and the library's for
+/// `RangeSet`s.
+fn for_builtins(ext: &ExtensionDecl) -> bool {
+    !stdlib::is_library(ext.target_span) || ext.methods.iter().any(of_range_sets)
+}
+
+/// Whether the library's member `m` gives or takes a `RangeSet`.
+fn of_range_sets(m: &FuncDecl) -> bool {
+    m.kind == FuncKind::Normal && m.name == "indices" || m.params.first().is_some_and(|p| p.name == "subranges")
 }

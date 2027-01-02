@@ -32,6 +32,10 @@ const MORE_COLLECTIONS: &str = include_str!("more_collections.swift");
 const BUFFERS: &str = include_str!("buffers.swift");
 
 const PRELUDE: &str = r#"struct __NoValue: Error {}
+func __tsOrNone<T>(_ value: T?) throws(__NoValue) -> T {
+    guard let value else { throw __NoValue() }
+    return value
+}
 enum CommandLine {
     static var argc: Int32 { Int32(__tsArgCount()) }
     static var arguments: [String] {
@@ -442,8 +446,16 @@ func __tsStrIndexAfter(_ s: String, after i: __StringIndex) -> __StringIndex {
     precondition(i._offset < _tsStrCount(s), "String index is out of bounds")
     return __StringIndex(_offset: _tsGraphemeEnd(s, __tsStrOffset(s, i)))
 }
+// Where the character starts that the offset `o` is in.
+func __tsStrCharacterStart(_ s: String, _ o: Int) -> Int {
+    if o == 0 || o == _tsStrCount(s) || _tsStrByteAt(s, o) < 128 && _tsStrByteAt(s, o) != 10 {
+        return o
+    }
+    let start = _tsGraphemeStart(s, o)
+    return _tsGraphemeEnd(s, start) > o ? start : o
+}
 func __tsStrIndexBefore(_ s: String, before i: __StringIndex) -> __StringIndex {
-    let o = __tsStrOffset(s, i)
+    let o = __tsStrCharacterStart(s, __tsStrOffset(s, i))
     precondition(o > 0, "String index is out of bounds")
     return __StringIndex(_offset: _tsGraphemeStart(s, o))
 }
@@ -579,12 +591,61 @@ func __tsStrMatches(_ cs: [Character], _ i: Int, _ target: [Character]) -> Bool 
     }
     return true
 }
-func __tsStrReplacing(_ s: String, _ target: String, with replacement: String) -> String {
-    let cs = Array(s)
-    let ts = Array(target)
-    if ts.isEmpty {
+// Where the plain text `target` starts in `s` at byte `i`, as whole characters.
+func __tsStrMatchesPlain(_ s: String, _ i: Int, _ target: String) -> Bool {
+    let m = _tsStrCount(target)
+    if i + m > _tsStrCount(s) {
+        return false
+    }
+    var j = 0
+    while j < m {
+        if _tsStrByteAt(s, i + j) != _tsStrByteAt(target, j) {
+            return false
+        }
+        j += 1
+    }
+    return _tsGraphemeEnd(s, i + m - 1) == i + m
+}
+func __tsStrReplacingPlain(_ s: String, _ target: String, with replacement: String) -> String {
+    let n = _tsStrCount(s)
+    let first = _tsStrByteAt(target, 0)
+    var out = ""
+    var copied = 0
+    var i = 0
+    while i < n {
+        if _tsStrByteAt(s, i) == first && __tsStrMatchesPlain(s, i, target) {
+            if i > copied {
+                out += _tsSubstring(s, copied, i)
+            }
+            out += replacement
+            i += _tsStrCount(target)
+            copied = i
+        } else {
+            i = _tsGraphemeEnd(s, i)
+        }
+    }
+    if copied == 0 {
         return s
     }
+    if n > copied {
+        out += _tsSubstring(s, copied, n)
+    }
+    return out
+}
+func __tsStrReplacing(_ s: String, _ target: String, with replacement: String) -> String {
+    let m = _tsStrCount(target)
+    if m == 0 {
+        return s
+    }
+    var k = 0
+    while k < m && _tsStrByteAt(target, k) < 128 {
+        k += 1
+    }
+    if k == m {
+        return __tsStrReplacingPlain(s, target, with: replacement)
+    }
+    let cs = Array(s)
+    let ts = Array(target)
     var out = ""
     var i = 0
     while i < cs.count {
@@ -658,6 +719,25 @@ func __tsStringOfUTF32<S: Sequence>(_ units: S) -> String where S.Element == UIn
         out += __tsScalarUTF8(u > 0x10ffff || (u >= 0xd800 && u < 0xe000) ? 0xfffd : u)
     }
     return String(decoding: out, as: UTF8.self)
+}
+// `String(validating: units, as: UTF8.self)`: what isn't valid would have
+// been replaced.
+func __tsValidUTF8<S: Sequence>(_ units: S) -> String? where S.Element == UInt8 {
+    let bytes = Array(units)
+    let text = String(decoding: bytes, as: UTF8.self)
+    return Array(text.utf8) == bytes ? text : nil
+}
+func __tsValidUTF8<S: Sequence>(_ units: S) -> String? where S.Element == Int8 {
+    return __tsValidUTF8(units.map { UInt8(bitPattern: $0) })
+}
+func __tsValidUTF16<S: Sequence>(_ units: S) -> String? where S.Element == UInt16 {
+    let all = Array(units)
+    let text = __tsStringOfUTF16(all)
+    return Array(text.utf16) == all ? text : nil
+}
+func __tsValidUTF32<S: Sequence>(_ units: S) -> String? where S.Element == UInt32 {
+    let all = Array(units)
+    return all.contains { $0 > 0x10ffff || ($0 >= 0xd800 && $0 < 0xe000) } ? nil : __tsStringOfUTF32(all)
 }
 // Arguments that are passed as C's pointers: `f(&x)`, `f([1, 2])` and
 // `f("text")` (see `pointer_arguments.rs`).
@@ -1707,6 +1787,11 @@ struct Range<Bound: Comparable>: Equatable, CustomStringConvertible {
         return "\(lowerBound)..<\(upperBound)"
     }
 }
+extension Range: CustomDebugStringConvertible where Bound == String {
+    var debugDescription: String {
+        return "Range(" + __tsReflect(lowerBound) + "..<" + __tsReflect(upperBound) + ")"
+    }
+}
 extension Range: Hashable where Bound: Hashable {
     func hash(into hasher: inout Hasher) {
         hasher.combine(lowerBound)
@@ -1724,19 +1809,39 @@ extension Range: Sequence where Bound: __Integer {
         return self
     }
     init(_ other: ClosedRange<Bound>) {
-        self.init(uncheckedBounds: (other.lowerBound, other.upperBound + 1))
+        self.init(uncheckedBounds: (other.lowerBound, other.upperBound.advanced(by: 1)))
+    }
+    func index(after i: Bound) -> Bound {
+        return i.advanced(by: 1)
+    }
+    func index(before i: Bound) -> Bound {
+        return i.advanced(by: -1)
+    }
+    func index(_ i: Bound, offsetBy distance: Int) -> Bound {
+        return i.advanced(by: distance)
+    }
+    func distance(from start: Bound, to end: Bound) -> Int {
+        return start.distance(to: end)
+    }
+    subscript(position: Bound) -> Bound {
+        precondition(contains(position), "Index out of range")
+        return position
+    }
+    subscript(bounds: Range<Bound>) -> Range<Bound> {
+        precondition(lowerBound <= bounds.lowerBound && bounds.upperBound <= upperBound, "Range index out of range")
+        return bounds
     }
     func makeIterator() -> __RangeIterator<Bound> {
-        return __RangeIterator(_next: lowerBound, _last: lowerBound == upperBound ? lowerBound : upperBound - 1, _done: lowerBound == upperBound)
+        return __RangeIterator(_next: lowerBound, _last: lowerBound == upperBound ? lowerBound : upperBound.advanced(by: -1), _done: lowerBound == upperBound)
     }
     var count: Int {
-        return Int(upperBound) - Int(lowerBound)
+        return lowerBound.distance(to: upperBound)
     }
     var first: Bound? {
         return isEmpty ? nil : lowerBound
     }
     var last: Bound? {
-        return isEmpty ? nil : upperBound - 1
+        return isEmpty ? nil : upperBound.advanced(by: -1)
     }
     func min() -> Bound? {
         return first
@@ -1777,19 +1882,19 @@ extension Range: Sequence where Bound: __Integer {
     }
     func prefix(_ n: Int) -> Range<Bound> {
         precondition(n >= 0, "Can't take a prefix of negative length from a collection")
-        return __tsRange(lowerBound, n < count ? lowerBound + Bound(n) : upperBound)
+        return __tsRange(lowerBound, n < count ? lowerBound.advanced(by: n) : upperBound)
     }
     func suffix(_ n: Int) -> Range<Bound> {
         precondition(n >= 0, "Can't take a suffix of negative length from a collection")
-        return __tsRange(n < count ? upperBound - Bound(n) : lowerBound, upperBound)
+        return __tsRange(n < count ? upperBound.advanced(by: 0 - n) : lowerBound, upperBound)
     }
     func dropFirst(_ n: Int = 1) -> Range<Bound> {
         precondition(n >= 0, "Can't drop a negative number of elements from a collection")
-        return __tsRange(n < count ? lowerBound + Bound(n) : upperBound, upperBound)
+        return __tsRange(n < count ? lowerBound.advanced(by: n) : upperBound, upperBound)
     }
     func dropLast(_ n: Int = 1) -> Range<Bound> {
         precondition(n >= 0, "Can't drop a negative number of elements from a collection")
-        return __tsRange(lowerBound, n < count ? upperBound - Bound(n) : lowerBound)
+        return __tsRange(lowerBound, n < count ? upperBound.advanced(by: 0 - n) : lowerBound)
     }
 }
 extension Range: RangeExpression {
@@ -1899,6 +2004,11 @@ struct ClosedRange<Bound: Comparable>: Equatable, CustomStringConvertible {
         return "\(lowerBound)...\(upperBound)"
     }
 }
+extension ClosedRange: CustomDebugStringConvertible where Bound == String {
+    var debugDescription: String {
+        return "ClosedRange(" + __tsReflect(lowerBound) + "..." + __tsReflect(upperBound) + ")"
+    }
+}
 extension ClosedRange: Hashable where Bound: Hashable {
     func hash(into hasher: inout Hasher) {
         hasher.combine(lowerBound)
@@ -1910,20 +2020,20 @@ extension ClosedRange: Sequence where Bound: __Integer {
         return lowerBound
     }
     var endIndex: Bound {
-        return upperBound + 1
+        return upperBound.advanced(by: 1)
     }
     var indices: Range<Bound> {
-        return __tsRange(lowerBound, upperBound + 1)
+        return __tsRange(lowerBound, upperBound.advanced(by: 1))
     }
     init(_ other: Range<Bound>) {
         precondition(!other.isEmpty, "Cannot form ClosedRange from an empty Range")
-        self.init(uncheckedBounds: (other.lowerBound, other.upperBound - 1))
+        self.init(uncheckedBounds: (other.lowerBound, other.upperBound.advanced(by: -1)))
     }
     func makeIterator() -> __RangeIterator<Bound> {
         return __RangeIterator(_next: lowerBound, _last: upperBound, _done: false)
     }
     var count: Int {
-        return Int(upperBound) - Int(lowerBound) + 1
+        return lowerBound.distance(to: upperBound) + 1
     }
     var first: Bound? {
         return lowerBound
@@ -1970,19 +2080,19 @@ extension ClosedRange: Sequence where Bound: __Integer {
     }
     func prefix(_ n: Int) -> Range<Bound> {
         precondition(n >= 0, "Can't take a prefix of negative length from a collection")
-        return __tsRange(lowerBound, n < count ? lowerBound + Bound(n) : upperBound + 1)
+        return __tsRange(lowerBound, n < count ? lowerBound.advanced(by: n) : upperBound.advanced(by: 1))
     }
     func suffix(_ n: Int) -> Range<Bound> {
         precondition(n >= 0, "Can't take a suffix of negative length from a collection")
-        return __tsRange(n < count ? upperBound + 1 - Bound(n) : lowerBound, upperBound + 1)
+        return __tsRange(n < count ? upperBound.advanced(by: 1 - n) : lowerBound, upperBound.advanced(by: 1))
     }
     func dropFirst(_ n: Int = 1) -> Range<Bound> {
         precondition(n >= 0, "Can't drop a negative number of elements from a collection")
-        return __tsRange(n < count ? lowerBound + Bound(n) : upperBound + 1, upperBound + 1)
+        return __tsRange(n < count ? lowerBound.advanced(by: n) : upperBound.advanced(by: 1), upperBound.advanced(by: 1))
     }
     func dropLast(_ n: Int = 1) -> Range<Bound> {
         precondition(n >= 0, "Can't drop a negative number of elements from a collection")
-        return __tsRange(lowerBound, n < count ? upperBound + 1 - Bound(n) : lowerBound)
+        return __tsRange(lowerBound, n < count ? upperBound.advanced(by: 1 - n) : lowerBound)
     }
 }
 extension ClosedRange: RangeExpression {
@@ -2007,7 +2117,7 @@ struct __RangeIterator<Bound: __Integer>: IteratorProtocol {
         if v == _last {
             _done = true
         } else {
-            _next = v + 1
+            _next = v.advanced(by: 1)
         }
         return v
     }
@@ -3135,10 +3245,10 @@ struct __FoundationError: Error {
     let path: String
 }
 func __tsContentsOfFile(_ path: String) throws -> String {
-    guard let s = __tsReadFile(path) else {
+    guard let s = __tsReadFile(path), let text = __tsValidUTF8(s.utf8) else {
         throw __FoundationError(path: path)
     }
-    return s
+    return text
 }
 func __tsWriteString(_ s: String, _ path: String) throws {
     if !__tsWriteFile(path, s) {
@@ -3395,15 +3505,6 @@ final class NSLock {
             unlock()
         }
         return try body()
-    }
-}
-struct ISO8601DateFormatter {
-    init() {}
-    func string(from date: Date) -> String {
-        return date.ISO8601Format()
-    }
-    func date(from string: String) -> Date? {
-        return __tsParseDate(string)
     }
 }
 func __tsTwoDigits(_ n: Int) -> String {
@@ -4044,6 +4145,11 @@ pub(super) fn own_names(program: &Program) -> std::collections::HashSet<String> 
     declared_names(&program.items)
 }
 
+/// Whether the encoding `e` is not `.utf8`.
+fn other_encoding(e: &Expr) -> bool {
+    !matches!(&e.kind, ExprKind::ImplicitMember(m, _) | ExprKind::Member(_, m, _) if m == "utf8")
+}
+
 /// Foundation's `String(contentsOfFile:encoding:)` and
 /// `write(toFile:atomically:encoding:)` become calls of the library's
 /// functions.
@@ -4054,7 +4160,9 @@ pub(super) fn foundation_call(e: &mut Expr) -> Result<()> {
     // `bytes_call` does `String(decoding: d, as: UTF8.self)`).
     if let Callee::Name(n, span) = callee {
         let simple = match (n.as_str(), labels.as_slice()) {
-            ("String", [Some("data"), Some("encoding")]) => Some("__tsStringFromData"),
+            ("String", [Some("data"), Some("encoding")]) if !other_encoding(&args[1].value) => {
+                Some("__tsStringFromData")
+            }
             _ => None,
         };
         if let Some(func) = simple {
@@ -4141,10 +4249,12 @@ pub(super) fn foundation_call(e: &mut Expr) -> Result<()> {
         _ => return Ok(()),
     };
     let encoding = args.pop().unwrap();
-    let utf8 = matches!(&encoding.value.kind, ExprKind::ImplicitMember(m, _) if m == "utf8")
-        || matches!(&encoding.value.kind, ExprKind::Member(_, m, _) if m == "utf8");
-    if !utf8 {
-        return Err(Diagnostic::error(encoding.value.span, "only the '.utf8' encoding is supported"));
+    // Any but UTF-8 is for the functions of `encodings.swift`.
+    let other = other_encoding(&encoding.value);
+    if let (ExprKind::ImplicitMember(m, _), true) = (&encoding.value.kind, other)
+        && !super::extras::ENCODING_NAMES.contains(&m.as_str())
+    {
+        return Err(Diagnostic::error(encoding.value.span, format!("the encoding '.{m}' is not supported")));
     }
     if recv.is_some() {
         // `atomically:` changes nothing here.
@@ -4156,7 +4266,13 @@ pub(super) fn foundation_call(e: &mut Expr) -> Result<()> {
         new_args.push(a);
     }
     *args = new_args;
-    *callee = Callee::Name(func.to_string(), span);
+    let mut func = func.to_string();
+    if other {
+        func = if func == "__tsDataOfString" { "__String_data".into() } else { func + "In" };
+        let label = (func == "__String_data").then(|| "using".to_string());
+        args.push(Arg { label, value: encoding.value });
+    }
+    *callee = Callee::Name(func, span);
     *target = CallTarget::Unresolved;
     Ok(())
 }

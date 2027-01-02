@@ -18,6 +18,30 @@ pub(super) struct Operand {
     value: Expr,
 }
 
+/// Whether Swift's own operator `name` takes `operands`: a number and a
+/// literal that can be one of its type.
+fn is_plain(name: &str, operands: &[Operand]) -> bool {
+    let [a, b] = operands else { return false };
+    let fits = |x: &Operand, n: &Operand| {
+        let literal = |o: &Operand| is_literal_expr(&o.value);
+        let t = x.ty.filter(|t| t.is_numeric() && !literal(x));
+        literal(n) && t.is_some_and(|t| t.is_float() || n.ty.is_some_and(|n| !n.is_float()))
+    };
+    matches!(name, "+" | "-" | "*" | "/" | "%" | "<" | ">" | "<=" | ">=" | "==" | "!=") && (fits(a, b) || fits(b, a))
+}
+
+/// Whether `e` is a call with a closure, or a member of one.
+fn has_closure(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { callee, args, .. } => {
+            args.iter().any(|a| matches!(a.value.kind, ExprKind::Closure(_)))
+                || matches!(callee, Callee::Method(base, ..) if has_closure(base))
+        }
+        ExprKind::Member(base, ..) => has_closure(base),
+        _ => false,
+    }
+}
+
 impl Checker {
     /// Whether the program has functions of its own for the operator `name`.
     pub(super) fn has_operator(&self, name: &str, span: Span) -> bool {
@@ -88,6 +112,10 @@ impl Checker {
         let t = match self.expr(&mut checked, None) {
             Ok(t) => t,
             Err(_) if depends || self.makes_open(x) => return Ok(Operand { ty: None, value: e.clone() }),
+            // `<|> text.map { .null }`: the other operand may say of what.
+            Err(d) if d.message.starts_with("cannot infer contextual base") && has_closure(x) => {
+                return Ok(Operand { ty: None, value: e.clone() });
+            }
             // A name or a value that is wrong whatever the operator is.
             Err(d) => return Err(d),
         };
@@ -182,6 +210,12 @@ impl Checker {
             // The only one gives another type, which is for the caller to say.
             // (One of the library's leaves room for Swift's own.)
             best.push(((0, true), errors.pop().unwrap().0));
+        }
+        // `x * 2` is a `Double` for such an `x`, also where the program can
+        // multiply one by what a number may stand for, too.
+        if expected.is_none() && best.first().is_some_and(|(s, _)| s.0 < args.len()) && is_plain(shown(&name), operands)
+        {
+            return Ok(None);
         }
         if best.len() > 1 {
             let mut d = Diagnostic::error(at, format!("ambiguous use of operator '{}'", shown(&name)));
@@ -425,7 +459,7 @@ impl Checker {
         let given = library
             && owner.is_some_and(|id| {
                 let name = self.struct_info(id).name.as_str();
-                matches!(name, "DispatchTime" | "DispatchWallTime")
+                matches!(name, "DispatchTime" | "DispatchWallTime" | "Int128" | "UInt128")
                     || name.starts_with("Measurement<")
                     || self.conforms_to(self.nominal_type(id), "AdditiveArithmetic")
             });

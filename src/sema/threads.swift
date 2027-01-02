@@ -149,13 +149,76 @@ class RunLoop {
     static var current: RunLoop {
         return main
     }
+    // The timers that it fires, and what tells it that there is a new one.
+    var _timers: [_RunLoopTimer] = []
+    let _added = DispatchSemaphore(value: 0)
     init() {}
     func run() {
-        dispatchMain()
+        while true {
+            _wait(until: 1e18)
+        }
     }
     func run(until limit: Date) {
-        __tsSpin(__tsNanoseconds(limit.timeIntervalSinceNow))
+        while limit.timeIntervalSinceNow > 0 {
+            _wait(until: limit.timeIntervalSince1970)
+        }
     }
+    @discardableResult
+    func run(mode: RunLoop.Mode, before limit: Date) -> Bool {
+        if _timers.isEmpty {
+            return false
+        }
+        _wait(until: limit.timeIntervalSince1970)
+        return true
+    }
+    func perform(_ block: @escaping () -> Void) {
+        OperationQueue.main.addOperation(block)
+    }
+    func _add(_ timer: _RunLoopTimer) {
+        if !_timers.contains(where: { $0 === timer }) {
+            _timers.append(timer)
+            _added.signal()
+        }
+    }
+    // Runs other tasks until the next timer or `limit`, and fires the timers
+    // whose time has come.
+    func _wait(until limit: Double) {
+        _timers.removeAll(where: { !$0._valid })
+        var next = min(limit, Date().timeIntervalSince1970 + 3600)
+        for t in _timers {
+            next = min(next, t._next)
+        }
+        let left = next - Date().timeIntervalSince1970
+        if left > 0 {
+            // (The jobs of the main queue run while its loop waits.)
+            let outside = __tsCurrentTask() == nil
+            __Dispatching.blocked -= outside ? 1 : 0
+            let isNew = _added.wait(timeout: DispatchTime.now()._later(__tsNanoseconds(left))) == .success
+            __Dispatching.blocked += outside ? 1 : 0
+            if isNew {
+                return
+            }
+        }
+        let now = Date().timeIntervalSince1970
+        for t in _timers.filter({ $0._valid && $0._next <= now }).sorted(by: { $0._next < $1._next }) {
+            t._due(now)
+        }
+    }
+    struct Mode: Hashable, Sendable {
+        let rawValue: String
+        init(rawValue: String) { self.rawValue = rawValue }
+        init(_ rawValue: String) { self.rawValue = rawValue }
+        static let `default` = Mode("kCFRunLoopDefaultMode")
+        static let common = Mode("kCFRunLoopCommonModes")
+    }
+}
+// What a `Timer` (`timers.swift`) is to a run loop.
+class _RunLoopTimer {
+    // When it fires next, in seconds since 1970.
+    var _next: Double
+    var _valid = true
+    init(_ next: Double) { _next = next }
+    func _due(_ now: Double) {}
 }
 class Operation: @unchecked Sendable {
     let _ended = DispatchGroup()

@@ -149,6 +149,21 @@ pub fn cover(target: &mut Expr, value: &mut Expr) {
     mark(value);
 }
 
+/// Whether the value of an assignment says that a `try` and an `await` are in
+/// front of the whole (see `cover`).
+pub fn covered(value: &Expr) -> (bool, bool) {
+    let (mut tries, mut awaits, mut at) = (false, false, value);
+    loop {
+        let inner = match &at.kind {
+            ExprKind::Try(TryKind::Plain, inner) | ExprKind::Await(inner) if inner.span == at.span => inner,
+            _ => return (tries, awaits),
+        };
+        tries |= matches!(at.kind, ExprKind::Try(..));
+        awaits |= matches!(at.kind, ExprKind::Await(_));
+        at = inner;
+    }
+}
+
 /// The subscript with a default value on the path of the target `e`.
 fn default_in(e: &mut Expr) -> Option<&mut Expr> {
     if matches!(e.kind, ExprKind::DictDefault(..)) {
@@ -261,6 +276,48 @@ fn is_written(e: &Expr) -> bool {
     }
 }
 
+/// The names in the places that `e` assigns to.
+fn target_names<'a>(e: &'a Expr, names: &mut Vec<&'a str>) {
+    match &e.kind {
+        ExprKind::Name(n) => names.push(n),
+        ExprKind::Member(base, n, _) => {
+            names.push(n);
+            target_names(base, names);
+        }
+        ExprKind::Subscript(base, _) | ExprKind::TupleField(base, _) => target_names(base, names),
+        ExprKind::Tuple(all) => all.iter().for_each(|(_, x)| target_names(x, names)),
+        _ => {}
+    }
+}
+
+/// `.circle(r)`, which takes its type from the variable that it is for.
+fn is_made(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Call { callee: Callee::ImplicitMember(..), .. })
+}
+
+/// Gives what the call `e` of a case takes names of its own, `$part1_0` and so
+/// on, unless it is the same after an assignment to one of `names`.
+fn apart_arguments(e: &mut Expr, names: &[&str], part: &str, first: &mut Vec<(String, Expr)>) {
+    fn stays(e: &Expr, names: &[&str]) -> bool {
+        match &e.kind {
+            ExprKind::Name(n) => !names.contains(&n.as_str()),
+            ExprKind::Member(base, n, _) => !names.contains(&n.as_str()) && stays(base, names),
+            ExprKind::SelfRef => true,
+            _ => is_written(e),
+        }
+    }
+    let ExprKind::Call { args, .. } = &mut e.kind else { return };
+    for (i, a) in args.iter_mut().enumerate() {
+        let name = format!("{part}_{i}");
+        if is_made(&a.value) {
+            apart_arguments(&mut a.value, names, &name, first);
+        } else if !stays(&a.value, names) {
+            let named = Expr::new(ExprKind::Name(name.clone()), a.value.span);
+            first.push((name, std::mem::replace(&mut a.value, named)));
+        }
+    }
+}
+
 /// The statements that `(a, _, b) = (1, f(), x)` stands for, where a part of
 /// the value takes its type from the variable that it is for, or a part is
 /// not wanted: `let $part1 = f(); let $part2 = x; a = 1; b = $part2`.
@@ -274,6 +331,9 @@ pub fn apart(target: &Expr, value: &Expr) -> Option<Vec<Stmt>> {
         ExprKind::Tuple(all) if all.len() == to.len() && all.iter().all(|(l, _)| l.is_none()) => Some(all),
         _ => None,
     };
+    let mut names = Vec::new();
+    to.iter().for_each(|(_, t)| target_names(t, &mut names));
+    let is_written = |v: &Expr| is_written(v) || is_made(v);
     let skips = to.iter().any(|(_, t)| ignored(t));
     if !skips && !from.is_some_and(|all| all.iter().any(|(_, v)| is_written(v))) {
         return None;
@@ -283,19 +343,25 @@ pub fn apart(target: &Expr, value: &Expr) -> Option<Vec<Stmt>> {
     let mut first = Vec::new();
     let mut then = Vec::new();
     for (i, (_, t)) in to.iter().enumerate() {
-        let written = from.map(|all| &all[i].1).filter(|v| is_written(v));
-        if let (Some(all), None) = (from, written) {
+        let mut written = from.map(|all| &all[i].1).filter(|v| is_written(v)).cloned();
+        let mut held = Vec::new();
+        match (from, &mut written) {
+            (Some(all), None) => held.push((part(i), all[i].1.clone())),
+            (_, Some(made)) => apart_arguments(made, &names, &part(i), &mut held),
+            _ => {}
+        }
+        for (name, init) in held {
             first.push(stmt(StmtKind::VarDecl {
                 mutable: false,
-                name: part(i),
-                name_span: all[i].1.span,
+                name,
+                name_span: init.span,
                 ty: None,
-                init: Some(all[i].1.clone()),
+                init: Some(init),
                 resolved: Type::Unknown,
             }));
         }
         if !ignored(t) {
-            let value = written.cloned().unwrap_or_else(|| Expr::new(ExprKind::Name(part(i)), value.span));
+            let value = written.unwrap_or_else(|| Expr::new(ExprKind::Name(part(i)), value.span));
             then.push(stmt(match apart(t, &value) {
                 Some(stmts) => StmtKind::Block(Block { stmts }),
                 None => StmtKind::Assign { target: t.clone(), op: AssignOp::Assign, value },

@@ -167,7 +167,76 @@ struct FileAttributeType: RawRepresentable, Hashable, Sendable {
     static let typeSymbolicLink = FileAttributeType(rawValue: "NSFileTypeSymbolicLink")
 }
 
+// What a directory holds, and what those in it hold: `enumerator(atPath:)`.
+final class __DirectoryWalk: Sequence, IteratorProtocol {
+    let _root: String
+    let _hidden: Bool
+    let _deep: Bool
+    let _make: (String, Bool) -> Any
+    // The names not yet given in each directory, the last first, and the
+    // path to it.
+    var _open: [[String]]
+    var _paths: [String] = [""]
+    var _last = ""
+    init(_ root: String, _ names: [String], hidden: Bool, deep: Bool, _ make: @escaping (String, Bool) -> Any) {
+        _root = root
+        _hidden = hidden
+        _deep = deep
+        _make = make
+        _open = [names.reversed()]
+    }
+    // How deep the last one is: 1 for those in the directory itself.
+    var level: Int { _open.count - (_entered ? 1 : 0) }
+    var _entered = false
+    var fileAttributes: [FileAttributeKey: Any]? {
+        return try? FileManager.default.attributesOfItem(atPath: __tsJoinPath(_root, _last))
+    }
+    func skipDescendants() {
+        if _entered {
+            _open.removeLast()
+            _paths.removeLast()
+            _entered = false
+        }
+    }
+    func skipDescendents() {
+        skipDescendants()
+    }
+    func nextObject() -> Any? {
+        _entered = false
+        while let names = _open.last {
+            guard let name = names.last else {
+                _open.removeLast()
+                _paths.removeLast()
+                continue
+            }
+            _open[_open.count - 1].removeLast()
+            if !_hidden && name.hasPrefix(".") {
+                continue
+            }
+            _last = _paths[_paths.count - 1] + name
+            let path = __tsJoinPath(_root, _last)
+            let inner = __tsIsLink(path) ? nil : __tsNamesIn(path)
+            if _deep, let inner = inner {
+                _open.append(inner.reversed())
+                _paths.append(_last + "/")
+                _entered = true
+            }
+            return _make(_last, inner != nil)
+        }
+        return nil
+    }
+    func next() -> Any? { nextObject() }
+    var allObjects: [Any] {
+        var out: [Any] = []
+        while let x = nextObject() {
+            out.append(x)
+        }
+        return out
+    }
+}
+
 final class FileManager: @unchecked Sendable {
+    typealias DirectoryEnumerator = __DirectoryWalk
     static let `default` = FileManager()
     init() {}
 
@@ -266,6 +335,10 @@ final class FileManager: @unchecked Sendable {
             }
         }
         return out
+    }
+    func enumerator(atPath path: String) -> FileManager.DirectoryEnumerator? {
+        guard let names = __tsNamesIn(path) else { return nil }
+        return __DirectoryWalk(path, names, hidden: true, deep: true) { name, _ in name }
     }
     func subpaths(atPath path: String) -> [String]? {
         return try? subpathsOfDirectory(atPath: path)

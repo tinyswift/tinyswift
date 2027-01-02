@@ -30,6 +30,8 @@ struct WrapperValue {
     var settable = false
     // Setting it does not change the wrapper.
     var nonmutating = false
+    // Reading it may change the wrapper.
+    var mutates = false
     // Where its getter says that it throws or waits.
     var effect = noPlace
     var effectEnd = noPlace
@@ -715,6 +717,9 @@ func wrapperMembers(_ tokens: [Token], _ open: Int, _ inClass: Bool, _ wrapper: 
                             value.settable = true
                             value.nonmutating = value.nonmutating || wordText(tokens, j - 1) == "nonmutating"
                         }
+                        if isPunctIn(tokens, j, "mutating") && wordText(tokens, j + 1) == "get" {
+                            value.mutates = true
+                        }
                         j = (isPunctToken(tokens[j], "{") ? closingBracket(tokens, j) : j) + 1
                     }
                 }
@@ -952,7 +957,8 @@ extension Wrapper {
                     set = "nonmutating " + set
                 }
             }
-            for t in q("{ get { return x.\(what) } \(set) }") {
+            let get = of.mutates && inValue ? "mutating get" : "get"
+            for t in q("{ \(get) { return x.\(what) } \(set) }") {
                 if identText(t) == "x" {
                     out.append(renamed(t, .ident("_" + v.name)))
                 } else {
@@ -970,6 +976,7 @@ extension Wrapper {
             let inner = w.wrapper.value
             all.settable = inner.settable && (inner.nonmutating || all.settable)
             all.nonmutating = all.nonmutating || inner.nonmutating
+            all.mutates = all.mutates || inner.mutates
             path += ".wrappedValue"
         }
         if v.observers.isEmpty {

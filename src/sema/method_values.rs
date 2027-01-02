@@ -50,6 +50,33 @@ impl Checker {
         }
     }
 
+    /// `zip(a, b).map(add)`: the closure that gives the parts of one tuple to
+    /// a function with several parameters.
+    pub(super) fn spread_function(&mut self, e: &Expr, expected: Option<Type>) -> Option<Expr> {
+        let want = expected?.without_optionals().func_parts()?;
+        let ExprKind::Name(name) = &e.kind else { return None };
+        let count = elements(&want.0).filter(|n| *n > 1)?;
+        let mut found: Vec<FuncSig> = Vec::new();
+        if self.lookup(name).is_none() {
+            found.extend(self.funcs_named(name).filter(|s| s.params.len() == count && s.passes_as_written()).cloned());
+            if found.len() > 1 {
+                found.retain(|s| fits(&s.param_types(), &want.0));
+            }
+        }
+        let meant = match found.pop() {
+            Some(sig) => sig.into(),
+            None => {
+                let t = self.expr_recorded(&mut e.clone(), None).ok()?;
+                let params = t.func_parts()?.0;
+                if params.len() != count {
+                    return None;
+                }
+                Meant { labels: vec![None; count], params, throws: t.func_throws(), is_async: t.func_is_async() }
+            }
+        };
+        self.calling(Called::Plain(Callee::Name(name.clone(), e.span)), Some(meant), &Some(want), e.span)
+    }
+
     /// The closure that the method or function named by `e` stands for.
     pub(super) fn method_value(&mut self, e: &Expr, expected: Option<Type>) -> Result<Option<Expr>> {
         let want = expected.and_then(|t| t.without_optionals().func_parts());
@@ -135,17 +162,34 @@ impl Checker {
                     }
                 }
                 let Some((ps, _)) = &want else { return Ok(None) };
-                let named =
-                    |f: &&FuncDecl| f.params.len() == ps.len() && labels.as_ref().is_none_or(|l| param_labels(f) == *l);
+                // `zip(a, b).map(max)`: one tuple for all parameters.
+                let parts = if let [t] = ps.as_slice() { t.tuple_elems() } else { None };
+                let parts: Vec<Type> = parts.into_iter().flatten().map(|e| e.1).collect();
+                let count = |f: &FuncDecl| f.params.len() == ps.len() || f.params.len() == parts.len();
+                let named = |f: &&FuncDecl| count(f) && labels.as_ref().is_none_or(|l| param_labels(f) == *l);
                 let generic = self.generic_funcs.get(&name).into_iter().flatten().find(|f| named(f)).map(param_labels);
                 if generic.is_none() && !is_builtin(&name) {
                     return Ok(None);
                 }
-                let meant = generic.map(|labels| Meant { labels, params: ps.clone(), throws: false, is_async: false });
+                let two = matches!(name.as_str(), "max" | "min") && parts.len() == 2;
+                let labels = generic.or(two.then(|| vec![None; 2]));
+                let meant = labels.map(|labels| {
+                    let params = if labels.len() == ps.len() { ps.clone() } else { parts };
+                    Meant { labels, params, throws: false, is_async: false }
+                });
                 Ok(self.calling(Called::Plain(Callee::Name(name, span)), meant, &want, span))
             }
             _ => Ok(None),
         }
+    }
+
+    /// Whether `e` names a generic function, or one that the checker knows.
+    pub(super) fn is_generic_function(&self, e: &Expr) -> bool {
+        let ExprKind::Name(written) = &e.kind else { return false };
+        let (name, _) = parts(written);
+        self.lookup(&name).is_none()
+            && self.funcs_named(&name).next().is_none()
+            && (is_builtin(&name) || self.generics_named(&name).next().is_some())
     }
 
     fn self_type_of(&self, id: StructId) -> Type {
