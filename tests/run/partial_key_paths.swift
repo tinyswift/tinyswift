@@ -42,3 +42,8 @@ let i = 1, j = 2
 print(\[Int].[i] == \[Int].[j], \[Int].[i] == \[Int].[1], Set([\E.name, \E.name]).count)
 if let any = a as? PartialKeyPath<E> { print(any == \.n) }
 print("x"[keyPath: a] == nil, a as? KeyPath<E, String> == nil, (a as! KeyPath<E, Int>) == \.n)
+// Paths that read something else.
+let number: KeyPath<E, Int> = \.n
+print(number is WritableKeyPath<Int, Int>, number as? KeyPath<E, String> == nil, number is WritableKeyPath<E, Int>)
+func swapped<R, V>(_ p: KeyPath<R, V>) -> Bool { p is KeyPath<V, R> }
+print(swapped(\E.n), swapped(\Int.self), swapped(\Box.v))

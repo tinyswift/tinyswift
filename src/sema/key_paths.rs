@@ -424,6 +424,10 @@ impl Checker {
                 }
                 member(path, if name == WRITE { "__asWritable" } else { "__asReference" })
             } else {
+                // (One that reads something else is never this.)
+                if have == READ && name == READ {
+                    return None;
+                }
                 let whole = TypeRef { kind: TypeRefKind::Generic(READ.into(), wants), span };
                 let held = match have.as_str() {
                     PARTIAL | ANY => member(path, "__path"),

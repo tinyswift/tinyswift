@@ -385,6 +385,9 @@ extension Checker {
             } else {
                 asked = member(asRead, how)
             }
+        } else if have == readPath && name == readPath {
+            // One that reads something else is never this.
+            return nil
         } else {
             asked = ask(have == partialPath || have == anyPath ? member(path, "__path") : asRead, readPath)
             if name != readPath {
