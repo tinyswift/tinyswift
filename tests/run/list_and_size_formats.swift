@@ -1,10 +1,12 @@
 // Lists and sizes of files as texts.
 import Foundation
 
+let us = Locale(identifier: "en_US")
 let names = ["Ann", "Bob", "Cy"]
-print(names.formatted(), names.formatted(.list(type: .or)))
+print(names.formatted(), names.formatted(.list(type: .or).locale(us)))
 print(Array(names.prefix(2)).formatted(.list(type: .or)), [String]().formatted(.list(type: .and)).isEmpty)
-print(names.formatted(.list(type: .and, width: .short)), names.formatted(.list(type: .and, width: .narrow)))
+print(names.formatted(.list(type: .and, width: .short).locale(us)))
+print(names.formatted(.list(type: .and, width: .narrow).locale(us)))
 print([1, 2, 1000].formatted(.list(memberStyle: .number, type: .and)))
 print([0.5, 0.25].formatted(.list(memberStyle: .percent, type: .or)))
 

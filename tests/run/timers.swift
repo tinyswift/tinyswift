@@ -8,7 +8,8 @@ let clock = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { timer 
     if ticks == 3 { timer.invalidate() }
 }
 Timer.scheduledTimer(withTimeInterval: 0.01, repeats: false) { _ in print("once") }
-let late = Timer(timeInterval: 0.1, repeats: false) { timer in print("late", timer.isValid) }
+let soon = Date(timeIntervalSinceNow: 0.1)
+let late = Timer(fire: soon, interval: 0, repeats: false) { timer in print("late", timer.isValid) }
 RunLoop.main.add(late, forMode: .common)
 // Nothing fires before the run loop runs.
 Thread.sleep(forTimeInterval: 0.005)

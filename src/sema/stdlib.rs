@@ -446,11 +446,16 @@ func __tsStrIndexAfter(_ s: String, after i: __StringIndex) -> __StringIndex {
     precondition(i._offset < _tsStrCount(s), "String index is out of bounds")
     return __StringIndex(_offset: _tsGraphemeEnd(s, __tsStrOffset(s, i)))
 }
-func __tsStrIndexBefore(_ s: String, before i: __StringIndex) -> __StringIndex {
-    let o = __tsStrOffset(s, i)
-    if o == 0 && i._offset > 0 {
-        return __StringIndex(_offset: 0)
+// Where the character starts that the offset `o` is in.
+func __tsStrCharacterStart(_ s: String, _ o: Int) -> Int {
+    if o == 0 || o == _tsStrCount(s) || _tsStrByteAt(s, o) < 128 && _tsStrByteAt(s, o) != 10 {
+        return o
     }
+    let start = _tsGraphemeStart(s, o)
+    return _tsGraphemeEnd(s, start) > o ? start : o
+}
+func __tsStrIndexBefore(_ s: String, before i: __StringIndex) -> __StringIndex {
+    let o = __tsStrCharacterStart(s, __tsStrOffset(s, i))
     precondition(o > 0, "String index is out of bounds")
     return __StringIndex(_offset: _tsGraphemeStart(s, o))
 }

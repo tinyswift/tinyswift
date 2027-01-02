@@ -7,6 +7,7 @@ struct __ListStyle<Element> {
     let __width: Width
     let __text: (Element) -> String
 
+    func locale(_ locale: Locale) -> __ListStyle<Element> { return self }
     func format(_ xs: [Element]) -> String {
         let all = xs.map { __text($0) }
         if all.count < 2 {

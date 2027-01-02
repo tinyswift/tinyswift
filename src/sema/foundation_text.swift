@@ -338,7 +338,8 @@ func __Locale_numbers(_ identifier: String) -> __LocaleNumbers {
     let space = "\u{a0}"
     switch language {
     case "en":
-        return __LocaleNumbers(pairs: region == "IN", region: region.isEmpty ? "US" : region)
+        return __LocaleNumbers(
+            pairs: region == "IN", moneySpace: region == "IN" ? space : "", region: region.isEmpty ? "US" : region)
     case "hi":
         return __LocaleNumbers(pairs: true, region: "IN")
     case "ja", "ko", "zh":
@@ -351,7 +352,7 @@ func __Locale_numbers(_ identifier: String) -> __LocaleNumbers {
     case "fr":
         let group = region == "CA" ? space : "\u{202f}"
         return __LocaleNumbers(
-            group: group, point: ",", percent: group + "%", moneyLast: true, moneySpace: space,
+            group: group, point: ",", percent: space + "%", moneyLast: true, moneySpace: space,
             region: region.isEmpty ? "FR" : region)
     case "es":
         if region == "MX" || region == "US" {

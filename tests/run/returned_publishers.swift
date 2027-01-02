@@ -30,9 +30,9 @@ extension Source {
 extension Source where Output: Equatable {
     func withoutRepeats() -> some Source<Output> {
         var last: Output?
-        return Filtered(up: self) {
-            defer { last = $0 }
-            return $0 != last
+        return Filtered(up: self) { new in
+            defer { last = new }
+            return new != last
         }
     }
 }

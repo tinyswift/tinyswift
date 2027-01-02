@@ -38,9 +38,9 @@ print(accent.samePosition(in: cafe) == nil, String.Index(accent, within: cafe) =
 print(accent.samePosition(in: cafe.utf8) == accent, cafe.unicodeScalars[accent].value)
 let s = cafe.unicodeScalars.index(after: accent)
 print(s.samePosition(in: cafe).map { cafe[$0] } ?? "-", cafe.utf16.distance(from: cafe.startIndex, to: s))
-let smile = "😲 hi"
-let middle = smile.utf8.index(after: smile.utf8.startIndex)
-print(smile.index(before: middle) == smile.startIndex)
+let smile = "hi 😲"
+let middle = smile.utf8.index(smile.utf8.startIndex, offsetBy: 5)
+print(smile[smile.index(before: middle)] == " ", cafe[cafe.index(before: accent)])
 var part = "abcdef".dropFirst(2)
 part.replaceSubrange(part.startIndex...part.startIndex, with: "CC")
 print(part, part.utf8.count)

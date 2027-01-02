@@ -40,13 +40,14 @@ func __tsByteText(
         let name = allowed.contains(.kb) ? "kB" : units.first ?? 0 == 0 ? "bytes" : names[units[0]]
         return (spelled ? "Zero " : "0 ") + name
     }
-    // The largest unit that there is at least one of, as rounded.
+    // The largest unit that there is at least one of, as rounded. (999 bytes
+    // are 1 kB for Foundation.)
     var unit = units.first ?? 0
     var scale = (0..<unit).reduce(1.0) { r, _ in r * step }
     for k in units.dropFirst() {
         let next = (0..<k).reduce(1.0) { r, _ in r * step }
         let digits = [1.0, 1, 10, 100][min(unit, 3)]
-        if (size / scale * digits).rounded() / digits * scale < next {
+        if ((size + 1) / scale * digits).rounded() / digits * scale < next {
             break
         }
         unit = k

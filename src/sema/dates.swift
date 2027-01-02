@@ -746,7 +746,7 @@ class DateFormatter {
         if date.isEmpty || time.isEmpty {
             return date + time
         }
-        return date + (dateStyle == .long || dateStyle == .full ? " 'at' " : ", ") + time
+        return date + (dateStyle == .short ? ", " : " 'at' ") + time
     }
     class func localizedString(from date: Date, dateStyle: Style, timeStyle: Style) -> String {
         let f = DateFormatter()
