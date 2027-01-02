@@ -462,9 +462,10 @@ impl Interp<'_> {
 
     /// Stops a program that counts a reference to an object that is freed.
     /// The first word of a free block links to the next one, so it is zero or
-    /// an address, which hardly any object has references.
+    /// an address, which hardly any object has references. (What is below
+    /// 4096 is no object: `$retain` leaves it, too.)
     fn check_alive(&self, at: usize) -> Result<(), Trap> {
-        let Some(count) = self.memory.get(at..at + 8).filter(|_| at != 0) else { return Ok(()) };
+        let Some(count) = self.memory.get(at..at + 8).filter(|_| at >= 4096) else { return Ok(()) };
         let count = u64::from_le_bytes(count.try_into().unwrap());
         if count == 0 || (count >= 65536 && count < self.memory.len() as u64 && count % 8 == 0) {
             return Err(Trap(format!("Fatal error: internal error: the object at {at} is used after it was freed")));
