@@ -565,7 +565,8 @@ const TOO_DEEP: &str = "is nested too deeply";
 /// How many instances of a generic type the signatures of its own methods
 /// make from one, each bigger than the last.
 const MAX_GROWTH: usize = 3;
-/// How many instances inside eight or more others a program may have.
+/// How many instances inside twelve or more others a program may have, or
+/// inside eight if the type's own members make them.
 /// (`extension P { func f() -> any P { c ? A<Self, X>() : A<Self, Y>() } }`
 /// makes twice as many at each level.)
 const MAX_DEEP: usize = 500;
@@ -5045,7 +5046,9 @@ impl Checker {
         let mut same = self.around.iter().filter(|(t, _)| t == name).map(|(_, n)| n.len());
         let grows = same.clone().count() >= MAX_GROWTH && same.next_back().is_some_and(|n| n < inst_name.len());
         let nesting = inst_name.matches('<').count();
-        self.deep_instances += usize::from(nesting > 8);
+        let owner = self.self_ctx.map(|c| c.0).or(self.static_ctx);
+        let own = owner.and_then(|o| self.instance_args.of.get(&o)).is_some_and(|(template, _)| template == name);
+        self.deep_instances += usize::from(nesting > if own { 8 } else { 12 });
         if grows || nesting > 32 || self.deep_instances > MAX_DEEP {
             return Err(Diagnostic::error(span, format!("generic type '{name}' {TOO_DEEP}"))
                 .with_note("a generic type cannot contain an instance of itself with a larger type argument"));

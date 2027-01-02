@@ -878,7 +878,8 @@ let tooDeep = "is nested too deeply"
 // How many instances of a generic type the signatures of its own methods
 // make from one, each bigger than the last.
 let maxGrowth = 3
-// How many instances inside eight or more others a program may have.
+// How many instances inside twelve or more others a program may have, or
+// inside eight if the type's own members make them.
 // (`extension P { func f() -> any P { c ? A<Self, X>() : A<Self, Y>() } }`
 // makes twice as many at each level.)
 let maxDeep = 500
@@ -6854,7 +6855,8 @@ struct Checker {
         }
         let same = around.filter { $0.0 == name }
         let grows = same.count >= maxGrowth && same[same.count - 1].1.utf8.count < inst.utf8.count
-        if nesting > 8 {
+        let owner = selfType ?? staticCtx ?? ""
+        if nesting > (owner.hasPrefix(name + "<") ? 8 : 12) {
             deepInstances += 1
         }
         if grows || nesting > 32 || deepInstances > maxDeep {
