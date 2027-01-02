@@ -13746,7 +13746,6 @@ test/stdlib/StringDiagnostics_without_Foundation.swift:4
 test/stdlib/StringDiagnostics_without_Foundation.swift:5
 test/stdlib/StringDiagnostics_without_Foundation.swift:6
 test/stdlib/StringFlatMap.swift:DefaultReturnType
-test/stdlib/StringIndex_bincompat.swift:String.index(before:)_on_an_index_near_the_start
 test/stdlib/StringOrderRelation.swift:StringOrderRelation/ASCII/NullByte
 test/stdlib/UTF8SpanQueriesComparisons.swift:UTF8Span/Sequence_equal
 test/stdlib/UnicodeScalarDiagnostics.swift:6

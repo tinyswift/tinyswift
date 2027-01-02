@@ -294,6 +294,7 @@ test/stdlib/Optional.swift:CustomReflectable  # the module's name in `dump`'s na
 test/stdlib/StringAPICString.swift:String.cString.with.inout.CChar.conversion  # `String(cString:)` of an array without a zero does not stop
 test/stdlib/StringAPICString.swift:String.cString.with.inout.UInt8.conversion  # `String(cString:)` of an array without a zero does not stop
 test/stdlib/StringDescribing.swift:String(reflecting:)_should_include_extra_stuff_if_the_class_is_private  # a private type is shown without the file it belongs to
+test/stdlib/StringIndex_bincompat.swift:String.index(before:)_on_an_index_near_the_start  # the test asks for what programs built before Swift 5.7 get
 test/stdlib/UnicodeMetadata.swift  # the test expects a module name of its own
 test/stmt/defer.swift:125  # accepts: initializer chaining ('super.init') cannot be nested in another expression
 test/type/opaque.swift:242  # accepts: the opaque results of two functions with the same type behind them, which callers see
