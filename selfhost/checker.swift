@@ -5569,7 +5569,8 @@ struct Checker {
             }
             if !isCType(ret) && !isCStruct(ret) && !same(ret, .void) && !isOptionalPointer(ret) {
                 throw CheckError(
-                    message: "'@_extern(c)' function result of type '\(display(ret))' cannot be represented in C", at: f.ret?.at ?? f.nameAt)
+                    message: "'@_extern(c)' function result of type '\(display(ret))' cannot be represented in C", at: f.ret?.at ?? f.nameAt,
+                    end: f.ret?.end ?? noPlace)
             }
         }
         sig.isMutating = f.isMutating
@@ -10379,6 +10380,9 @@ struct Checker {
             }
             tryDepth -= 1
             if kind == "optional" {
+                if case .null = r {
+                    throw CheckError(message: "'nil' requires a contextual type", at: inner.at, end: inner.end)
+                }
                 if case .void = r, isChain(inner) {
                     return .optional(unitType)
                 }

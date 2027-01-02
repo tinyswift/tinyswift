@@ -830,6 +830,13 @@ fn nullable_externs(program: &mut Program) -> String {
         else {
             continue;
         };
+        // (What can't be written is no type of C either, which gives an error.)
+        if f.ret.as_ref().is_some_and(|r| type_refs::type_text(r).is_none()) {
+            for p in &mut f.params {
+                p.ty = unwrapped(&p.ty);
+            }
+            continue;
+        }
         let call = format!("__c_{}({})", f.name, args.join(", "));
         let (ret, body) = match &f.ret {
             Some(r) if raw_optional(r) => (

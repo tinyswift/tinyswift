@@ -167,6 +167,9 @@ impl Checker {
         self.try_depth -= 1;
         let mut t = r?;
         if kind == TryKind::Optional {
+            if t == Type::Nil {
+                return Err(Diagnostic::error(inner.span, "'nil' requires a contextual type"));
+            }
             t = self.value_of(inner, t);
         }
         Ok(match kind {
