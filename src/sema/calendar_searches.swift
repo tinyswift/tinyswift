@@ -23,6 +23,23 @@ extension Calendar {
         }
         return true
     }
+    // Whether the day that starts at `day` stands for one that its month
+    // lacks: March 1 for February 29.
+    func __replaces(_ day: Date, _ c: DateComponents, _ policy: MatchingPolicy) -> Bool {
+        guard let wanted = c.day, policy != .strict, c.weekday == nil && c.weekdayOrdinal == nil && c.weekOfMonth == nil else {
+            return false
+        }
+        let last = policy == .previousTimePreservingSmallerComponents
+        let after = self.date(byAdding: .day, value: 1, to: day)!
+        let before = last ? day : self.date(byAdding: .day, value: -1, to: day)!
+        let length = component(.day, from: before)
+        if component(.day, from: last ? after : day) != 1 || wanted <= length || wanted > 31 {
+            return false
+        }
+        var rest = c
+        rest.day = nil
+        return __matches(before, rest)
+    }
     func date(_ date: Date, matchesComponents c: DateComponents) -> Bool {
         let time = dateComponents([.hour, .minute, .second, .nanosecond], from: date)
         return __matches(date, c) && (c.hour == nil || c.hour == time.hour) && (c.minute == nil || c.minute == time.minute)
@@ -52,7 +69,10 @@ extension Calendar {
         var day = startOfDay(for: date)
         // (No day of the year comes again later than after 40 years.)
         for _ in 0..<14700 {
-            if __matches(day, wanted) {
+            let replaces = wanted.day ?? 0 > 28 && __replaces(day, wanted, matchingPolicy)
+            if replaces || __matches(day, wanted) {
+                let (hours, minutes) = replaces && matchingPolicy == .nextTime ? (0...0, 0...0) : (hours, minutes)
+                let second = replaces && matchingPolicy == .nextTime ? 0 : second
                 var found: Date? = nil
                 let local = __local(day)
                 for hour in hours {

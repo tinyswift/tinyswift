@@ -1424,13 +1424,3 @@ func __unorderedBounds(_ decoder: any Decoder, _ type: String, _ first: String, 
     return DecodingError.dataCorrupted(
         DecodingError.Context(codingPath: decoder.codingPath, debugDescription: text))
 }
-extension ArraySlice: Encodable where Element: Encodable {
-    func encode(to encoder: any Encoder) throws {
-        try Array(self).encode(to: encoder)
-    }
-}
-extension ArraySlice: Decodable where Element: Decodable {
-    init(from decoder: any Decoder) throws {
-        self = try [Element](from: decoder)[...]
-    }
-}
