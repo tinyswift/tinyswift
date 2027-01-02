@@ -565,6 +565,10 @@ const TOO_DEEP: &str = "is nested too deeply";
 /// How many instances of a generic type the signatures of its own methods
 /// make from one, each bigger than the last.
 const MAX_GROWTH: usize = 3;
+/// How many instances inside eight or more others a program may have.
+/// (`extension P { func f() -> any P { c ? A<Self, X>() : A<Self, Y>() } }`
+/// makes twice as many at each level.)
+const MAX_DEEP: usize = 500;
 const COLLECTION_TYPES: [&str; 5] = ["Element", "Iterator", "Index", "SubSequence", "Indices"];
 
 /// Whether checking `e` twice is harmless: no closures, no assignments.
@@ -930,6 +934,7 @@ fn check_program(
         witnesses::adopt_comparisons(&mut program);
     }
     let mut cx = Checker {
+        deep_instances: 0,
         access,
         pointer_functions: Default::default(),
         names: HashMap::new(),
@@ -2641,6 +2646,8 @@ enum Resolved {
 }
 
 struct Checker {
+    /// How many instances of generic types are inside many others.
+    deep_instances: usize,
     access: access::Access,
     /// Members that share a name with one they cannot see.
     names: members::Names,
@@ -5037,7 +5044,9 @@ impl Checker {
         // instance of itself (`var next: Node<Node>?`) would never end.
         let mut same = self.around.iter().filter(|(t, _)| t == name).map(|(_, n)| n.len());
         let grows = same.clone().count() >= MAX_GROWTH && same.next_back().is_some_and(|n| n < inst_name.len());
-        if grows || inst_name.matches('<').count() > 32 {
+        let nesting = inst_name.matches('<').count();
+        self.deep_instances += usize::from(nesting > 8);
+        if grows || nesting > 32 || self.deep_instances > MAX_DEEP {
             return Err(Diagnostic::error(span, format!("generic type '{name}' {TOO_DEEP}"))
                 .with_note("a generic type cannot contain an instance of itself with a larger type argument"));
         }

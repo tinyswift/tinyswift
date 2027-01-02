@@ -878,6 +878,10 @@ let tooDeep = "is nested too deeply"
 // How many instances of a generic type the signatures of its own methods
 // make from one, each bigger than the last.
 let maxGrowth = 3
+// How many instances inside eight or more others a program may have.
+// (`extension P { func f() -> any P { c ? A<Self, X>() : A<Self, Y>() } }`
+// makes twice as many at each level.)
+let maxDeep = 500
 
 // Whether `t` is known to hold no function: a trailing closure belongs to
 // another parameter.
@@ -2411,6 +2415,8 @@ struct Checker {
     var closureNonescaping: [Bool] = []
     // The next closure is an argument for a parameter that is not `@escaping`.
     var nonescapingArg = false
+    // How many instances of generic types are inside many others.
+    var deepInstances = 0
     // For `Step { $0 * 2 }` as the argument for a `Step<Int, N>`: the type
     // arguments that are known.
     var toldArguments: (String, [Ty?])? = nil
@@ -6848,7 +6854,10 @@ struct Checker {
         }
         let same = around.filter { $0.0 == name }
         let grows = same.count >= maxGrowth && same[same.count - 1].1.utf8.count < inst.utf8.count
-        if grows || nesting > 32 {
+        if nesting > 8 {
+            deepInstances += 1
+        }
+        if grows || nesting > 32 || deepInstances > maxDeep {
             throw CheckError(
                 message: "generic type '\(name)' \(tooDeep)", at: builtin == nil ? noPlace : typePlaces[name]!)
                 .noted("a generic type cannot contain an instance of itself with a larger type argument")

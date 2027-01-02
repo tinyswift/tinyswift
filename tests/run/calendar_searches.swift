@@ -1,3 +1,4 @@
+// component-error: files in WASI 0.2 components
 import Foundation
 // Dates that match components.
 var calendar = Calendar(identifier: .gregorian)

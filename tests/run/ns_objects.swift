@@ -1,3 +1,4 @@
+// component-error: files in WASI 0.2 components
 // Classes that come from Foundation's `NSObject`, and the styles of dates.
 import Foundation
 

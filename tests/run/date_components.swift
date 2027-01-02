@@ -1,3 +1,4 @@
+// component-error: files in WASI 0.2 components
 // The parts of a date: how they are printed, and those that few ask for.
 import Foundation
 

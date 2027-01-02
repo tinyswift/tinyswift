@@ -1,3 +1,4 @@
+// component-error: files in WASI 0.2 components
 import Foundation
 // The locale of a calendar says when its weeks start.
 var calendar = Calendar(identifier: .gregorian)
